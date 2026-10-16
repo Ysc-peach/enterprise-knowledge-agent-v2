@@ -180,8 +180,31 @@ def test_empty_scope_response_shape_is_complete(env, monkeypatch):
 # ==================== reranker 模块本身 ====================
 
 
+def test_reranker_without_key_raises_before_request(monkeypatch):
+    """没配 EMBEDDING_API_KEY 时要在**发请求之前**就抛 50007。
+
+    这条守卫正是下面几条用例必须显式塞 key 的原因：它跑在 `httpx.post` 之前，
+    只替网络层而不配 key，测的就不是同一条路径了。
+    """
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "")
+
+    def must_not_be_called(*a, **kw):
+        raise AssertionError("没配 key 时不该发出请求")
+
+    monkeypatch.setattr(reranker.httpx, "post", must_not_be_called)
+    with pytest.raises(AppException) as exc:
+        reranker.rerank("q", ["d"], top_n=1)
+    assert exc.value.code == ErrorCode.EMBEDDING_ERROR
+    # ⚠️ 必须断言**消息**而不只是错误码：rerank 里是 `except Exception` 统一包装，
+    # 守卫被删掉时 AssertionError 也会被包成 50007，只比 code 的用例会假绿
+    # （实测过：去掉守卫后本用例仍然绿，加上这条断言才变红）。
+    assert exc.value.message == "未配置 EMBEDDING_API_KEY"
+
+
 def test_reranker_skips_out_of_range_index(monkeypatch):
     """上游返回越界下标必须跳过 —— 硬用会把分数按到别的文档上。"""
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+
     class _Resp:
         status_code = 200
 
@@ -196,6 +219,8 @@ def test_reranker_skips_out_of_range_index(monkeypatch):
 
 
 def test_reranker_maps_http_error_without_leaking_details(monkeypatch):
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+
     class _Resp:
         status_code = 400
         text = '{"code":20012,"message":"Model does not exist"}'
@@ -211,6 +236,10 @@ def test_reranker_maps_http_error_without_leaking_details(monkeypatch):
 
 
 def test_reranker_wraps_network_error(monkeypatch):
+    # 没配 key 时这条是**假绿**：守卫抛的也是 50007，两个断言碰巧都成立，
+    # 但 OSError 那条路径一次都没走到。
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+
     def boom(*a, **kw):
         raise OSError("connection reset")
 
@@ -231,6 +260,7 @@ def test_reranker_empty_documents_short_circuits(monkeypatch):
 
 def test_reranker_top_n_is_clamped(monkeypatch):
     """top_n 超过候选数时按候选数收敛，别让上游为难。"""
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
     seen = {}
 
     class _Resp:

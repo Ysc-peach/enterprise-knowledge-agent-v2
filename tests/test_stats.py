@@ -140,6 +140,19 @@ def test_trends_counts_questions_and_documents(client, make_user, monkeypatch, s
         llm_module, "chat",
         lambda *a, **k: {"answer": "答案", "usage": {"total_tokens": 1}, "finish_reason": "stop"},
     )
+    # 管理员的检索范围是 None（不受限）→ 会真去连 Milvus；员工没授权时在
+    # vector_service.py:316 就提前返回了，所以别的用例碰不到这个问题。
+    # 这条测的是趋势统计，不该被向量库拖成依赖 —— 替掉检索，口径同 tests/test_chat.py。
+    from app.services import vector_service as vector_service_module
+
+    monkeypatch.setattr(
+        vector_service_module, "search",
+        lambda db, user, query, kb_ids=None, top_k=5, rerank=False: {
+            "query": query, "top_k": top_k,
+            "searched_kb_ids": kb_ids if kb_ids is not None else [1],
+            "results": [], "reranked": False, "candidate_k": top_k,
+        },
+    )
     client.post("/api/chat", json={"query": "年假几天"}, headers=admin["headers"])
 
     # ⚠️ 对齐生产的时间语义（否则这条用例**只在本地 08:00 前会红**，很难查）：
