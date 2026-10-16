@@ -1,9 +1,9 @@
 """文档表。"""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import BigInteger, Date, DateTime, ForeignKey, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -70,6 +70,29 @@ class Document(Base):
         Text, nullable=True, comment="处理失败原因（给用户看的，不含堆栈）"
     )
 
+    # ---- 时效：现行 / 被取代 / 已废止 ----
+    # 语义规则只有一条，判定实现见本文件末尾的 is_current()：
+    #     现行 ≡ superseded_by_id IS NULL AND retired_at IS NULL
+    # 刻意**不加第三个 is_current 布尔列**：它能由这两个字段推出来，多存一份
+    # 就迟早和前两个不一致（"同一个事实有两个落点"正是这类字段唯一的死法）。
+    # 四列全部可空、无 server_default：老数据 NULL 即"现行"，升级不需要回填脚本。
+    effective_date: Mapped[date | None] = mapped_column(
+        Date, nullable=True, comment="制度生效日；空=未知，不等于已过期"
+    )
+    version_tag: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, comment="人写的版本标记，如 2024修订"
+    )
+    superseded_by_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("documents.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+        comment="指向取代它的那份；非空即不再现行",
+    )
+    retired_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, comment="废止时间；非空即不现行"
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
     )
@@ -90,3 +113,21 @@ class Document(Base):
 
     def __repr__(self) -> str:
         return f"<Document id={self.id} filename={self.filename!r} status={self.status!r}>"
+
+
+def is_current(doc: "Document | None") -> bool:
+    """这份文档现在还可不可信。
+
+    规则只有一条：**既没被取代、也没被废止** 才算现行。
+
+    `effective_date` 刻意不参与判定 —— 它回答的是"从什么时候开始算"，
+    不是"还算不算数"。混进来的话，一份未来生效的文档会同时"存在"和"不可用"，
+    而这两种状态的处理方式完全不同。
+
+    `None`（文档行取不到）按**不现行**处理：宁可不引用，也不引用一份查不到的东西。
+
+    ⚠️ 与 `superseded_by_id` 的 `ondelete="SET NULL"` 有关的一个后果，
+    要知道而不是要惊讶：**删掉新版会让旧版重新变成现行**。
+    这对应"撤回一次错误的发布"，是刻意接受的行为。
+    """
+    return doc is not None and doc.superseded_by_id is None and doc.retired_at is None
