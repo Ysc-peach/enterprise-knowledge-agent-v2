@@ -3,7 +3,11 @@
 from sqlalchemy import case, delete as sa_delete, or_, select
 from sqlalchemy.orm import Session
 
-from app.models.document import STATUS_COMPLETED, Document
+from app.models.document import (
+    STATUS_COMPLETED,
+    Document,
+    current_document_condition,
+)
 from app.models.document_chunk import DocumentChunk
 
 
@@ -65,15 +69,13 @@ def search_by_keywords(
     return _search_by_keywords_like(db, keywords, kb_ids, limit)
 
 
-def _search_by_keywords_like(
-    db: Session,
-    keywords: list[str],
-    kb_ids: list[int] | None,
-    limit: int,
-) -> list[tuple[DocumentChunk, int]]:
-    """字面匹配实现（SQLite / 测试环境；MySQL 的兜底分支）。
+def _statement_like(keywords: list[str], kb_ids: list[int] | None, limit: int):
+    """构造 LIKE 分支的语句（**不执行**）。
 
-    数据量小（企业内网制度库量级）时精度足够、部署零成本。
+    拆出来只为一件事：让"谓词在不在"能在没有数据库的情况下被断言
+    （见 tests/test_keyword_freshness.py）。FULLTEXT 分支要真 MySQL + ngram 索引
+    才跑得动，而那个集成文件默认 skip —— 不拆开的话，MySQL 分支上的过滤条件
+    在默认套件里等于没人守。
     """
     hit_expr = None
     for kw in keywords:
@@ -85,39 +87,49 @@ def _search_by_keywords_like(
         .join(Document, Document.id == DocumentChunk.document_id)
         .where(or_(*[DocumentChunk.content.contains(kw, autoescape=True) for kw in keywords]))
         .where(Document.status == STATUS_COMPLETED)
+        .where(current_document_condition())
         # 排序次键用 id：命中词数相同时保证确定顺序（否则每次查询结果顺序可能抖动）
         .order_by(hit_expr.desc(), DocumentChunk.id)
         .limit(limit)
     )
     if kb_ids is not None:
         stmt = stmt.where(Document.knowledge_base_id.in_(kb_ids))
-
-    rows = db.execute(stmt).all()
-    return [(row[0], int(row[1] or 0)) for row in rows]
+    return stmt
 
 
-def _search_by_keywords_mysql(
+def _search_by_keywords_like(
     db: Session,
     keywords: list[str],
     kb_ids: list[int] | None,
     limit: int,
 ) -> list[tuple[DocumentChunk, int]]:
-    """FULLTEXT ngram 实现（MySQL；索引见迁移 d9e4f1a2b3c5）。
+    """字面匹配实现（SQLite / 测试环境；MySQL 的兜底分支）。
 
-    为什么召回走 FULLTEXT、排序不走它的相关度：排序口径必须与 LIKE 分支
-    **逐字一致**（命中词数 desc, id），否则同一查询在两套环境里结果顺序不同，
-    测试与线上行为对不上。所以这里用 `INSTR(...) > 0` 逐词求和当命中词数
-    （MySQL 里布尔表达式当 1/0 用，每个词自带括号防止运算优先级把式子咬乱）。
+    数据量小（企业内网制度库量级）时精度足够、部署零成本。
+    """
+    rows = db.execute(_statement_like(keywords, kb_ids, limit)).all()
+    return [(row[0], int(row[1] or 0)) for row in rows]
 
-    🔴 **为什么返回前必须过滤 `hit_count > 0`**（2026-10-15 评审实锤 + 真库复现）：
-    ngram_token_size=2 会把查询切成二元组（`ISO27001` → `IS/SO/O2/27/70/01`），
-    NATURAL LANGUAGE MODE 下**任一二元组命中即召回** —— 于是"一个字都不含完整词、
-    只共享某个 2-gram"的块也会被召回（实测：库里没有 ISO27001 完整串时，
-    该查询召回了 9 行、其中 8 行 hit_count=0）。这些 0 分行会按 id 兜底排进
-    关键词候选、参与 RRF，把向量路的真命中挤出 candidate_k —— 正好打在
-    "关键词路补编号/专名词短板"的立项目标上。过滤之后两分支召回语义才真正一致
-    （LIKE 的 OR 条件天然保证 hit_count≥1；FULLTEXT 不保证，所以显式过滤）。
-    代价为零：INSTR 已经在算，只是把 0 分行丢掉。
+
+def _statement_mysql(
+    keywords: list[str], kb_ids: list[int] | None, limit: int
+) -> tuple[object, dict]:
+    """构造 FULLTEXT ngram 分支的语句与参数（**不执行**）。
+
+    拆成"构造 / 执行"两半的理由与 `_statement_like` 相同：这一分支要真 MySQL +
+    ngram 索引才跑得动，而那个集成文件默认 skip，所以谓词存在性必须能在没有库
+    的情况下断言。
+
+    ⚠️ 两条分支的过滤口径**必须逐字一致**（completed + 现行 + 命中词数降序 + id 兜底）。
+    历史上这两条漂移过一次：LIKE 分支的 OR 条件天然保证 hit_count≥1，FULLTEXT 不保证，
+    于是 ngram 的 2-gram 召回把 0 分噪声块带进候选、参与 RRF，把向量路的真命中挤出
+    candidate_k（2026-10-15 真库复现：查 ISO27001 召回 9 行、8 行 hit=0）。
+    修复是显式过滤 `hit_count > 0`；时效谓词这次同时加进两条分支，别再重演。
+
+    为什么召回走 FULLTEXT、排序却不走它的相关度：排序口径必须与 LIKE 分支逐字一致，
+    否则同一查询在两套环境里顺序不同，测试与线上行为对不上。所以这里用
+    `INSTR(...) > 0` 逐词求和当命中词数（MySQL 里布尔表达式当 1/0 用，
+    每个词自带括号防止运算优先级把式子咬乱）。
 
     ⚠️ ngram parser 默认 token 2 字 —— 与提词侧"单字全滤"的口径天然对齐；
     真出现单字词也到不了这里（keyword.py 提前滤掉了）。
@@ -147,17 +159,28 @@ def _search_by_keywords_mysql(
         .join(Document, Document.id == DocumentChunk.document_id)
         .where(match_clause)
         .where(Document.status == STATUS_COMPLETED)
+        .where(current_document_condition())
         .order_by(sa_text("hit_count DESC"), DocumentChunk.id)
         .limit(limit)
     )
     if kb_ids is not None:
         stmt = stmt.where(Document.knowledge_base_id.in_(kb_ids))
+    return stmt, params
 
+
+def _search_by_keywords_mysql(
+    db: Session,
+    keywords: list[str],
+    kb_ids: list[int] | None,
+    limit: int,
+) -> list[tuple[DocumentChunk, int]]:
+    """执行 FULLTEXT ngram 分支。语义见 `_statement_mysql`。"""
+    stmt, params = _statement_mysql(keywords, kb_ids, limit)
     # 参数走执行时传入（`db.execute(stmt, params)`）：挂在 Select.params() 上
     # 在 ORM execute 路径上不会带下去（实测 [parameters: [{}]]）。
     rows = db.execute(stmt, params).all()
     # 🔴 过滤 0 分行：ngram 的 2-gram 召回会带进"不含完整词"的块，
-    # 详见函数 docstring 的实锤说明。不过滤 = 关键词路往融合里注噪声，
+    # 详见 _statement_mysql 的实锤说明。不过滤 = 关键词路往融合里注噪声，
     # 把向量路真命中挤出候选预算。
     return [(row[0], int(row[1] or 0)) for row in rows if int(row[1] or 0) > 0]
 

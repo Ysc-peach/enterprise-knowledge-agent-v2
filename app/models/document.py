@@ -3,7 +3,7 @@
 from datetime import date, datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import BigInteger, Date, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import BigInteger, Date, DateTime, ForeignKey, Integer, String, Text, and_, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -131,3 +131,21 @@ def is_current(doc: "Document | None") -> bool:
     这对应"撤回一次错误的发布"，是刻意接受的行为。
     """
     return doc is not None and doc.superseded_by_id is None and doc.retired_at is None
+
+
+def current_document_condition():
+    """SQL 版的 is_current()。给检索加"只要现行"的过滤时用这个，**别手抄一遍**。
+
+    同一个规则现在有两个形态：Python 侧 `is_current()`（回库之后逐条判），
+    SQL 侧这个（在库里就把非现行挡掉）。两处必须同步改，所以有一条用例
+    （`tests/test_freshness.py::test_sql_condition_agrees_with_is_current`）
+    拿同一批数据比对两者结果 —— 漂移了它会红。
+
+    每次调用返回新对象而不是共享一个 clause：SQLAlchemy 的表达式可以被复用，
+    但共享条件对象在两条分支里各自拼进不同语句，将来谁加了 `.where()` 变体
+    就会互相影响。
+    """
+    return and_(
+        Document.superseded_by_id.is_(None),
+        Document.retired_at.is_(None),
+    )

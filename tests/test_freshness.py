@@ -158,3 +158,51 @@ def test_new_columns_are_nullable_so_existing_rows_survive(tmp_path, monkeypatch
 
     for name in _NEW_COLUMNS:
         assert meta[name]["nullable"] is True, f"{name} 不该是 NOT NULL"
+
+
+# ==================== 两个形态不许漂移 ====================
+
+
+def test_sql_condition_agrees_with_is_current(session_factory):
+    """SQL 谓词与 Python 判定必须圈出同一批文档。
+
+    同一个规则现在有两个形态（在库里挡一次、回库之后再判一次）。两处手写迟早漂移，
+    而漂移的后果是"某条路径漏过滤却没人发现"—— 这条用例就是钉"不许漂"的。
+    """
+    from datetime import date, datetime
+
+    from sqlalchemy import select
+
+    from app.models import KnowledgeBase
+    from app.models.document import Document, current_document_condition, is_current
+
+    def _doc(**kw):
+        base = dict(
+            knowledge_base_id=1, uploader_id=1, filename="f.txt", stored_name="s.txt",
+            file_path="/tmp/s.txt", file_type="txt", file_size=1,
+        )
+        base.update(kw)
+        return Document(**base)
+
+    with session_factory() as db:
+        kb = KnowledgeBase(name="钉一致性", owner_id=1, is_public=True)
+        db.add(kb)
+        db.flush()
+        docs = [
+            _doc(knowledge_base_id=kb.id),                                    # 现行
+            _doc(knowledge_base_id=kb.id, superseded_by_id=99),               # 被取代
+            _doc(knowledge_base_id=kb.id, retired_at=datetime(2026, 1, 1)),   # 已废止
+            _doc(knowledge_base_id=kb.id, effective_date=date(2027, 1, 1)),   # 未来生效，仍现行
+        ]
+        db.add_all(docs)
+        db.flush()
+
+        expected = {d.id for d in docs if is_current(d)}
+        actual = set(
+            db.scalars(select(Document.id).where(current_document_condition())).all()
+        )
+
+    assert actual == expected, (
+        f"is_current() 与 SQL 谓词结果不一致：只在一边出现的是 "
+        f"{(actual - expected) | (expected - actual)}"
+    )
