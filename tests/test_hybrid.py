@@ -129,6 +129,8 @@ def env(monkeypatch):
                 }
                 for h in hits
             ],
+            # (结果, 孤儿数, 非现行数) —— 与 vector_service._hydrate 的返回同构
+            0,
             0,
         )
 

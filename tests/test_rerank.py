@@ -49,8 +49,14 @@ def env(monkeypatch):
         return []
 
     def fake_hydrate(db, hits):
-        # Phase 7 起 _hydrate 返回 (结果, 被跳过的孤儿数)
-        return [dict(r) for r in box["results"]], box.get("skipped_orphans", 0)
+        # _hydrate 返回 (结果, 孤儿数, 非现行数)。非现行数在本文件恒为 0 ——
+        # 时效行为由 tests/test_hydrate_freshness.py 拿**真实** _hydrate 覆盖，
+        # 这里只测重排编排，不该顺手把时效也"测"一遍（那会变成两边都在测替身）。
+        return (
+            [dict(r) for r in box["results"]],
+            box.get("skipped_orphans", 0),
+            box.get("dropped_non_current", 0),
+        )
 
     def fake_keyword_recall(db, query, scope, limit):
         # 关键词路（混合检索）在本文件被替成空路：这里测的是**重排的编排逻辑**，
@@ -409,7 +415,7 @@ def test_prompt_numbering_follows_reranked_order(client, make_user, monkeypatch)
     monkeypatch.setattr(
         vector_service, "_hydrate",
         lambda db, hits: ([_hit(1, 0.9, name="A.txt"), _hit(2, 0.8, name="B.txt"),
-                           _hit(3, 0.7, name="C.txt")], 0),
+                           _hit(3, 0.7, name="C.txt")], 0, 0),
     )
     # 重排把 C（原第三条）顶到第一
     monkeypatch.setattr(

@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.core.exceptions import AppException
 from app.core.response import ErrorCode
-from app.models.document import STATUS_COMPLETED
+from app.models.document import STATUS_COMPLETED, is_current
 from app.models.document_chunk import DocumentChunk
 from app.models.user import User
 from app.rag import embedding, keyword, reranker, vector_store
@@ -210,20 +210,36 @@ def _keyword_recall(
     return hits
 
 
-def _hydrate(db: Session, hits: list[vector_store.SearchHit]) -> tuple[list[dict], int]:
-    """用 Milvus 命中的 chunk_id 回 MySQL 取正文和文件名。
+def _hydrate(
+    db: Session, hits: list[vector_store.SearchHit]
+) -> tuple[list[dict], int, int]:
+    """用 Milvus 命中的 chunk_id 回 MySQL 取正文，并**以 MySQL 为权威复核**。
 
-    返回 `(结果列表, 被跳过的孤儿数)`。
+    返回 `(结果列表, 孤儿数, 非现行数)`。
 
-    **为什么要返回孤儿数**：孤儿向量会白占 top_k 名额，让用户拿到的结果**变少**
+    这一层做三件事，都不是"顺手"：
+
+    1. **权威归属**：`knowledge_base_id` 取 `doc` 上的值，不取 `hit` 上的。
+       Milvus 那份是写入时的副本，重建、库间调整都会让它和 MySQL 不一致；
+       而这个字段最终进 `messages.sources`，是撤权后回放脱敏的**唯一判据**。
+       关键词路（`_keyword_recall`）本来用的就是 `doc.knowledge_base_id`，
+       两条路口径不同才是真问题。
+    2. **时效复核**：非现行（被取代 / 已废止）的文档命中一律丢弃并单独计数。
+       向量库里那份向量还在，检索照样命中 —— 挡在 SQL 侧只挡住了关键词路。
+    3. **孤儿口径**：块在、文档行没了，也算孤儿（同一种"占名额但不给内容"），
+       以前它带着 `"(文档已删除)"` 的文件名把正文照原样返回，还不进计数。
+
+    **为什么要把两个计数都返回**：它们白占 top_k 名额，让用户拿到的结果**变少**
     ——而这一点以前只体现在日志里。实测踩过一次：为了查"为什么只返回 1 条"
     把 limit、索引、一致性、加载状态全查了一遍，最后才发现是别的知识库的孤儿向量
-    在占名额。有了这个计数，那次排查就变成看一个数字。
+    在占名额。有了计数，那次排查就变成看两个数字。
+    （孤儿数与非现行数不能合并成一个：前者是"清理没跑完"，后者是"内容治理"，
+    查的方向完全不同。）
 
     Milvus 里刻意不存正文（大文本不适合放向量库），所以必须要回库取。批量取，避免 N+1。
     """
     if not hits:
-        return [], 0
+        return [], 0, 0
 
     chunk_ids = [h.chunk_id for h in hits]
     doc_ids = sorted({h.document_id for h in hits})
@@ -231,29 +247,44 @@ def _hydrate(db: Session, hits: list[vector_store.SearchHit]) -> tuple[list[dict
     doc_map = {d.id: d for d in document_repository.get_by_ids(db, doc_ids)}
 
     results: list[dict] = []
-    skipped = 0
+    skipped_orphans = 0
+    dropped_non_current = 0
     for hit in hits:
         chunk = chunk_map.get(hit.chunk_id)
-        if chunk is None:
+        doc = doc_map.get(hit.document_id)
+        if chunk is None or doc is None:
             # Milvus 里还有、MySQL 里已经没了 = 孤儿向量。
             # 正常不该出现（删文档会同步删向量），出现说明有一次清理没跑完，
             # 记一条日志、计数一个，但不要让它把整个检索搞崩。
-            logger.warning("检索命中孤儿向量 chunk_id=%s（MySQL 中已不存在）", hit.chunk_id)
-            skipped += 1
+            logger.warning(
+                "检索命中孤儿向量 chunk_id=%s（%s 在 MySQL 中已不存在）",
+                hit.chunk_id, "切块" if chunk is None else "所属文档",
+            )
+            skipped_orphans += 1
             continue
-        doc = doc_map.get(hit.document_id)
+        if not is_current(doc):
+            # 静默丢掉是最坏的选择：用户会以为"库里没有"，而实际上是有一份但过期了
+            logger.info(
+                "检索命中非现行文档，已丢弃 chunk_id=%s document_id=%s 被取代=%s 废止=%s",
+                hit.chunk_id, doc.id, doc.superseded_by_id, doc.retired_at,
+            )
+            dropped_non_current += 1
+            continue
         results.append(
             {
                 "chunk_id": chunk.id,
                 "document_id": chunk.document_id,
-                "document_name": doc.filename if doc else "(文档已删除)",
-                "knowledge_base_id": hit.knowledge_base_id,
+                "document_name": doc.filename,
+                "knowledge_base_id": doc.knowledge_base_id,
                 "page_number": chunk.page_number,
                 "score": hit.score,
                 "content": chunk.content,
+                # 凭证字段：答案要能写出"依据《X》2024修订 · 生效 2024-03-01"
+                "effective_date": doc.effective_date,
+                "version_tag": doc.version_tag,
             }
         )
-    return results, skipped
+    return results, skipped_orphans, dropped_non_current
 
 
 # "没重排"的原因。排障时这三者的含义差别很大，所以显式给出来而不是只给一个 false：
@@ -320,7 +351,7 @@ def search(
         return {
             "query": query, "top_k": top_k, "searched_kb_ids": [], "results": [],
             "reranked": False, "rerank_skipped_reason": RERANK_SKIP_NO_SCOPE,
-            "candidate_k": 0, "skipped_orphans": 0,
+            "candidate_k": 0, "skipped_orphans": 0, "dropped_non_current": 0,
         }
 
     use_rerank = bool(rerank) and settings.RAG_RERANK_ENABLED
@@ -350,7 +381,7 @@ def search(
         hit_map.setdefault(h.chunk_id, h)
     fused_hits = [hit_map[cid] for cid, _ in fused_order if cid in hit_map]
 
-    results, skipped_orphans = _hydrate(db, fused_hits)
+    results, skipped_orphans, dropped_non_current = _hydrate(db, fused_hits)
 
     # 给每条结果标**召回来源**（vector / keyword / both）—— 两条路的分数语义不同：
     # 仅关键词命中的 score 是词项覆盖率，不是余弦相似度；展示层据此把这类显示为
@@ -381,10 +412,10 @@ def search(
     # hybrid= 后是两路各自的原始命中数（融合前）——"为什么结果变了"看这里。
     logger.info(
         "检索 user=%s scope=%s hybrid=%s 向量/关键词=%s/%s 候选=%s hits=%s reranked=%s "
-        "跳过的孤儿=%s top_scores=%s",
+        "跳过的孤儿=%s 丢弃的非现行=%s top_scores=%s",
         user.username, "ALL" if scope is None else scope,
         settings.RAG_HYBRID_ENABLED, len(vector_hits), len(keyword_hits),
-        candidate_k, len(results), reranked, skipped_orphans,
+        candidate_k, len(results), reranked, skipped_orphans, dropped_non_current,
         "/".join("%.3f" % r["score"] for r in results[:5]) or "-",
     )
     return {
@@ -397,6 +428,9 @@ def search(
         "rerank_skipped_reason": skip_reason,
         # 因为 Milvus 里残留孤儿而被跳过的条数：不为 0 说明检索结果被"吃掉"了几条
         "skipped_orphans": skipped_orphans,
+        # 命中了但被时效挡掉的条数：不为 0 说明"库里其实有答案，只是那份不可信了"。
+        # 和孤儿数分开是因为排查方向完全不同（清理没跑完 vs 内容治理）。
+        "dropped_non_current": dropped_non_current,
         "candidate_k": candidate_k,
     }
 
