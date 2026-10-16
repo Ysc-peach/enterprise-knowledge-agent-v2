@@ -20,13 +20,22 @@
 
 import logging
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models.document import STATUS_COMPLETED, Document
+from app.models.document import (
+    STATUS_COMPLETED,
+    Document,
+    current_document_condition,
+    is_current,
+)
 from app.models.user import User
-from app.repositories import document_chunk_repository, knowledge_repository
+from app.repositories import (
+    document_chunk_repository,
+    document_repository,
+    knowledge_repository,
+)
 from app.services import knowledge_service, vector_service
 
 logger = logging.getLogger(__name__)
@@ -49,7 +58,10 @@ def search_knowledge(
     if not keyword:
         # 模型偶尔会给出空查询，直接挡掉：既省一次 embedding，也避免拿到无意义结果
         logger.warning("Agent 检索工具收到空查询，已跳过")
-        return {"results": [], "searched_kb_ids": [], "reranked": False, "skipped_orphans": 0}
+        return {
+            "results": [], "searched_kb_ids": [], "reranked": False,
+            "skipped_orphans": 0, "dropped_non_current": 0,
+        }
 
     return vector_service.search(
         db,
@@ -106,9 +118,14 @@ def _match_document(db: Session, keyword: str, scope) -> tuple[Document | None, 
     而且检索侧（`vector_service`）本来就要求 completed，两边口径必须一致 ——
     否则会出现"检索搜不到、文档任务却取到了"的偏差。
 
-    同名多份时的取舍：**先取名字最短的**（最短 = 最接近查询词），
-    **同长再取最新上传的**（用户说《管理制度汇编》多半指 2025 版而不是 2024 版；
-    原先的次键是 id 升序 = 永远选旧的，是静默的错版本）。
+    同名多份时的取舍：**现行优先 → 名字最短 → 最新上传**。
+
+    为什么"现行"要排在"名字最短"和"上传更晚"之前：一个名字往往同时命中新旧两版
+    （《差旅办法》和《差旅办法-2023》都含"差旅办法"），而旧版经常是**后来才补档上传**的
+    —— 按 `created_at` 倒序会稳定挑中被取代的那份。这一级排序就是为它加的。
+
+    注意这里**不挡掉**非现行文档：用户明确点名"就要 2023 那版"时读它是正确行为，
+    挡掉等于听不懂。命中之后的时效标记由 `get_document` 带出、`build_context` 渲染。
 
     返回 `(命中的文档, 可见候选数)` —— 候选数 > 1 说明这个名字有歧义，
     由调用方写进轨迹（用户至少有机会知道"有两份，取了新的那份"）。
@@ -118,6 +135,7 @@ def _match_document(db: Session, keyword: str, scope) -> tuple[Document | None, 
         .where(Document.filename.contains(keyword, autoescape=True))
         .where(Document.status == STATUS_COMPLETED)
         .order_by(
+            case((current_document_condition(), 0), else_=1),
             func.length(Document.filename),
             Document.created_at.desc(),
             Document.id.desc(),
@@ -182,9 +200,16 @@ def get_document(
         logger.info("文档工具命中文档但无可用正文 doc_id=%s", doc.id)
         return {"results": [], "searched_kb_ids": scope, "matched": 0, "candidates": candidates}
 
+    # 被取代的那份要能说出"现行的是谁" —— 只标"非现行"对用户没有可操作性，
+    # 生成时那句"现行版本是《X》"要靠这个名字。多一条按主键的查询，只在非现行时发生。
+    superseded_by_name = None
+    if doc.superseded_by_id is not None:
+        successor = document_repository.get_by_ids(db, [doc.superseded_by_id])
+        superseded_by_name = successor[0].filename if successor else None
+
     logger.info(
-        "文档工具命中 name=%r -> doc_id=%s chunks=%s 字数=%s 候选=%s",
-        keyword[:40], doc.id, len(chunks), len(content), candidates,
+        "文档工具命中 name=%r -> doc_id=%s chunks=%s 字数=%s 候选=%s 现行=%s",
+        keyword[:40], doc.id, len(chunks), len(content), candidates, is_current(doc),
     )
     return {
         "results": [
@@ -199,6 +224,11 @@ def get_document(
                 # 前端对 None 的显示是"整篇文档"；编 1.0 会显示成"相似度 100%"，是假精度。
                 "score": None,
                 "content": content,
+                # 时效：点名的旧版照样给，但必须带标记（渲染见 rag/prompt.build_context）
+                "is_current": is_current(doc),
+                "superseded_by_name": superseded_by_name,
+                "version_tag": doc.version_tag,
+                "effective_date": doc.effective_date,
             }
         ],
         "searched_kb_ids": scope,
@@ -257,7 +287,17 @@ def list_documents(
             "filename": d.filename,
             "knowledge_base_id": d.knowledge_base_id,
             "knowledge_base_name": kb_map.get(d.knowledge_base_id, "(知识库已删除)"),
+            # 清单不隐藏失效文档（目录就该有目录的样子），但必须标出来 ——
+            # 一份"已被取代"的制度混在目录里和现行长得一样，用户无从分辨。
+            "is_current": is_current(d),
+            "version_tag": d.version_tag,
         }
         for d in rows
     ]
-    return {"items": items, "truncated": truncated, "searched_kb_ids": scope}
+    return {
+        "items": items,
+        "truncated": truncated,
+        # 调用方靠它在答案里说明「其中 N 份已失效」，不说明就等于没说
+        "non_current": sum(1 for i in items if not i["is_current"]),
+        "searched_kb_ids": scope,
+    }

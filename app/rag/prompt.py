@@ -69,6 +69,27 @@ def _page_text(page_number: int | None) -> str:
     return f"（第 {page_number} 页）" if page_number is not None else ""
 
 
+def _freshness_note(item: dict) -> str:
+    """资料块的时效标注；没有时效字段（旧形状的结果）返回空串，不多占一行。
+
+    刻意插在"来源"与"正文"之间 —— 模型读到的顺序就应该是
+    「这是哪份 → 这份还可不可信 → 内容」，把警告放到正文后面就晚了。
+
+    为什么点名命中的旧版不直接挡掉、只是标注：用户说"对比新旧两版"时读旧版是正确行为，
+    系统替他拒绝只会显得听不懂；但**不标注**同样错 —— 那样"按 2023 版是 500 元"
+    这句话就没有任何东西拦得住。取舍见 `app/agent/tools.py` 的模块说明。
+    """
+    if item.get("is_current", True) is False:
+        successor = item.get("superseded_by_name")
+        tail = f"，现行版本是《{successor}》" if successor else ""
+        return f"    ⚠️ 非现行：该文档已被取代{tail}；除非用户明确点名这一份，不要以它为准"
+
+    tag = item.get("version_tag")
+    effective = item.get("effective_date")
+    parts = [p for p in (tag, f"生效 {effective}" if effective else None) if p]
+    return f"    版本：{' · '.join(parts)}" if parts else ""
+
+
 def build_context(results: list[dict], max_chars: int) -> tuple[str, list[dict]]:
     """把检索结果拼成带编号的上下文。
 
@@ -96,7 +117,9 @@ def build_context(results: list[dict], max_chars: int) -> tuple[str, list[dict]]
             item.get("document_name") or "(未知文档)",
             _page_text(item.get("page_number")),
         )
-        block = header + "\n" + content
+        note = _freshness_note(item)
+        prefix = header + ("\n" + note if note else "")
+        block = prefix + "\n" + content
 
         if used + len(block) + 2 > max_chars:
             if adopted:
@@ -107,10 +130,10 @@ def build_context(results: list[dict], max_chars: int) -> tuple[str, list[dict]]
                 )
                 break
             # 第一条就超长：截断它的正文，保证至少有一段资料可答
-            room = max_chars - used - len(header) - 1
+            room = max_chars - used - len(prefix) - 1
             if room <= 0:
                 break
-            block = header + "\n" + content[:room]
+            block = prefix + "\n" + content[:room]
 
         blocks.append(block)
         adopted.append(item)
