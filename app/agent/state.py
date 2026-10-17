@@ -70,6 +70,10 @@ class AgentState(TypedDict, total=False):
     answer_mode: str          # grounded / no_evidence / smalltalk（见 graph.py 的常量）
     steps: list[dict]         # 轨迹：[{"node": "retrieve", "ms": 820, "iteration": 1}]
     usage: dict               # token 累计 {input_tokens, output_tokens, total_tokens}
+    # 答案里**越界**的引用编号（模型写了 [7] 而本次只有 3 条资料）。
+    # 它必须由 `citation_guard` 单独带着走：`answer` 里的越界编号已经被剔掉了，
+    # 只读文本的度量会永远量到"引用 100% 正确"。
+    citation_invalid: list[int]
 
     # ---------- 异常兜底 ----------
     error: str | None

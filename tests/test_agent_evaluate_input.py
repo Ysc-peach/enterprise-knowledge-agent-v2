@@ -197,12 +197,13 @@ def test_judge_is_told_it_will_not_see_bodies(client, make_user, agent):
     还会顺着文件名编内容 —— 提示词里写清"下面是清单，不是原文"，
     它才知道自己的判据只有文件名与页码。
 
-    断言要盯在**第一句**（那句对输入的描述）和"不要复述/猜测内容"那句：
+    断言要盯在**开头那段**（对输入的描述）和"不要复述/猜测内容"那句：
     只查"整个常量里有没有『清单』两个字"是空的 —— RETRY 那条说明里也带"清单"，
     把第一句改回"一批已检索到的资料"照样绿（Mutation 实测出来的）。
+    取"段"而不是取"行"：那句描述本身跨了两行（中文提示词按语义换行）。
     """
-    first_line = graph_mod.EVALUATE_SYSTEM.splitlines()[0]
-    assert "清单" in first_line and "没有正文" in first_line, (
-        f"判断器被告知它会读到内容：{first_line}"
+    head = graph_mod.EVALUATE_SYSTEM.split("\n\n")[0]
+    assert "清单" in head and "没有正文" in head, (
+        f"判断器被告知它会读到内容：{head}"
     )
     assert "不要复述" in graph_mod.EVALUATE_SYSTEM, "没告诫它别猜正文内容"

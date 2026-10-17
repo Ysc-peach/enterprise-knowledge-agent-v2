@@ -46,7 +46,7 @@ from app.agent import tools
 from app.agent.state import AgentState
 from app.config import settings
 from app.models.user import User
-from app.rag import llm, prompt
+from app.rag import citation_guard, llm, prompt
 from app.services import memory_service
 
 logger = logging.getLogger(__name__)
@@ -696,14 +696,27 @@ def build_graph(db: Session, user: User, kb_ids: list[int] | None = None, top_k:
             user_message,
             history=state.get("history") or [],
         )
+        # 引用编号的出口校验（见 `citation_guard`）。这里能改写答案 ——
+        # Agent 的流式也是在 `done` 里一次给完整答案，没有"已经吐出去收不回的字"，
+        # 所以在 generate 里改一次，两条 Agent 路径就都覆盖到了。
+        display, invalid_cites = citation_guard.guard(out["answer"], len(adopted))
+        if invalid_cites:
+            logger.warning(
+                "答案含越界引用编号，已剔除并补说明：%s（本次资料 %s 条）",
+                invalid_cites, len(adopted),
+            )
         return {
-            "answer": out["answer"],
+            "answer": display,
             "hit": True,
             # sources 由 prompt.build_sources 从 adopted 生成 —— 编号与上下文里的 [n] 一一对应
             "sources": sources,
             "answer_mode": ANSWER_GROUNDED,
+            # 剔掉了什么编号要单独留痕：答案文本已经被粉刷过，
+            # 只读文本的度量会永远量到"100% 引用正确"（见 citation_guard 模块说明第 3 条）
+            "citation_invalid": invalid_cites,
             "steps": state.get("steps", []) + [
-                _step("generate", started, mode="依据资料", adopted=len(adopted))
+                _step("generate", started, mode="依据资料", adopted=len(adopted),
+                      **({"invalid_citations": invalid_cites} if invalid_cites else {}))
             ],
             "usage": _accumulate(state.get("usage"), out["usage"] or {}),
         }

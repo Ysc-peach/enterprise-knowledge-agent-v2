@@ -97,6 +97,16 @@ class ChatResponse(BaseModel):
     skipped_orphans: int = Field(
         default=0, description="因命中孤儿向量而被跳过的条数（不为 0 说明检索结果被吃掉了几条）"
     )
+    citation_invalid: list[int] = Field(
+        default_factory=list,
+        description=(
+            "本次答案里**越界**的引用编号（模型写了 [7] 而实际只有 3 条资料），"
+            "由 `app/rag/citation_guard.py` 在校验时剔掉并补一句说明。"
+            "空列表 = 这次引用全对。"
+            "⚠️ 度量引用正确率必须读这个字段：答案文本里的越界编号已经被删掉了，"
+            "只数文本会得到虚假的 100%。"
+        ),
+    )
     conversation_id: int | None = Field(
         default=None,
         description="本次问答所属的会话 id（Phase 9）。首次不传 conversation_id 时由后端隐式创建，"

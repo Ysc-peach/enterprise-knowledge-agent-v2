@@ -64,6 +64,14 @@ class AgentChatResponse(BaseModel):
     iterations: int = Field(description="实际检索轮数；0 表示判定为「不需要查知识库」")
     steps: list[AgentStep] = Field(default_factory=list, description="执行轨迹，按发生顺序")
     usage: ChatUsage | None = Field(default=None, description="本次**全部** LLM 调用的 token 合计")
+    citation_invalid: list[int] = Field(
+        default_factory=list,
+        description=(
+            "答案里被剔掉的**越界**引用编号（见 `app/rag/citation_guard.py`）。"
+            "与纯 RAG 那条路同一个字段名、同一套口径 —— "
+            "度量只能读字段，不能读答案文本（越界的已经被删了）。"
+        ),
+    )
     elapsed_ms: int = Field(description="端到端耗时（毫秒）")
     conversation_id: int | None = Field(
         default=None,

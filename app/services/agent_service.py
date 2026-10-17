@@ -204,6 +204,9 @@ def answer(
         # 本次**没取过任何数**（寒暄 / 空检索）：给 [] 表示这一点；用 None 会和"不限范围"撞语义。
         "searched_kb_ids": final.get("searched_kb_ids") if fetched else [],
         "answer_mode": final.get("answer_mode") or ANSWER_NO_EVIDENCE,
+        # 被 `citation_guard` 剔掉的越界引用编号。答案文本里已经看不到了，
+        # 只有这个字段能告诉度量"模型这次编了几个不存在的来源"。
+        "citation_invalid": final.get("citation_invalid") or [],
         "iterations": iterations,
         "steps": steps,
         "usage": usage,
@@ -234,6 +237,7 @@ def answer(
             "model": settings.LLM_MODEL,
             "usage": usage,
             "iterations": iterations,
+            "citation_invalid": result["citation_invalid"],
             "searched_kb_ids": result["searched_kb_ids"],
             "elapsed_ms": elapsed,
             # 轨迹一起存：它是"这次为什么绕了两圈"的唯一证据。
@@ -408,6 +412,7 @@ def _agent_stream_events(
         answer = final.get("answer") or ""
         hit = bool(final.get("hit"))
         answer_mode = final.get("answer_mode") or ANSWER_NO_EVIDENCE
+        citation_invalid = final.get("citation_invalid") or []
         # "取过数"与"检索轮数"分开判（见非流式同处的说明）：文档任务取到了全文、
         # 但 iterations=0 —— 用 iterations 判会把它的检索范围标成"没查任何库"。
         fetched = final.get("fetched")
@@ -424,6 +429,7 @@ def _agent_stream_events(
             "answer_mode": answer_mode,
             "iterations": iterations,
             "searched_kb_ids": searched_kb_ids,
+            "citation_invalid": citation_invalid,
             "model": settings.LLM_MODEL,
             # 只在客户端本来就传了时回显：新建的会话要等落库成功才有权威 id
             "conversation_id": conversation_id,
@@ -453,6 +459,7 @@ def _agent_stream_events(
                     "model": settings.LLM_MODEL,
                     "usage": usage,
                     "iterations": iterations,
+                    "citation_invalid": citation_invalid,
                     "searched_kb_ids": searched_kb_ids,
                     "elapsed_ms": elapsed,
                     # 轨迹一起存：它是"这次为什么绕了两圈"的唯一证据。

@@ -43,7 +43,7 @@ from app.core.response import ErrorCode
 from app.db import session as db_session
 from app.models.conversation import Conversation
 from app.models.user import User
-from app.rag import llm, prompt
+from app.rag import citation_guard, llm, prompt
 from app.services import conversation_service, memory_service, vector_service
 
 logger = logging.getLogger(__name__)
@@ -192,6 +192,9 @@ def _turn_meta(data: dict, source: str) -> dict:
         "rerank_skipped_reason": data.get("rerank_skipped_reason"),
         "skipped_orphans": data.get("skipped_orphans", 0),
         "searched_kb_ids": data.get("searched_kb_ids"),
+        # 越界引用编号。存进 meta 是**度量与复盘唯一能拿到它的地方** ——
+        # `answer` 里那些编号已经被剔掉了，只读文本会以为引用全对。
+        "citation_invalid": data.get("citation_invalid") or [],
     }
 
 
@@ -215,6 +218,15 @@ def answer(
         return _persist(db, conv, query, _no_hit(query, prep.scope, prep.found, conv.id))
 
     got = llm.chat(prep.system, prep.user_message, history=prep.history)
+    # 引用编号的出口校验（见 `citation_guard`）。`len(prep.sources)` 就是上下文里的
+    # 最大编号 —— sources 与 adopted 同源（`build_prompt_and_sources`），所以这里
+    # 不可能出现"答案的 [3] 有效而引用列表只有 2 条"的错位。
+    display, invalid_cites = citation_guard.guard(got["answer"], len(prep.sources))
+    if invalid_cites:
+        logger.warning(
+            "答案含越界引用编号，已剔除并补说明：%s（本次资料 %s 条）",
+            invalid_cites, len(prep.sources),
+        )
 
     logger.info(
         "RAG 问答完成 user=%s conv=%s 历史=%s轮 summary=%s字 memory=%s字 scope=%s hits=%s "
@@ -228,15 +240,16 @@ def answer(
         len(prep.found["results"]),
         len(prep.sources),
         prep.found["reranked"],
-        len(got["answer"]),
+        len(display),
         (got["usage"] or {}).get("total_tokens"),
     )
     return _persist(db, conv, query, {
         "query": query,
-        "answer": got["answer"],
+        "answer": display,
         "hit": True,
         "sources": prep.sources,
         "searched_kb_ids": prep.scope,
+        "citation_invalid": invalid_cites,
         "model": settings.LLM_MODEL,
         "usage": got["usage"],
         "finish_reason": got["finish_reason"],
@@ -434,12 +447,26 @@ def _stream_events(
         len(answer), (usage or {}).get("total_tokens"),
     )
 
+    # 引用编号越界：**只追加说明，不剔除**。
+    # 非流式可以改写答案，流式的字已经发到屏幕上 —— 悄悄吃掉用户正在读的内容，
+    # 比留一个点不开的编号更坏（口径差别写在 `citation_guard` 模块说明第 2 条）。
+    invalid_cites = citation_guard.find_invalid(answer, len(plan.sources))
+    note = citation_guard.notice(invalid_cites, len(plan.sources))
+    if note:
+        logger.warning(
+            "流式答案含越界引用编号，已追加说明：%s（本次资料 %s 条）",
+            invalid_cites, len(plan.sources),
+        )
+        yield {"event": "delta", "data": {"text": note}}
+        answer += note        # 落库与 done 都带上，三者必须是同一段文字
+
     data = {
         "query": query,
         "answer": answer,
         "hit": True,
         "sources": plan.sources,
         "searched_kb_ids": plan.scope,
+        "citation_invalid": invalid_cites,
         "model": settings.LLM_MODEL,
         "usage": usage,
         "finish_reason": finish_reason,
