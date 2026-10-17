@@ -1,6 +1,8 @@
 """文档数据访问。只负责查/写数据库，不做权限判断。"""
 
-from sqlalchemy import select
+from datetime import datetime
+
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.models.document import STATUS_COMPLETED, STATUS_FAILED, Document
@@ -79,8 +81,61 @@ def create(
     return doc
 
 
+def mark_superseded(db: Session, *, old_id: int, by_id: int) -> Document:
+    """把 `old` 标成"被 `by` 取代"。只 flush 不 commit（事务边界归 service）。
+
+    三条拒绝都是**数据完整性**，不是业务规则：
+
+      · 自引用 → 这份文档自己取代自己，从此永久不现行且没人能解释为什么；
+      · 取代者不存在 → 造出悬空指针，后果和"删掉新版没清指针"完全一样
+        （见 `delete()` 的说明）；`ondelete="SET NULL"` 只对真执行外键的引擎有效，
+        所以不能指望数据库替我们兜这个。
+      · 被标记的文档不存在 → 同上，写了一个没人能读回来的状态。
+
+    抛 ValueError 而不是 AppException：这是调用方写错了代码，不是用户请求非法。
+    """
+    if old_id == by_id:
+        raise ValueError("mark_superseded: 不能取代自己")
+    successor = db.get(Document, by_id)
+    if successor is None:
+        raise ValueError(f"mark_superseded: 取代者 {by_id} 不存在，会留下悬空指针")
+    doc = db.get(Document, old_id)
+    if doc is None:
+        raise ValueError(f"mark_superseded: 文档 {old_id} 不存在")
+
+    doc.superseded_by_id = by_id
+    db.flush()
+    return doc
+
+
+def mark_retired(db: Session, *, document_id: int, when: datetime) -> Document:
+    """把文档标成已废止。`when` 由调用方给（不写 `now()`）——
+    评测语料要构造"三年前就废止了"这种情形，取当前时间就没法测。
+    """
+    doc = db.get(Document, document_id)
+    if doc is None:
+        raise ValueError(f"mark_retired: 文档 {document_id} 不存在")
+
+    doc.retired_at = when
+    db.flush()
+    return doc
+
+
 def delete(db: Session, doc: Document) -> None:
-    """删除文档，chunk 由 ORM cascade 一起删。"""
+    """删除文档，chunk 由 ORM cascade 一起删。
+
+    ⚠️ 还要**显式**把指向它的 `superseded_by_id` 清成 NULL。
+    模型上写了 `ondelete="SET NULL"`，但那只在真执行外键的引擎上有效 ——
+    测试库（SQLite）没开 `PRAGMA foreign_keys`，于是删掉新版会让旧版指针悬空，
+    而 `is_current()` 见非空即判"不现行" → 那份旧版**永久隐身**，
+    没有日志、没有计数，检索只是安静地少了一条。
+    跨引擎行为必须一致，所以这里显式做；数据库约束退化为非 ORM 写入时的兜底。
+    """
+    db.execute(
+        update(Document)
+        .where(Document.superseded_by_id == doc.id)
+        .values(superseded_by_id=None)
+    )
     db.delete(doc)
     db.flush()
 
