@@ -61,14 +61,17 @@ ANALYZE_MAX_TOKENS = 32
 MAX_DOC_FETCH = 3
 
 # ---- 文档任务的预算算法（fetch_docs）----
-# 🔴 不变量：**所有进上下文的正文 + 每块的标题余量 ≤ RAG_MAX_CONTEXT_CHARS**。
+# 🔴 不变量：**所有进上下文的正文 + 每块的标题与围栏余量 ≤ RAG_MAX_CONTEXT_CHARS**。
 # 违反它的后果不是报错，而是下游 build_context 静默丢掉整块 ——
 # "对比"会悄悄变成"只看第一份"，答案看上去一切正常。所以这里的每个数字
 # 都服从这条不变量，宁少取、不超支。
 #
-# 每个块（整篇文档 / 检索片段）在上下文里除正文还有标题行
-# （"[n] 来源：文件名（第 X 页）" + 块间空行），按 60 字预留。
-PER_BLOCK_OVERHEAD = 60
+# 每块的"非正文"开销（"[n] 来源：文件名（第 X 页）" + 时效行 + 数据围栏声明 + 块间空行）
+# 由 `prompt.block_structural_overhead()` 用**真实的拼装函数**算出来。
+# 原先这里写死 60：那是拍的，文件名一长或上下文多加一行就会低估，
+# 而低估的表现正是上面说的那种静默丢块。正文每行的引用前缀另算，
+# 走 `prompt.body_budget`（它也管这件事，见那里）。
+PER_BLOCK_OVERHEAD = prompt.block_structural_overhead()
 # 单份文档取"整篇"至少要给到的字数。给不够就不取整篇了 ——
 # 取 300 字的"全文"做总结没有意义，不如把额度让给别的名字（降级为检索片段）。
 MIN_DOC_BUDGET = 400
@@ -346,8 +349,8 @@ def build_graph(db: Session, user: User, kb_ids: list[int] | None = None, top_k:
         names_all = list(state.get("doc_names") or [])
         total = settings.RAG_MAX_CONTEXT_CHARS
 
-        # ---- 阶段 A：整篇取数（不变量：正文总量 + 每块标题余量 ≤ 总预算）----
-        # 每个名字最终最多产生一个块（全文或片段），所以按**全部名字**数留标题余量。
+        # ---- 阶段 A：整篇取数（不变量：正文总量 + 每块结构余量 ≤ 总预算）----
+        # 每个名字最终最多产生一个块（全文或片段），所以按**全部名字**数留非正文余量。
         n = max(1, len(names_all))
         capacity = total - PER_BLOCK_OVERHEAD * n
         budget = capacity // n
@@ -358,7 +361,13 @@ def build_graph(db: Session, user: User, kb_ids: list[int] | None = None, top_k:
             # 给每个被裁的名字预留一段片段的额度 —— 否则"少取几份"会退化成
             # "留下的那份吃光一切，其余的连片段都进不来"，对比只剩半边。
             # （reserve 是**尽力**预留：真正的硬保证是阶段 B 按实时余量装填。）
-            reserve = SEARCH_SNIPPET_MIN * len(dropped_names)
+            #
+            # 🔴 但预留不能超过"额度里真装得下几条片段"。装不下还硬预留，`budget` 会
+            # 塌到 1 字，留下的那份也被截成空正文 —— 实测踩过（500 字下限预算 + 点名 3 份）：
+            # 结果是 `build_context` 拿不到任何正文，界面显示"没有找到相关内容"，
+            # 而系统其实找到了文档。宁可让留下的那份有内容、其余如实报缺。
+            affordable = max(0, capacity // (SEARCH_SNIPPET_MIN + PER_BLOCK_OVERHEAD))
+            reserve = SEARCH_SNIPPET_MIN * min(len(dropped_names), affordable)
             budget = max(1, capacity - reserve) // keep
             names = names_all[:keep]
             logger.info(
@@ -369,7 +378,7 @@ def build_graph(db: Session, user: User, kb_ids: list[int] | None = None, top_k:
             names = names_all
 
         docs: list[dict] = []
-        truncated: list[str] = []
+        truncated: list[tuple[str, int]] = []   # (文档名, 实际留下的字数)
         missed: list[str] = []      # 没匹配到整篇的名字（名字对不上 / 文档不可用）
         ambiguous: list[str] = []   # 匹配到多份候选的名字（已按"新的优先"取了一份）
         scope = None
@@ -384,13 +393,21 @@ def build_graph(db: Session, user: User, kb_ids: list[int] | None = None, top_k:
                 # "有歧义"只在**真命中**时记：未命中时候选数没有意义
                 ambiguous.append(name)
             item = results[0]
-            if len(item.get("content") or "") > budget:
-                item = {**item, "content": item["content"][:budget]}
-                truncated.append(item["document_name"])
+            raw = item.get("content") or ""
+            # 预算里要先扣掉**围栏每行的前缀**，所以截断长度 ≠ budget（见 body_budget）
+            keep = prompt.body_budget(budget, raw)
+            if keep < len(raw):
+                item = {**item, "content": raw[:keep]}
+                truncated.append((item["document_name"], keep))
             docs.append(item)
 
         # ---- 阶段 B：没拿到整篇的名字 → 补一次检索（每个名字最多装一条片段）----
-        used = sum(len(d.get("content") or "") for d in docs)
+        # used 记的是**进上下文的代价**（正文 + 围栏前缀），不是正文字数：
+        # 两者不一致时，阶段 B 会以为还有余量，实际拼出来超限 → 又被静默丢块。
+        used = sum(
+            len(d.get("content") or "") + prompt.fence_overhead(d.get("content") or "")
+            for d in docs
+        )
         searched_names = missed + dropped_names
         uncovered: list[str] = []   # 补检索也一无所获（或额度耗尽）的名字
         for i, name in enumerate(searched_names):
@@ -407,9 +424,14 @@ def build_graph(db: Session, user: User, kb_ids: list[int] | None = None, top_k:
                 body = (hit.get("content") or "").strip()
                 if not body:
                     continue
-                limit = min(SEARCH_SNIPPET_CHARS, room)
-                docs.append({**hit, "content": body[:limit]})
-                used += min(len(body), limit)
+                # 同样先扣围栏：这里的 used 是"进上下文的代价"，不是"正文字数"
+                limit = prompt.body_budget(min(SEARCH_SNIPPET_CHARS, room), body)
+                if limit <= 0:
+                    # 余量只够放标记行、放不下正文 —— 这等于没补上，不能记成已覆盖
+                    break
+                cut = body[:limit]
+                docs.append({**hit, "content": cut})
+                used += limit + prompt.fence_overhead(cut)
                 filled = True
                 break  # 每个名字最多装一条：装多了块数失控，标题余量的预留就不成立
             if not filled:
@@ -451,8 +473,11 @@ def build_graph(db: Session, user: User, kb_ids: list[int] | None = None, top_k:
                 % "、".join(uncovered)
             )
         if truncated:
+            # 报的是**实际留下的字数**（每份因行数不同而略有差异，取最小的那个说，
+            # 说大了就是骗用户）
             notes.append(
-                "以下文档较长，仅纳入前约 %s 字：%s" % (budget, "、".join(truncated))
+                "以下文档较长，仅纳入前约 %s 字：%s"
+                % (min(k for _, k in truncated), "、".join(n for n, _ in truncated))
             )
         if ambiguous:
             notes.append(
@@ -471,7 +496,7 @@ def build_graph(db: Session, user: User, kb_ids: list[int] | None = None, top_k:
         if missed:
             detail["missed"] = " | ".join(missed)
         if truncated:
-            detail["truncated"] = " | ".join(truncated)
+            detail["truncated"] = " | ".join(n for n, _ in truncated)
         if ambiguous:
             detail["ambiguous"] = " | ".join(ambiguous)
 

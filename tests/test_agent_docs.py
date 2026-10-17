@@ -52,9 +52,15 @@ def _hit(chunk_id: int = 1, name: str = "员工手册.txt",
     }
 
 
-def _docitem(chunk_id: int, doc_id: int, name: str, content: str, kb: int = 1) -> dict:
-    """文档任务的全文块（score=None —— 文档级命中没有"相似度"这个概念）。"""
-    return {
+def _docitem(chunk_id: int, doc_id: int, name: str, content: str, kb: int = 1,
+             **extra) -> dict:
+    """文档任务的全文块（score=None —— 文档级命中没有"相似度"这个概念）。
+
+    `**extra` 给时效字段用（`is_current` / `superseded_by_name` / `version_tag`）：
+    它们会让上下文里多一行时效标记，从而改变每块的**非正文开销** ——
+    预算相关的用例必须能在"最坏形状"下跑，否则低估预留的 bug 测不出来。
+    """
+    base = {
         "chunk_id": chunk_id,
         "document_id": doc_id,
         "document_name": name,
@@ -63,6 +69,8 @@ def _docitem(chunk_id: int, doc_id: int, name: str, content: str, kb: int = 1) -
         "score": None,
         "content": content,
     }
+    base.update(extra)
+    return base
 
 
 @pytest.fixture
@@ -277,13 +285,19 @@ def test_partial_match_supplements_the_missing_half(client, make_user, agent):
 def test_budget_overflow_takes_fewer_docs_and_stays_within_total(
     client, make_user, agent, monkeypatch
 ):
-    """🔴 配到下限（500 字）+ 3 份点名 → **少取几份**，总量绝不超预算。
+    """🔴 配到下限（500 字）+ 3 份点名 → 只服务得起 1 份，**其余必须点名报缺**。
 
     错在哪（评审实测）：旧实现 `max(200, 平摊)` 的单份下限会推翻"总量 ≤ 总预算"的
     不变量 —— P=500、3 份时每份 200、总量 600+，第三份被下游 build_context 静默丢掉，
     模型还会写出指不到来源的 [3]。这正是"分预算"当初要防的问题，只是换了触发条件。
 
-    这条例的判据是**不变量本身**：进生成提示词的上下文总量必须 ≤ RAG_MAX_CONTEXT_CHARS。
+    断言在加数据围栏后从"3 条引用都在"改成"**要么在场、要么点名说不在场**"：
+    不是放松标准，是算术变了 —— 每块的非正文固定开销（编号行 + 时效行 + 围栏声明 +
+    块间空行）从拍脑袋的 60 变成按真实拼装算出的 113，500 字的下限预算本来就
+    装不下 3 块。两条硬约束一条都没让：
+      · 进提示词的上下文总量 ≤ 预算；
+      · 没有任何名字被**静默**丢掉（留下的那份还得真有内容，不能是 1 个字的空壳）。
+    装得下的时候 3 条都在 —— 见下一条用例。
     """
     monkeypatch.setattr(settings, "RAG_MAX_CONTEXT_CHARS", 500)
     agent["analyze"] = "DOCS: 甲 | 乙 | 丙"
@@ -296,16 +310,50 @@ def test_budget_overflow_takes_fewer_docs_and_stays_within_total(
     data = _ask(client, admin)["data"]
 
     fd = next(s for s in data["steps"] if s["node"] == "fetch_docs")
-    # 只取 1 份整篇（capacity=320 撑不住 3×(400+60)），其余降级为检索片段
+    # 只取 1 份整篇（余量撑不住 3×(400+113)），其余降级为检索片段
     assert fd["matched"] == 1
     assert fd["dropped"] == "乙 | 丙", "被裁的名字必须留在轨迹里"
-    # 三条引用都在：没有谁能被静默丢掉（对比的必要条件）
-    assert len(data["sources"]) == 3
 
-    # 🔴 不变量：进提示词的上下文（含标题行）≤ 总预算
     gen_prompt = next(c["user_full"] for c in agent["chat_calls"] if "参考资料：" in c["user_full"])
     context = gen_prompt.split("参考资料：\n", 1)[1].split("\n\n问题：", 1)[0]
+
+    # 🔴 不变量：进提示词的上下文（含标题与围栏）≤ 总预算
     assert len(context) <= 500, f"上下文 {len(context)} 字，超过预算 500 —— 下游会静默丢块"
+    # 🔴 留下的那份必须有真内容：截成 1 个字的空壳会退化成"找到了却说没找到"
+    assert context.count("A") > 100, "留下的整篇被截成了空壳（预留算错了）"
+    assert [s["document_name"] for s in data["sources"]] == ["甲.md"]
+    # 🔴 没留下的两个必须**点名**出现在缺口说明里（不能只说"没找到相关内容"）
+    assert "乙" in gen_prompt and "丙" in gen_prompt, "被裁掉的名字没进缺口说明，答案会看起来是完整的"
+
+
+def test_budget_all_three_docs_survive_when_it_fits(client, make_user, agent, monkeypatch):
+    """🔴 预算够的时候，三份点名文档**一条都不能被围栏挤掉**。
+
+    这条是上一条的正面半边：上面那条改了断言方向之后，"没有谁被静默丢掉"这件事
+    就全靠这条盯着 —— 只要每块的固定开销算漏了（比如以后又往标题行里加一个字），
+    `build_context` 就会丢掉最后一条，这里立刻从 3 变 2。
+
+    三份都取**最坏形状**（满长文件名 + 页码 + 非现行标记）：短名的块只占 30 多字，
+    预留就算低估一半也还能塞进去，用例照样绿 —— 那等于没测。
+    """
+    monkeypatch.setattr(settings, "RAG_MAX_CONTEXT_CHARS", 2000)
+    agent["analyze"] = "DOCS: 甲 | 乙 | 丙"
+    long_name = "名" * 24
+    agent["docs"] = {
+        "甲": [_docitem(1, 11, long_name, "A" * 3000,
+                        page_number=1234, is_current=False, superseded_by_name=long_name)],
+        "乙": [_docitem(2, 12, "乙" + long_name[1:], "B" * 3000,
+                        page_number=1234, is_current=False, superseded_by_name=long_name)],
+        "丙": [_docitem(3, 13, "丙" + long_name[1:], "C" * 3000,
+                        page_number=1234, is_current=False, superseded_by_name=long_name)],
+    }
+    admin = make_user("admin")
+    data = _ask(client, admin)["data"]
+
+    assert len(data["sources"]) == 3, f"三份都在预算内却被挤掉了：{len(data['sources'])} 条"
+    gen_prompt = next(c["user_full"] for c in agent["chat_calls"] if "参考资料：" in c["user_full"])
+    context = gen_prompt.split("参考资料：\n", 1)[1].split("\n\n问题：", 1)[0]
+    assert len(context) <= 2000
 
 
 def test_iterations_and_fetched_are_separate(client, make_user, agent):
