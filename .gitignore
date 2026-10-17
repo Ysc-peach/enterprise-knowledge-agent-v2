@@ -37,3 +37,6 @@ frontend/*.timestamp-*.mjs
 
 # 工作区内部记录（含内网 IP、密码等），禁止提交
 .workbuddy/
+
+# 评测的机器产物（可重生成）；人读报告 docs/eval-*.md 才入库
+evaluation/results/

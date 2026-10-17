@@ -1,0 +1,13 @@
+{
+  "tier1a": {
+    "recall_at_k": 1.0,
+    "mrr": 0.9667,
+    "retired_leak_count": 0,
+    "samples": {
+      "graded": 15,
+      "refusal": 3
+    }
+  },
+  "tier1b": null,
+  "tier2": null
+}
