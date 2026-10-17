@@ -120,7 +120,7 @@ def _block_prefix(index: int, item: dict) -> str:
     header = "[%d] 来源：%s%s" % (
         index,
         _display_name(item.get("document_name")),
-        _page_text(item.get("page_number")),
+        page_text(item.get("page_number")),
     )
     note = _freshness_note(item)
     parts = [header]
@@ -195,11 +195,14 @@ SUMMARY_SYSTEM = """你在为一段企业知识库问答对话做滚动摘要，
 """
 
 
-def _page_text(page_number: int | None) -> str:
-    """页码后缀。纯文本文档（txt/md）没有页码（用 None 表示），此时不显示。
+def page_text(page_number: int | None) -> str:
+    """页码后缀「（第 X 页）」。纯文本文档（txt/md）没有页码（用 None 表示），此时为空串。
 
     判 `is not None` 而不是判真假：万一将来出现合法的「第 0 页」，
     用 `if page_number` 会把页码静默吞掉 —— 引用里少个页码，很难被发现。
+
+    公开（不以下划线开头）是因为 `agent.graph` 的资料清单也要渲染同一个格式：
+    同一个"第几页"在两边写得不一样，判断器与生成器看到的就不是同一批资料。
     """
     return f"（第 {page_number} 页）" if page_number is not None else ""
 
