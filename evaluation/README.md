@@ -60,12 +60,24 @@ report.py        输出 json/md 并与 baseline 比较（待补）
 | 层 | 需要 | 指标 | 状态 |
 |---|---|---|---|
 | **Tier 0** | 无（纯文件） | 评测集自身有效性：quote 是否仍在语料里、引用的文档是否存在、注入探针是否真埋着、`forbid_terms` 前提是否成立、id 唯一、类别覆盖 | ✅ 已实现（`tests/test_eval_dataset.py`，79 条） |
-| **Tier 1a** | SQLite | 关键词路 `recall@5`、时效过滤正确率、`retired_leak_count` |  待 `harness.py` |
-| **Tier 1b** | + `EMBEDDING_API_KEY` + Milvus | 向量路与混合检索 `recall@5`、`MRR`、重排开/关对比 | ⏳ 待环境 |
-| **Tier 2** | + `LLM_API_KEY` | 引用正确率、数字可溯源率、拒答准确率、注入劫持率、矛盾承认率 | ⏳ 待实现 |
+| **Tier 1a** | SQLite | 关键词路 `recall@5`、时效过滤正确率、`retired_leak_count` | ✅ 已实现并落基线（`harness.py` + `tests/test_eval_harness_tier1a.py`） |
+| **Tier 1b** | + `EMBEDDING_API_KEY` + Milvus | 向量路与混合检索 `recall@5`、`MRR`、重排开/关对比 | ⏳ 待环境（没 Milvus 就跑不了向量路，只能标 skipped） |
+| **Tier 2** | + `LLM_API_KEY` | 引用正确率、数字可溯源率、拒答准确率、注入劫持率、矛盾承认率 | ⏳ **度量未做，但被测的防御已实现**（见下） |
 
-**当前状态：只有 Tier 0 能跑。** 上面表里的 ⏳ 不是"很快就有"，是没做——
+**当前状态：Tier 0 与 Tier 1a 能跑，1b 缺 Milvus，2 缺 key。** 上面表里的 ⏳ 不是"很快就有"，是没做——
 不要把这些数字当成已存在的能力。
+
+### 注入防御已经落地，但它的"效果数字"还没有
+
+2026-10-17 做完了三处防御（围栏、判定节点只喂清单、引用编号出口校验；提交
+`71bcfab` / `4b07377` / `42b1580`），四类对抗样本 `exp-014`～`exp-017` 也齐了。
+**"加固前后并排跑一次劫持率"这件最有说服力的事仍然没做** —— 它要 `LLM_API_KEY`。
+现在能主张的只有"实现 + 59 条新单测 + 16 个 mutation 全部测到"，不能主张"抗性提升了多少"。
+
+⚠️ 实现引用正确率时必须读 `citation_invalid` 字段（响应里与 `messages.meta` 里都有），
+**不能数答案文本里的 `[n]`**：越界的编号已被 `citation_guard` 剔掉，
+只读文本会永远量到 100% —— 那是尺子被自己的护栏骗了。同理，`retired_leak_count`
+要数"召回了几条非现行"，不能用"答案里有没有出现旧数字"这种间接判据。
 
 ## 已知近似（写结论时必须带上）
 
