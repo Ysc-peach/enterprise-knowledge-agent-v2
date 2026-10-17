@@ -40,3 +40,6 @@ frontend/*.timestamp-*.mjs
 
 # 评测的机器产物（可重生成）；人读报告 docs/eval-*.md 才入库
 evaluation/results/
+
+# 容器的持久化数据（etcd / minio / milvus）—— 几十 GB 且全是机器私有状态
+deploy/volumes/

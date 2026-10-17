@@ -79,7 +79,8 @@ HTTP 请求
 
 ## 快速开始
 
-**前置**：Python 3.12、MySQL、Milvus（standalone 即可）、一个对话模型的 API Key、
+**前置**：Python 3.12、MySQL、Milvus（standalone 即可，本机一条 compose 命令起：见
+[`deploy/README.md`](deploy/README.md)）、一个对话模型的 API Key、
 一个向量 / 重排模型的 API Key（可以是同一家服务商）。
 
 ```bash
@@ -130,14 +131,16 @@ npm run dev                            # http://127.0.0.1:5173
 ```bash
 pytest -q                                          # 单元测试（不打任何真实外部接口）
 
-# 集成测试默认全部跳过（它们依赖 VM 上的 Milvus / Redis、或本机 MySQL，放进主测试集
-# 会因为"服务没开机"变成一片红，别人 clone 下来第一件事就是测试全挂）。三个开关分别打开：
+# 集成测试默认全部跳过（它们依赖外部服务：真实 Milvus / Redis / 真 MySQL，放进主测试集
+# 会因为"服务没开机"变成一片红，别人 clone 下来第一件事就是测试全挂）。
+# 本机起 Milvus 见 `deploy/README.md`（一条 compose 命令，含 Docker Hub 不通时的镜像站走法）。
+# 三个开关分别打开：
 RUN_MILVUS_INTEGRATION=1 pytest tests/test_vectors_integration.py -v    # 连真实 Milvus
 RUN_REDIS_INTEGRATION=1  pytest tests/test_limiter_integration.py -v    # 连真实 Redis
 RUN_MYSQL_INTEGRATION=1  pytest tests/test_migrations.py -v             # 迁移 drift 检查（连真实 MySQL）
 RUN_MYSQL_INTEGRATION=1  pytest tests/test_mysql_hybrid.py -v           # 关键词路 FULLTEXT 真库行为
 
-# 一起开（需要两台 VM 都在跑）
+# 一起开（需要相应服务都在跑）
 RUN_MILVUS_INTEGRATION=1 RUN_REDIS_INTEGRATION=1 RUN_MYSQL_INTEGRATION=1 pytest -v
 ```
 

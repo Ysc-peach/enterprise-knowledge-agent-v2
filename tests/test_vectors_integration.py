@@ -5,7 +5,8 @@
     PowerShell:  $env:RUN_MILVUS_INTEGRATION="1"; python -m pytest tests/test_vectors_integration.py -v
 
 为什么单开一个文件、默认不跑：
-  它依赖外部服务（VM 上的 Milvus）。放进主测试集会让"Milvus 没开机"变成一堆红，
+  它依赖外部服务（真实 Milvus；本机用 `deploy/docker-compose.yml` 起，见该目录 README）。
+  放进主测试集会让"Milvus 没开机"变成一堆红，
   别人 clone 下来第一件事就是测试全挂 —— 那是很差的第一印象。
 
 它盯的是**单元测试盯不到的东西**（用哑元替身时这些都测不出来）：
