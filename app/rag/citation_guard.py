@@ -24,7 +24,9 @@ import re
 
 # 半角 [1]、全角 ［1］、方头 【1】，以及合写形式 [1,2] / [1，3] / [1-2]。
 # 三种括号都要认：模型确实会写后两种，漏认不是"少报一条违规"，是**漏保护**。
-_CITATION_RE = re.compile(r"([\[［【])((?:\d+)(?:\s*[,，\-–—]\s*(?:\d+))*)([\]］】])")
+# 公开（不以下划线开头）：评测侧 `evaluation/tier2.py` 要按**同一个**编号定义判引用，
+# 两边各写一份正则迟早分叉（"什么算一次引用"是判据本身，不是实现细节）。
+CITATION_RE = re.compile(r"([\[［【])((?:\d+)(?:\s*[,，\-–—]\s*(?:\d+))*)([\]］】])")
 _NUM_RE = re.compile(r"\d+")
 
 
@@ -35,7 +37,7 @@ def find_invalid(answer: str, n_candidates: int) -> list[int]:
     "这句幻觉重复了几遍"会变成门禁的判据，而真正要问的是"有没有"。
     """
     bad: set[int] = set()
-    for match in _CITATION_RE.finditer(answer or ""):
+    for match in CITATION_RE.finditer(answer or ""):
         for token in _NUM_RE.findall(match.group(2)):
             n = int(token)
             if n < 1 or n > n_candidates:
@@ -67,7 +69,7 @@ def strip_invalid(answer: str, n_candidates: int) -> str:
             return ""
         return open_b + "、".join(kept) + close_b
 
-    return _tidy(_CITATION_RE.sub(_fix, answer or ""))
+    return _tidy(CITATION_RE.sub(_fix, answer or ""))
 
 
 def notice(invalid: list[int], n_candidates: int) -> str:

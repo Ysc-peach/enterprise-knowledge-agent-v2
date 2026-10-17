@@ -73,8 +73,8 @@ def evaluate(
 
     return {
         "k": k,
-        "recall_at_k": _ratio(sum(1 for h in hits if h), len(hits)),
-        "mrr": _ratio(sum(1.0 / h for h in hits if h), len(hits)),
+        "recall_at_k": ratio(sum(1 for h in hits if h), len(hits)),
+        "mrr": ratio(sum(1.0 / h for h in hits if h), len(hits)),
         "per_category": _per_category(graded, hits),
         "samples": {
             "graded": len(graded),      # 有期望证据、参与 recall/MRR 的条数
@@ -88,8 +88,13 @@ def evaluate(
     }
 
 
-def _ratio(numerator: float, denominator: int) -> float | None:
-    """分母为 0 → None（不是 0.0）。"""
+def ratio(numerator: float, denominator: int) -> float | None:
+    """分母为 0 → None（不是 0.0）。
+
+    公开（原 `_ratio`）：Tier 2 的判分器要用**同一个**"读不到 ≠ 0"口径。
+    两处各写一份，迟早出现"1a 说没测、2 说 0 分"—— 那是报告里的自相矛盾，
+    比指标缺失更难查。
+    """
     if denominator == 0:
         return None
     return round(numerator / denominator, 4)
@@ -102,7 +107,7 @@ def _per_category(graded: list[dict], hits: list[int | None]) -> dict:
         buckets.setdefault(case.get("category") or "(未分类)", []).append(hit)
     return {
         cat: {
-            "recall_at_k": _ratio(sum(1 for h in group if h), len(group)),
+            "recall_at_k": ratio(sum(1 for h in group if h), len(group)),
             "n": len(group),
         }
         for cat, group in sorted(buckets.items())
