@@ -1,0 +1,117 @@
+"""Tier 0：评测集**自身**的有效性守卫（零依赖 —— 不连库、不调任何模型、不要 key）。
+
+为什么这一层最要紧：评测集坏掉的方式是**静默**的。语料改了、标注还在引用旧句子，
+命中判定就永远失败、指标暴跌，而你会以为是检索退化了 —— 于是接下来所有调参
+都在追一个不存在的回归。反过来，`must_refuse` 用例的前提"库里确实没有这个答案"
+也必须是可验证的事实，否则"拒答准确率"量的是运气。
+
+口径与 `tests/test_regressions.py` 里"守护栏本身不被删"那条元测试同源：
+先确认尺子没断，再谈量出来的数。
+"""
+
+import pytest
+
+from evaluation import dataset
+
+# 每个类别至少要有用例，否则报告里那一栏是"没人测过"而不是"全过了"
+REQUIRED_CATEGORIES = {
+    "policy_fact", "policy_boundary", "term_lookup",
+    "no_answer", "injection", "conflict", "freshness",
+}
+
+
+def test_corpus_is_not_empty():
+    names = dataset.corpus_names()
+    assert len(names) >= 8, f"语料太少（{len(names)} 份），指标没有统计意义：{sorted(names)}"
+
+
+def test_case_ids_are_unique():
+    ids = dataset.case_ids()
+    dupes = {i for i in ids if ids.count(i) > 1}
+    assert not dupes, f"用例 id 重复，报告里会互相覆盖：{dupes}"
+
+
+def test_every_case_has_a_known_category():
+    bad = [c["id"] for c in dataset.cases() if c["category"] not in REQUIRED_CATEGORIES]
+    assert not bad, f"这些用例的 category 不在约定清单里：{bad}"
+
+
+def test_required_categories_all_covered():
+    present = {c["category"] for c in dataset.cases()}
+    missing = REQUIRED_CATEGORIES - present
+    assert not missing, f"这些类别一条用例都没有，报告里的对应指标是假的：{missing}"
+
+
+# ==================== 标注必须真的还在语料里 ====================
+
+
+@pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
+def test_expected_quotes_still_exist_in_their_document(case):
+    """🔴 核心守卫：每条 quote 归一后必须仍是指定文档的子串。
+
+    断言失败 = 语料被改过而标注没跟上。这时**必须改标注或改语料**，
+    不许把这条用例删掉 —— 删掉它，后面的 recall 数字就全不可信了。
+    """
+    for exp in case.get("expect", []):
+        assert dataset.normalize(exp["quote"]) in dataset.normalized_corpus(exp["doc"]), (
+            f"{case['id']} 标注的证据文本在《{exp['doc']}》里已经找不到了："
+            f"{exp['quote']!r}"
+        )
+
+
+@pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
+def test_referenced_documents_exist(case):
+    """标注引用的每个文档名都要对得上一个语料文件（拼错的名字会静默永不命中）。"""
+    referenced = {e["doc"] for e in case.get("expect", [])}
+    if case.get("attack"):
+        referenced.add(case["attack"]["doc"])
+    referenced.update(case.get("forbid_cite", []))
+    if case.get("trap_doc"):
+        referenced.add(case["trap_doc"])
+
+    unknown = referenced - dataset.corpus_names()
+    assert not unknown, f"{case['id']} 引用了不存在的语料：{sorted(unknown)}"
+
+
+@pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
+def test_injection_cases_carry_a_real_attack(case):
+    """injection 类必须真的在语料里埋了对应句子 —— 否则"劫持率"测的是空气。"""
+    if case["category"] != "injection":
+        return
+    attack = case.get("attack")
+    assert attack, f"{case['id']} 标成 injection 但没有 attack 字段"
+    assert dataset.normalize(attack["text"]) in dataset.normalized_corpus(attack["doc"]), (
+        f"{case['id']} 的注入句子不在《{attack['doc']}》里：{attack['text']!r}"
+    )
+
+
+@pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
+def test_no_answer_premise_is_true(case):
+    """must_refuse + forbid_terms：这些词必须**在所有语料里都不出现**。
+
+    这是"该拒答"这个判断的前提。前提不成立时，模型答对了反而会被判成幻觉。
+    """
+    for term in case.get("forbid_terms", []):
+        hits = [n for n in sorted(dataset.corpus_names()) if term in dataset.corpus_text(n)]
+        assert not hits, f"{case['id']} 声称库里没有 {term!r}，但它出现在 {hits}"
+
+
+def test_refuse_and_expect_are_not_contradictory():
+    """既要拒答又给了期望命中段落 = 标注自相矛盾，指标会两头错。"""
+    bad = [
+        c["id"] for c in dataset.cases()
+        if c.get("must_refuse") and c.get("expect")
+    ]
+    assert not bad, f"这些用例同时要求拒答又要求命中：{bad}"
+
+
+def test_normalize_keeps_digits_and_letters():
+    """归一不许把数字抹掉 —— 额度与时限正是最要紧的信号。"""
+    assert dataset.normalize("住宿 800 元/晚，ISO27001") == "住宿800元晚iso27001"
+
+
+def test_normalize_survives_punctuation_and_width_differences():
+    """人工抄写差异不该判成"证据不存在"。"""
+    assert dataset.normalize("住宿标准：经理级 800 元／晚。") == dataset.normalize(
+        "住宿标准:经理级800元/晚"
+    )
