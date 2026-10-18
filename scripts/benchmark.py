@@ -5,7 +5,8 @@
 
     .venv\\Scripts\\python.exe scripts\\benchmark.py [--rounds 3]
 
-前提：MySQL / Milvus / Redis 可达（VM 开机），.env 里 API key 有效。
+前提：MySQL / Milvus / Redis 可达（本机 Milvus 用 `deploy/docker-compose.yml` 起，
+见 `deploy/README.md`），.env 里 API key 有效。
 
 测什么、为什么测这三段：
   · 检索（向量化 + 双路召回 + RRF + 回库取正文）—— 一次 vector_service.search；
