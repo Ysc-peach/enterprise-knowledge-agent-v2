@@ -34,11 +34,22 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    # `comment=` 必须与 `app/models/document.py` 逐字一致：模型上写了注释而迁移没写，
+    # 真 MySQL 的 drift 检查就会报四条 `modify_comment` 差异
+    # （SQLite 不存列注释，所以这条差异只在真库上看得见 —— 2026-10-18 实测）。
     with op.batch_alter_table("documents") as batch_op:
-        batch_op.add_column(sa.Column("effective_date", sa.Date(), nullable=True))
-        batch_op.add_column(sa.Column("version_tag", sa.String(length=64), nullable=True))
-        batch_op.add_column(sa.Column("superseded_by_id", sa.Integer(), nullable=True))
-        batch_op.add_column(sa.Column("retired_at", sa.DateTime(), nullable=True))
+        batch_op.add_column(sa.Column(
+            "effective_date", sa.Date(), nullable=True, comment="制度生效日；空=未知，不等于已过期"
+        ))
+        batch_op.add_column(sa.Column(
+            "version_tag", sa.String(length=64), nullable=True, comment="人写的版本标记，如 2024修订"
+        ))
+        batch_op.add_column(sa.Column(
+            "superseded_by_id", sa.Integer(), nullable=True, comment="指向取代它的那份；非空即不再现行"
+        ))
+        batch_op.add_column(sa.Column(
+            "retired_at", sa.DateTime(), nullable=True, comment="废止时间；非空即不现行"
+        ))
         batch_op.create_index(
             "ix_documents_superseded_by_id", ["superseded_by_id"], unique=False
         )

@@ -22,7 +22,7 @@ from sqlalchemy import create_engine, pool
 
 import app.models  # noqa: F401  # ⚠️ 见文件头第 2 条：删了会让 autogenerate 想删光所有的表
 from app.config import settings
-from app.db.base import Base
+from app.db.base import Base, include_object
 
 config = context.config
 
@@ -40,6 +40,7 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
+        include_object=include_object,   # 见 app/db/base.py：FULLTEXT+ngram 不能往返
     )
     with context.begin_transaction():
         context.run_migrations()
@@ -53,6 +54,7 @@ def run_migrations_online() -> None:
             connection=connection,
             target_metadata=target_metadata,
             compare_type=True,
+            include_object=include_object,   # 与上面离线模式同一条排除规则
         )
         with context.begin_transaction():
             context.run_migrations()
