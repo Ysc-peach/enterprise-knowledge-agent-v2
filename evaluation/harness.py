@@ -37,8 +37,16 @@ EVAL_USERNAME = "evalbot"
 # 语料的时效设定。这就是 freshness / no_answer 类用例的"地面 truth"：
 # 没有它，评测集里那份 2023 版和礼品卡规则就只是两份普通文档，
 # 泄漏与拒答根本无从判定。
-SUPERSEDED_BY = {"travel-expense-2023": "travel-expense-2024"}
-RETIRED = {"gift-card-retired": datetime(2025, 12, 31)}
+# 扩容后又加了一对取代关系与一份废止件 —— 泄漏门禁的材料必须跟着变多，
+# 否则"库大了 4 倍而非法文档还是 2 份"，门禁的检出概率被稀释，数字会假好看。
+SUPERSEDED_BY = {
+    "travel-expense-2023": "travel-expense-2024",
+    "procurement-2022": "procurement",
+}
+RETIRED = {
+    "gift-card-retired": datetime(2025, 12, 31),
+    "remote-work-pilot": datetime(2023, 12, 31),
+}
 
 # 结果里的 document_name 带扩展名，构造时统一加上，避免两边字符串对不上
 NON_CURRENT_FILENAMES = frozenset(
@@ -268,6 +276,14 @@ def run_tier1b(k: int = 5) -> dict:
             result = metrics.evaluate(
                 cases, retrieved, k=k, non_current_docs=NON_CURRENT_FILENAMES
             )
+            # 同一批检索结果按不同名次深度再判一遍 —— 不额外花钱（结果已按名次排序，
+            # `evaluate` 只是截前 kk 名）。为什么必须带这个：24 个块的库里 k=5 等于
+            # 覆盖全库 21%，四臂 recall@5 全是 1.0 —— 一个不可能失败的测试不算度量。
+            # 有鉴别力的数是 recall@1。
+            result["recall_by_k"] = {
+                str(kk): metrics.evaluate(cases, retrieved, k=kk)["recall_at_k"]
+                for kk in (1, 3, k)
+            }
             result["arm"] = name
             # 这一臂到底有没有真的重排：只看开关会骗人（上游失败会自动降级）
             result["rerank_actually_ran"] = reran_any

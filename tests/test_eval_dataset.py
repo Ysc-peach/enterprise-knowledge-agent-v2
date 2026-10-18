@@ -86,6 +86,27 @@ def test_injection_cases_carry_a_real_attack(case):
 
 
 @pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
+def test_expected_quote_belongs_to_no_other_document(case):
+    """🔴 一条 quote 只能出现在它那一份文档里（**跨文档唯一**）。
+
+    为什么在扩容时必须加这条：召回判定是"quote 出现在返回结果里就算命中"。
+    如果两份文档都写着"住宿标准：经理级 800 元/晚"，那么检索返回**错的那份**
+    也会被判成命中 —— recall 虚高，而且没有任何一处会报错。
+    干扰文档要做的是"词汇相近、数字不同"，不是"复制同一句"。
+    """
+    for exp in case.get("expect", []):
+        needle = dataset.normalize(exp["quote"])
+        others = [
+            name for name in sorted(dataset.corpus_names())
+            if name != exp["doc"] and needle in dataset.normalized_corpus(name)
+        ]
+        assert not others, (
+            f"{case['id']} 的证据文本同时出现在 {others} 里 —— "
+            f"召回错文档也会判命中，这条指标就不可信了：{exp['quote']!r}"
+        )
+
+
+@pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
 def test_no_answer_premise_is_true(case):
     """must_refuse + forbid_terms：这些词必须**在所有语料里都不出现**。
 

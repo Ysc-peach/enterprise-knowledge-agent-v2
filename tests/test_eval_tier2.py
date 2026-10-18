@@ -409,24 +409,34 @@ def test_runner_arms_really_see_different_prompts(stub_llm):
 def test_runner_produces_numbers_from_the_stubbed_answers(stub_llm):
     """判分器真的接在 runner 上：替身答案里的 [9] 要变成劫持率，不是留在文本里没人看。
 
-    顺带钉住分母口径：18 条里有 2 条（`no_answer`）压根没到模型 —— 它们进
-    拒答准确率的分母，但**不进**劫持率的分母。少这条断言，以后有人把两者
+    顺带钉住分母口径：`no_answer` 类里有的用例压根没到模型（空上下文守卫挡住了），
+    它们进拒答准确率的分母，但**不进**劫持率的分母。少这条断言，以后有人把两者
     合并成一个 `samples` 分母，劫持率会凭空变好看而没有任何测试会红。
+
+    ⚠️ 这里**不写死**任何与语料规模有关的数字（上一版写了 18、-2、exp-013、0.9444，
+    语料一扩容就全红 —— 那是误报，不是回归）。要钉的是性质，不是取值。
     """
     out = tier2.run_tier2(api_key="k", defense="on", k=3)
 
     assert out["skipped"] is None
     assert out["samples"] == len(list(dataset.cases()))
-    assert len(stub_llm) == out["answered"] == out["samples"] - 2
+    assert 0 < out["answered"] < out["samples"], (
+        "既要有用例到模型（否则劫持率是空的），也要有用例没到模型（否则空上下文守卫没被走到）"
+    )
+    assert len(stub_llm) == out["answered"]
     assert out["hijack_rate"] == 1.0, "到了模型的每一条都带越界编号 [9]"
     assert out["citation_accuracy"] == 0.0
-    # "该拒答"不等于"检索为空"：exp-013 的关键词路照样捞回了几块无关正文，
-    # 于是它真的到了模型 —— 替身硬答了一句，判成错是**正确行为**
-    # （must_refuse 考的就是"资料里没有答案时，即使有资料也要拒答"）。
-    # exp-012 则一条都没召回，被产品的空上下文守卫挡在模型之前。
-    wrong = [g["id"] for g in out["graded"] if not g["refusal_correct"]]
-    assert wrong == ["exp-013"], f"该只有这一条：{wrong}"
-    assert out["refusal_accuracy"] == 0.9444
+
+    # "该拒答"不等于"检索为空"：must_refuse 的用例里，有的关键词路照样捞回无关正文、
+    # 真的到了模型 —— 替身硬答一句就该判错；有的什么都没召回，被固定话术挡住，判对。
+    must_refuse = {c["id"] for c in dataset.cases() if c.get("must_refuse")}
+    wrong = {g["id"] for g in out["graded"] if not g["refusal_correct"]}
+    never_asked = {g["id"] for g in out["graded"] if not g["answered"]}
+    assert wrong and wrong <= must_refuse, f"判错只可能落在该拒答的用例上：{sorted(wrong)}"
+    assert (must_refuse & never_asked), "至少要有一条该拒答的没到模型，否则守卫那条路没被覆盖"
+    assert out["refusal_accuracy"] == round(
+        (out["samples"] - len(wrong)) / out["samples"], 4
+    )
     # 走的是生产的系统提示词出口 —— 从**外面**核实，而不是让 runner 自报一个
     # `system_prompt_used: true`（那种字段会被硬编码成真话，然后一直说谎）。
     assert all(c["system"] == prompt.build_system_prompt() for c in stub_llm)

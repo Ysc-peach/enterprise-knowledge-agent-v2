@@ -159,6 +159,41 @@ def test_retrieval_also_runs_against_the_eval_collection(monkeypatch):
     )
 
 
+def test_recall_by_k_is_monotonic_and_reported(monkeypatch):
+    """`recall@1 ≤ recall@3 ≤ recall@5` —— 这条不变量抓的是"名次深度算错了"。
+
+    结果已按名次排序，放宽 k 只会多容纳候选，不可能让命中变少。
+    真出现倒挂，说明 `evaluate` 或这里的截断写反了（比如按分数重排了一次）。
+    """
+    def fake_search(db, user, query, kb_ids=None, top_k=None, rerank=False):
+        # 造一个"正确答案排在第 2 名"的检索结果：recall@1 必须低于 recall@3
+        return {
+            "results": [
+                {"content": "无关内容", "document_name": "噪声.md", "chunk_id": 1},
+                {"content": "住宿标准：经理级 800 元/晚", "document_name": "差旅.md", "chunk_id": 2},
+            ],
+            "searched_kb_ids": [1], "reranked": False,
+            "skipped_orphans": 0, "dropped_non_current": 0,
+        }
+
+    with monkeypatch.context() as m:
+        m.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+        m.setattr(harness, "embed_corpus", lambda factory: 42)
+        m.setattr(harness.vector_service, "search", fake_search)
+        out = harness.run_tier1b(k=5)
+
+    for name, arm in out["arms"].items():
+        by_k = arm["recall_by_k"]
+        assert {"1", "3", "5"} <= set(by_k), f"{name} 少了名次深度：{by_k}"
+        assert by_k["1"] <= by_k["3"] <= by_k["5"], f"{name} 的名次深度倒挂：{by_k}"
+    assert out["arms"]["vector"]["recall_by_k"]["1"] == 0.0, (
+        "正确块全在第 2 名时 recall@1 就该是 0 —— 不是 0 说明 k 没起作用"
+    )
+    # 替身对每条用例都返回同样两块，所以只有 exp-001 的 quote 能命中：
+    # 放宽名次深度把它从 0 捞回来（0.0 → 1/38），这才是 k 生效的证据。
+    assert out["arms"]["vector"]["recall_by_k"]["3"] > out["arms"]["vector"]["recall_by_k"]["1"]
+
+
 # ==================== 3. 口径自报 ====================
 
 

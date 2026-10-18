@@ -1,13 +1,24 @@
 {
   "tier1a": {
     "recall_at_k": 1.0,
-    "mrr": 0.9667,
+    "mrr": 0.9605,
+    "recall_at_1": null,
     "retired_leak_count": 0,
     "samples": {
-      "graded": 15,
-      "refusal": 3
+      "graded": 38,
+      "refusal": 6
     }
   },
-  "tier1b": null,
+  "tier1b": {
+    "recall_at_k": 1.0,
+    "mrr": 0.9868,
+    "recall_at_1": 0.9737,
+    "retired_leak_count": 0,
+    "samples": {
+      "graded": 38,
+      "refusal": 6
+    }
+  },
+  "tier1b_skipped": null,
   "tier2": null
 }

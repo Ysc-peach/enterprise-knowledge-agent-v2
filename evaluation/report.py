@@ -33,24 +33,73 @@ def run_all(k: int = 5) -> dict:
     """跑所有**当前能跑的**档，返回 `{tier: 指标}`。
 
     跑不了的档写 None 而不是 0 —— 报告与门禁都要能区分"没测"和"测了但全错"。
+    Tier 1b 直接调 `harness.run_tier1b`：它自己会在缺 key / 缺 Milvus 时返回 `skipped`，
+    所以这里不需要再判一遍环境（两处各判一次，迟早一处说能跑一处说不能）。
+    Tier 2 仍不在此处跑：它要花钱调模型，必须显式 `--tier2` 才执行。
     """
-    return {"tier1a": harness.run_tier1a(k=k), "tier1b": None, "tier2": None}
+    t1b = harness.run_tier1b(k=k)
+    return {
+        "tier1a": harness.run_tier1a(k=k),
+        "tier1b": None if t1b.get("skipped") else t1b,
+        "tier1b_skipped": t1b.get("skipped"),
+        "tier2": None,
+    }
 
 
 def _fmt(value) -> str:
     return "n/a" if value is None else f"{value:.4f}"
 
 
+def _tier1b_lines(t1b: dict) -> list[str]:
+    """四臂并排 —— 重点是把"重排开/关"的差直接算出来给人看。"""
+    lines = [
+        f"- 语料：{t1b['engine']['vectors_written']} 个向量块，"
+        f"嵌入模型 {t1b['engine']['embedding_model']}",
+        f"- 关键词路分支：{t1b['engine']['keyword_path']}",
+        "",
+        "| 臂 | recall@1 | recall@3 | recall@5 | MRR | 非现行泄漏 | 重排实跑 |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for name, arm in t1b["arms"].items():
+        by_k = arm.get("recall_by_k", {})
+        lines.append(
+            f"| {name} | {_fmt(by_k.get('1'))} | {_fmt(by_k.get('3'))} "
+            f"| {_fmt(by_k.get('5'))} | {_fmt(arm['mrr'])} "
+            f"| {arm['retired_leak_count']} | {'是' if arm['rerank_actually_ran'] else '否'} |"
+        )
+    base = t1b["arms"].get("hybrid")
+    top = t1b["arms"].get("hybrid+rerank")
+    if base and top and base["recall_by_k"].get("1") is not None:
+        gain = top["recall_by_k"]["1"] - base["recall_by_k"]["1"]
+        lines += [
+            "",
+            f"> 重排带来的 `recall@1` 变化：**{gain:+.4f}**"
+            f"（{_fmt(base['recall_by_k']['1'])} → {_fmt(top['recall_by_k']['1'])}）。"
+            "`recall@5` 四臂都是满分，所以这个数是唯一有鉴别力的那一个。",
+        ]
+    return lines
+
+
 def render_markdown(results: dict, compared: list[str]) -> str:
     """人读报告。刻意把"未测项"放在指标前面 —— 先说清楚哪些数不存在。"""
+    t1b = results.get("tier1b")
+    untested = []
+    if t1b is None:
+        untested.append(
+            "- **Tier 1b**（向量路 / 混合检索 recall、MRR、重排对比）：需要可达的 Milvus"
+            f" 与 `EMBEDDING_API_KEY`。本次原因：{results.get('tier1b_skipped') or '未运行'}"
+        )
+    untested.append(
+        "- **Tier 2**（引用正确率、数字可溯源率、拒答准确率、注入劫持率）："
+        "判分器与 A/B 已实现，但**没有可报告的数字** —— 首次实测两臂劫持率均为 0%，"
+        "基线就没有下探空间（天花板效应），详见 `evaluation/README.md`。"
+    )
     lines = [
         f"# 评测报告 {date.today().isoformat()}",
         "",
         "## 未测项（不是 0 分，是没测）",
         "",
-        "- **Tier 1b**（向量路 / 混合检索 recall、MRR、重排对比）：需要可达的 Milvus"
-        " 与 `EMBEDDING_API_KEY`，本机当前没有。",
-        "- **Tier 2**（引用正确率、数字可溯源率、拒答准确率、注入劫持率）：尚未实现。",
+        *untested,
         "",
         "## Tier 1a —— 关键词路（SQLite，零外部依赖）",
         "",
@@ -76,6 +125,10 @@ def render_markdown(results: dict, compared: list[str]) -> str:
     for cat, v in t1["per_category"].items():
         lines.append(f"| {cat} | {_fmt(v['recall_at_k'])} | {v['n']} |")
 
+    if t1b is not None:
+        lines += ["", "## Tier 1b —— 真向量路（Milvus + bge-m3）", ""]
+        lines += _tier1b_lines(t1b)
+
     if t1["misses"]:
         lines += ["", "## 未命中清单（供人工复核）", ""]
         for m in t1["misses"]:
@@ -97,8 +150,10 @@ def compare_with_baseline(results: dict, baseline: dict | None) -> list[str]:
         base = baseline.get(tier)
         if current is None or base is None:
             continue
-        for key in ("recall_at_k", "mrr"):
-            if current[key] is None or base.get(key) is None:
+        for key in ("recall_at_k", "recall_at_1", "mrr"):
+            # recall_at_1 只有 Tier 1b 有：`recall@5` 四臂全满分，能退步的只有 @1。
+            # 少了它，"重排把第一名弄丢了"这种回归在门禁里是隐形的。
+            if current.get(key) is None or base.get(key) is None:
                 continue
             delta = current[key] - base[key]
             if delta < -TOLERANCE:
@@ -135,9 +190,13 @@ def main(argv: list[str]) -> int:
     )
 
     if update_baseline:
+        # 只收"值是指标字典"的档：`tier1b_skipped` 是一个字符串说明，
+        # 混进来会让下面的 `data["recall_at_k"]` 直接 TypeError
+        # （实测：`--update-baseline` 一跑就崩，而崩在写基线这一步 = 基线被清空）。
         slim = {
-            tier: (None if data is None else {
+            tier: (None if not isinstance(data, dict) else {
                 "recall_at_k": data["recall_at_k"], "mrr": data["mrr"],
+                "recall_at_1": (data.get("recall_by_k") or {}).get("1"),
                 "retired_leak_count": data["retired_leak_count"],
                 "samples": data["samples"],
             })

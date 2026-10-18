@@ -56,9 +56,15 @@ def test_retired_documents_are_actually_present_and_chunked():
         non_current = list(db.scalars(
             select(Document).where(~current_document_condition())
         ))
-        assert len(non_current) == 2, (
-            f"该有 2 份非现行（1 被取代 + 1 废止），实际 {len(non_current)} —— "
-            "时效标记没打上，那么'泄漏 0'就是空转"
+        # 数量从 harness 的时效定义推导，不写死：写死"2"的那版在语料扩容后
+        # 立刻变成一条**误报**的守卫（它报"标记没打上"，实际是标记多打了两个）。
+        # 下限仍然显式要求 >= 2 —— 那才是这条用例真正要防的"泄漏 0 是空转"。
+        assert len(non_current) == len(harness.NON_CURRENT_FILENAMES), (
+            f"非现行文档数 {len(non_current)} 与时效定义 "
+            f"{len(harness.NON_CURRENT_FILENAMES)} 不一致 —— 标记漏打了"
+        )
+        assert len(non_current) >= 2, (
+            "非现行文档少于 2 份（1 被取代 + 1 废止），'泄漏 0'就是空转"
         )
         chunked = db.scalar(
             select(func.count(DocumentChunk.id)).where(
@@ -136,7 +142,15 @@ def test_vector_path_hit_on_retired_document_is_still_dropped():
                 db, user, "礼品卡过期还能兑换吗", top_k=5, rerank=False
             )
 
-    assert out["results"] == [], "废止文档从向量路漏出来了 —— _hydrate 那层没挡住"
+    names = [r["document_name"] for r in out["results"]]
+    # 断言的是"那份废止文档没出现在结果里"，不是"结果为空"：
+    # 扩容后"礼品卡过期还能兑换吗"在关键词路会命中《业务招待费管理办法》里的
+    # "礼品标准 / 赠送客户的单件礼品" —— 那是**现行**文档，出现完全正确。
+    # 写成 `results == []` 等于偷偷假设"全库只有这一份文档沾得上这个词"，
+    # 语料一长大就误报（实测就是这样红的）。
+    assert "gift-card-retired.md" not in names, (
+        f"废止文档从向量路漏出来了 —— _hydrate 那层没挡住：{names}"
+    )
     assert out["dropped_non_current"] == 1, (
         "挡住了但不计数，用户只会看到'没找到'，而实际是库里有一份但不可信"
     )
