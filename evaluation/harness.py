@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime
 from unittest.mock import patch
 
@@ -22,9 +23,10 @@ from sqlalchemy.pool import StaticPool
 from app.config import settings
 from app.core.security import hash_password
 from app.db.base import Base
-from app.models import KnowledgeBase, Role, User
+from app.models import Document, DocumentChunk, KnowledgeBase, Role, User
 from app.models.document import STATUS_COMPLETED
 from app.rag import embedding, splitter, vector_store
+from app.rag.vector_store import ChunkVector
 from app.repositories import document_chunk_repository, document_repository
 from app.services import vector_service
 from evaluation import dataset, metrics
@@ -142,6 +144,151 @@ def run_tier1a(k: int = 5) -> dict:
     result["engine"] = "sqlite + keyword path only"
     result["corpus_docs"] = len(dataset.corpus_names())
     return result
+
+
+# ==================== Tier 1b：真向量路 ====================
+
+# 评测专用的 Milvus 集合名。**不能**用生产那个：评测的 chunk_id 是内存 SQLite 自己发的、
+# 从 1 开始，而生产集合里 id=1 属于某份真实文档 —— `upsert` 按主键覆盖，
+# 同名就等于"跑一次评测悄悄改掉一批生产向量"。换名比"小心点"便宜，也测得住。
+EVAL_COLLECTION = "document_chunks_eval"
+
+# 四臂：走没走关键词路 × 重排开没开。
+# 少了任何一臂，"混合检索"和"精排"这两条主张就各有一半没人量过。
+ARMS = (
+    ("vector", False, False),
+    ("vector+rerank", False, True),
+    ("hybrid", True, False),
+    ("hybrid+rerank", True, True),
+)
+PRIMARY_ARM = "hybrid+rerank"      # 生产配置：报告与门禁都盯这一臂
+
+
+@contextmanager
+def _eval_collection():
+    """临时把 Milvus 集合名换成评测专用的那个（vector_store 全部函数都读这个配置）。"""
+    with patch.object(settings, "MILVUS_COLLECTION", EVAL_COLLECTION):
+        yield
+
+
+def embed_corpus(session_factory) -> int:
+    """用真 bge-m3 把评测 chunk 灌进评测集合，返回写入条数。
+
+    先按 kb 删一遍再写：每次 `ingest` 都是一座全新的内存库、一批全新的 chunk_id，
+    不清的话上一轮的向量会留在集合里 —— 它们回库取正文时必然取不到（那块 SQLite 已经没了），
+    于是变成占名额的孤儿，把 recall 拉低成"看起来检索变差了"。
+    """
+    with session_factory() as db:
+        rows = list(db.execute(
+            select(DocumentChunk, Document.knowledge_base_id)
+            .join(Document, Document.id == DocumentChunk.document_id)
+            .where(Document.status == STATUS_COMPLETED)
+            .order_by(DocumentChunk.id)
+        ))
+    if not rows:
+        return 0
+
+    vectors = embedding.embed_texts([chunk.content for chunk, _kb in rows])
+    to_write = [
+        ChunkVector(
+            chunk_id=chunk.id,
+            document_id=chunk.document_id,
+            knowledge_base_id=kb_id,
+            page_number=chunk.page_number,
+            vector=vec,
+        )
+        for (chunk, kb_id), vec in zip(rows, vectors)
+    ]
+    with _eval_collection():
+        vector_store.ensure_collection()
+        for kb_id in sorted({kb for _c, kb in rows}):
+            vector_store.delete_by_kb(kb_id)
+        written = vector_store.upsert(to_write)
+        vector_store.flush()
+    return written
+
+
+def _retrieve_real(db: Session, user: User, query: str, k: int, hybrid: bool, rerank: bool):
+    """走真实链路取结果，只切换"混合"和"重排"两个开关。
+
+    `RAG_RERANK_ENABLED` 显式打开是必要的：`search()` 里实际重排的判据是
+    `rerank and RAG_RERANK_ENABLED`，如果环境里它是 false，"开重排"那一臂会静默退化成
+    "和不开一模一样" —— 两臂数字相等，然后有人会说"重排没有收益"。
+    """
+    with (
+        patch.object(settings, "RAG_HYBRID_ENABLED", hybrid),
+        patch.object(settings, "RAG_RERANK_ENABLED", True),
+    ):
+        out = vector_service.search(db, user, query, top_k=k, rerank=rerank)
+    return out["results"], out
+
+
+def _skipped(reason: str) -> dict:
+    """没 key / 没 Milvus 时的返回：**skipped + 指标 None**，不是 0。
+
+    给 0 会让"没测"在报告里长得像"检索很差"，而门禁会因为一个 0 去拦一次没发生的评测。
+    """
+    return {
+        "tier": "1b", "skipped": reason, "engine": None, "arms": {},
+        "recall_at_k": None, "mrr": None, "per_category": {}, "samples": {},
+        "retired_leak_count": None, "retired_leaks": [], "misses": [],
+    }
+
+
+def run_tier1b(k: int = 5) -> dict:
+    """跑 Tier 1b 四臂，返回主臂指标 + `arms` 里全部四组。"""
+    if not settings.EMBEDDING_API_KEY:
+        return _skipped("未配置 EMBEDDING_API_KEY —— 造不出向量，Tier 1b 全部未测")
+
+    from app.core.exceptions import AppException
+
+    session_factory = build_session_factory()
+    ingest(session_factory)
+    try:
+        written = embed_corpus(session_factory)
+    except AppException as exc:
+        return _skipped(f"Milvus / embedding 不可达：{exc.message}")
+    if not written:
+        return _skipped("一条向量都没写进去（语料没切块？），Tier 1b 全部未测")
+
+    cases = list(dataset.cases())
+    arms: dict[str, dict] = {}
+    # 🔴 取结果也必须套在 `_eval_collection()` 里。只在写入时切换的话，
+    # 四臂查的是生产集合（评测向量根本没写进去），`vector` 臂 recall 会全 0，
+    # 而 hybrid 臂靠关键词路照样拿满分 —— 于是"向量路没用"这个假结论就诞生了。
+    with session_factory() as db, _eval_collection():
+        user = db.scalar(select(User).where(User.username == EVAL_USERNAME))
+        for name, hybrid, rerank in ARMS:
+            retrieved = {}
+            reran_any = False
+            for case in cases:
+                results, out = _retrieve_real(db, user, case["question"], k, hybrid, rerank)
+                retrieved[case["id"]] = results
+                reran_any = reran_any or bool(out.get("reranked"))
+            result = metrics.evaluate(
+                cases, retrieved, k=k, non_current_docs=NON_CURRENT_FILENAMES
+            )
+            result["arm"] = name
+            # 这一臂到底有没有真的重排：只看开关会骗人（上游失败会自动降级）
+            result["rerank_actually_ran"] = reran_any
+            arms[name] = result
+
+    primary = arms[PRIMARY_ARM]
+    out = dict(primary)
+    out.update({
+        "tier": "1b",
+        "skipped": None,
+        "arms": arms,
+        "engine": {
+            "vector_path": "real milvus" if written else "none",
+            "keyword_path": "sqlite like (不是 MySQL ngram FULLTEXT)",
+            "collection": EVAL_COLLECTION,
+            "embedding_model": settings.EMBEDDING_MODEL,
+            "vectors_written": written,
+            "rerank_model": settings.RERANK_MODEL,
+        },
+    })
+    return out
 
 
 if __name__ == "__main__":
