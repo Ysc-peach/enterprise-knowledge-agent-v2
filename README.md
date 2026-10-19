@@ -636,6 +636,34 @@ bcrypt 每次换盐，所以**任何**改动 `password_hash` 的路径都会让�
 
 ---
 
+## 怎么验证：一条命令
+
+```bash
+bash scripts/verify.sh
+```
+
+它跑两件事：**默认测试套件** + **评测 Tier 0/1a**，后者直接吃 `report.py` 的退出码当门禁。
+设计前提只有一个，而且它是被当真验证过的：**这一条命令不需要 MySQL、不需要 Milvus、
+不需要 Redis、不需要任何 API key。**
+
+所以 `.github/workflows/ci.yml` 里**刻意没有配 service container** ——
+补上 MySQL/Milvus 就能"绿"，但那样 CI 验证的就不再是"自给自足"这个性质本身了。
+同理它也不跑 Tier 1b/2：那两个数字要花钱，不该由一次 push 触发。
+
+CI 的第二个 job 是前端 `npm ci && npm run build`。用 `ci` 不用 `install`：
+lock 与 package.json 不一致时前者直接失败、后者静默改 lock ——
+第二种会把"本地能构建、镜像里不能"留到部署那天才暴露。
+
+⚠️ **这份 workflow 目前不会执行**：仓库托管在 Gitee，而 Gitee 的流水线（Gitee Go）
+是企业版功能。配置面向 GitHub Actions，镜像过去即生效；换别的 CI 只需要重做外面这层壳，
+`scripts/verify.sh` 这个入口不动 —— 这才是它存在的理由：**人和机器跑的是同一份东西**。
+
+`verify.sh` 跑完会自己打印"这一条命令没验证什么"（真 ngram 分支、并发死锁、
+向量路、注入鲁棒性、容器构建），并给出各自的开启命令。
+绿色不代表全都验过了，这一点不该靠人记。
+
+---
+
 ## 项目结构
 
 ```

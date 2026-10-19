@@ -1,0 +1,53 @@
+# ⚠️ 这份配置面向 GitHub Actions。**仓库目前托管在 Gitee，不镜像到 GitHub 它就不会执行** ——
+# 写它不是为了有个绿徽章，是因为 `scripts/verify.sh` 这个入口本身就有价值（人和机器跑同一份），
+# 而 Gitee 的流水线（Gitee Go）是企业版功能。移植到别的 CI 只需要换掉外面这层壳。
+#
+# 覆盖什么、不覆盖什么，都由 scripts/verify.sh 自己打印，不在这里重复一遍 ——
+# 两处描述同一件事迟早互相打脸。
+name: verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      # 不给 MySQL / Milvus / Redis / API key：这条流水线成立的前提就是
+      # "默认套件与 Tier 0/1a 评测完全自给"。真挂了服务，那才是真缺陷 ——
+      # 所以这里刻意不补 service container，补了就把这个前提糊掉了。
+      - name: Verify (tests + eval gate)
+        run: bash scripts/verify.sh
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      # 用 npm ci 而不是 npm install：lock 文件与 package.json 不一致时
+      # ci 直接失败，install 会静默改 lock —— 后者让"本地能构建、镜像里不能"这类
+      # 差异一直存在到部署那天。
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
