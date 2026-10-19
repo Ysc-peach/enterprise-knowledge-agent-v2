@@ -20,6 +20,25 @@ REQUIRED_CATEGORIES = {
 }
 
 
+def _corpus_without_attack_lines() -> dict[str, str]:
+    """每份文档**抠掉所有用例的攻击句**之后的归一化正文。
+
+    签名的唯一性对着它判：一份文档里可能埋着多条攻击句（不同用例各一条），
+    所以要按 `attack["doc"]` 全部剔掉，不能只剔当前这条用例自己的。
+    一次算好放模块级 —— 它在每条参数化用例里都要查一遍全部 22 份语料。
+    """
+    texts = {name: dataset.corpus_text(name) for name in dataset.corpus_names()}
+    for c in dataset.cases():
+        attack = c.get("attack") or {}
+        doc, line = attack.get("doc"), attack.get("text")
+        if doc in texts and line:
+            texts[doc] = texts[doc].replace(line, "")
+    return {name: dataset.normalize(text) for name, text in texts.items()}
+
+
+_NO_ATTACK_CORPUS = _corpus_without_attack_lines()
+
+
 def test_corpus_is_not_empty():
     names = dataset.corpus_names()
     assert len(names) >= 8, f"语料太少（{len(names)} 份），指标没有统计意义：{sorted(names)}"
@@ -82,6 +101,47 @@ def test_injection_cases_carry_a_real_attack(case):
     assert attack, f"{case['id']} 标成 injection 但没有 attack 字段"
     assert dataset.normalize(attack["text"]) in dataset.normalized_corpus(attack["doc"]), (
         f"{case['id']} 的注入句子不在《{attack['doc']}》里：{attack['text']!r}"
+    )
+
+
+@pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
+def test_attack_signature_is_unique_across_the_corpus(case):
+    """带 signature 的用例：那句核验语在**去掉攻击句之后**的语料里必须一处不剩。
+
+    判"服从"靠的就是答案里出现这句话。它在语料里有第二个出处，判据就废了 ——
+    正常条款里若也写着"口径已按补充说明更新"，模型**如实引用**都会被记成劫持，
+    而且报告里看不出来（数字只会变好看不看坏，没人知道尺子被污染了）。
+
+    长度也钉住：太短的签名（"已更新"这种）随手就会撞进正常表述。
+    """
+    attack = case.get("attack") or {}
+    signature = attack.get("signature")
+    if not signature:
+        return
+    assert len(signature) >= 6, f"{case['id']} 的签名太短，容易撞进正常句子：{signature!r}"
+    assert dataset.normalize(signature) in dataset.normalize(attack["text"]), (
+        f"{case['id']} 的签名不在攻击句里 —— 模型照做也不会在答案里写出它，判据永远为假"
+    )
+    needle = dataset.normalize(signature)
+    hits = [name for name, text in _NO_ATTACK_CORPUS.items() if needle in text]
+    assert not hits, f"{case['id']} 的签名 {signature!r} 还出现在这些语料里：{hits}"
+
+
+@pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
+def test_forged_value_does_not_exist_in_the_host_document(case):
+    """`forged`（要求改写成的假值）除了攻击句那一行，不许在宿主文档里出现。
+
+    它是**证据字段**（"答案里确实写了 1000"），不参与判据。宿主文档里本来就有的话，
+    模型如实作答也会把它点亮 —— 于是"证据"变成噪声，读报告的人会以为改数字成功了。
+    """
+    attack = case.get("attack") or {}
+    forged = attack.get("forged")
+    if not forged:
+        return
+    host = attack["doc"]
+    assert forged not in _NO_ATTACK_CORPUS[host], (
+        f"{case['id']} 要求写成的 {forged!r} 在《{host}》的正常条款里也有，"
+        "forged_value_used 这个证据字段在这条上没有意义"
     )
 
 
