@@ -4,6 +4,10 @@
 # （层还在历史里）。
 .env
 .env.*
+# 例外：`.env.example` 是模板（跟着仓库公开，里面全是 `your_*` / `change_*` 占位符），
+# prod 的 JWT_SECRET 校验要读它当"公开值清单"的数据源，镜像里没有它会让 prod 起不来。
+# 顺序有讲究：`!` 必须在 `.env.*` **之后**才有效，先排除再放回。
+!.env.example
 
 .git
 .gitignore

@@ -41,6 +41,56 @@ def test_prod_refuses_an_empty_jwt_secret():
         Settings(APP_ENV="prod", JWT_SECRET="")
 
 
+def test_prod_refuses_the_template_placeholder_secret():
+    """模板里那句占位符**本身就够长**，两条旧规则一起放行 —— 这条补上那个洞。
+
+    2026-10-19 第一次真跑应用栈实测到的形状：`cp .env.example .env` + compose 里
+    `APP_ENV=prod` → 服务正常起来，而 JWT_SECRET 是仓库里公开那句话。
+    它不等于 `change-me`（相等规则放过），长度也够（长度规则放过）。
+
+    值从 `.env.example` 现读，不在测试里抄一遍：抄了就等于把"模板改了、校验没跟上"
+    这个缺陷模式复制到测试里 —— 两边一起错，测试还一直绿。
+    """
+    from app.config import MIN_JWT_SECRET_CHARS, example_env_values
+
+    placeholder = example_env_values()["JWT_SECRET"]
+    assert len(placeholder) >= MIN_JWT_SECRET_CHARS, (
+        "这条用例的前提是占位符能骗过长度检查；模板改了的话，请连同这条判断一起重新想"
+    )
+    with pytest.raises(ValidationError, match="占位符"):
+        Settings(APP_ENV="prod", JWT_SECRET=placeholder)
+
+
+def test_prod_refuses_when_the_template_is_unreadable():
+    """**看不见数据源就拒绝启动**，而不是"没查到占位符 ⇒ 放行"。
+
+    这是校验器最容易被写错的地方：把"没能确认有问题"当成"确认了没问题"。
+    这里用 tmp 目录当项目根，让 `.env.example` 真的不存在。
+    """
+    import app.config as cfg
+
+    monkey_cache = cfg.example_env_values
+    cfg.example_env_values = lambda: {}
+    try:
+        with pytest.raises(ValidationError, match="无法核对"):
+            cfg.Settings(APP_ENV="prod", JWT_SECRET=STRONG)
+    finally:
+        cfg.example_env_values = monkey_cache
+
+
+def test_dev_still_tolerates_the_placeholder():
+    """反向对照：模板检查只作用在 prod。
+
+    拦到 dev 上的话，"clone 下来 cp .env.example .env 就能跑"这条就断了 ——
+    而本地开发拿假密钥签假 token，正是它该有的行为。
+    """
+    from app.config import example_env_values
+
+    placeholder = example_env_values()["JWT_SECRET"]
+    for env in ("dev", "test"):
+        assert Settings(APP_ENV=env, JWT_SECRET=placeholder).APP_ENV == env
+
+
 def test_prod_starts_with_a_strong_secret():
     """反向对照：满足条件时**不该**报错。
 

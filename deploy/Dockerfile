@@ -20,6 +20,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY alembic.ini main.py ./
 COPY app ./app
 COPY migrations ./migrations
+# ⚠️ 这一行不是冗余，是**给启动校验当数据源**：prod 要拿 JWT_SECRET 和 `.env.example`
+# 里那句公开占位符比对（见 `app/config.py` 的 `_check_deployment_safety`）。
+# 模板不带进镜像，容器里就"查不到占位符"，而查不到时报的是拒绝启动而不是放行 ——
+# 所以漏掉这行的表现是"prod 容器起不来"，不是"安全校验静默失效"。
+COPY .env.example ./
 
 COPY deploy/docker-entrypoint.sh /usr/local/bin/entrypoint.sh
 # `sed -i 's/\r$//'` 不是装饰：这份脚本在 Windows 工作树里被 checkout 成 CRLF 的话，

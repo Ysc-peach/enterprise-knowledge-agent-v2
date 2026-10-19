@@ -200,3 +200,104 @@ def test_api_waits_for_the_datastores_to_be_healthy():
     assert isinstance(depends, dict), depends
     for name in ("mysql", "redis"):
         assert depends[name]["condition"] == "service_healthy", name
+
+
+# ==================== 5. 变量插值：报错文案不能变成值 ====================
+
+
+def test_mysql_root_password_interpolates_only_the_variable():
+    """`${VAR:?}` 后面**不能再跟任何文字** ——  YAML 会把那段文字拼进值里。
+
+    这是 2026-10-19 第一次真跑应用栈时炸出来的：那行原本写的是
+
+        MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:?}.env 里必须有 MYSQL_PASSWORD
+
+    本意"没填就报错"，实际得到一个 root 密码
+    `123456.env 里必须有 MYSQL_PASSWORD`（容器里量到长度 38），
+    而 api 用的是干净的 `123456` → 永远 `Access denied`。
+    报错文案要生效必须写在**花括号里面**。
+    """
+    import re
+
+    value = _compose()["services"]["mysql"]["environment"]["MYSQL_ROOT_PASSWORD"]
+    assert re.fullmatch(r"\$\{MYSQL_PASSWORD:\?[^}]*\}", value), (
+        f"root 密码的插值形状不对，花括号外有残留文字会被拼进密码：{value!r}"
+    )
+
+
+# ==================== 6. MySQL 探活必须真的验凭据 ====================
+
+
+def test_mysql_healthcheck_verifies_authentication():
+    """不能用 `mysqladmin ping`：**它认证失败也返回 0**。
+
+    2026-10-19 实测（同一条命令、同一个 wrongpass）：
+
+        mysqladmin ping   -> 打出 "Access denied" 但退出码 0
+        mysqladmin status -> 退出码 1
+
+    用 ping 的后果不是"检查太松"这么轻：`api` 的 `depends_on: service_healthy`
+    拿到的是一道**绿色放行**，于是"库密码根本不对"这种整体起不来的故障，
+    会被编排系统当成"依赖已就绪"。和本文件第 1 节那条是同一种病，只是换了个组件。
+    """
+    test = _compose()["services"]["mysql"]["healthcheck"]["test"]
+    joined = " ".join(test) if isinstance(test, list) else str(test)
+    assert "ping" not in joined, f"ping 不校验凭据，坏了也报健康：{joined}"
+    assert "status" in joined or " -e" in joined or "SELECT" in joined.upper(), (
+        f"探活里没有任何需要真正认证成功的动作：{joined}"
+    )
+
+
+# ==================== 7. 前端构建要带上仓库自己的 registry 钉法 ====================
+
+
+def test_backend_image_ships_the_env_template_its_guard_reads():
+    """api 镜像必须**真的能拿到** `.env.example` —— prod 的密钥校验拿它当数据源。
+
+    漏掉它的后果不是"校验静默失效"（那才是真怕的那种）：`app/config.py` 在读不到模板时
+    选择拒绝启动，所以表现是"prod 容器起不来、日志写着无法核对 JWT_SECRET"。
+    但"起不来"要是在人部署的那一刻才发生，排查成本仍然是整晚 —— 所以这里提前挡住。
+
+    2026-10-19 实装时这条被**两个**坑同时挡住过：Dockerfile 忘了 COPY，
+    以及 `.dockerignore` 里的 `.env.*` 把模板也排除了（COPY 直接构建失败：
+    `"/.env.example": not found`）。只断言 Dockerfile 里有那行是不够的，
+    所以两条一起断言。
+    """
+    dockerfile = DOCKERFILE.read_text(encoding="utf-8")
+    assert ".env.example" in dockerfile, (
+        "Dockerfile 没把 .env.example 带进镜像，prod 启动校验会查不到占位符而起不来"
+    )
+
+    entries = [
+        line.strip() for line in DOCKERIGNORE.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    blocks_env = any(e in (".env.*", ".env.example") for e in entries)
+    if blocks_env:
+        idx_block = next(i for i, e in enumerate(entries) if e in (".env.*", ".env.example"))
+        re_included = [i for i, e in enumerate(entries) if e == "!.env.example"]
+        assert any(i > idx_block for i in re_included), (
+            ".dockerignore 排除了 .env.* 却没有在其后 `!` 放回 .env.example —— "
+            "顺序反了 Docker 不会重新纳入"
+        )
+
+
+def test_web_dockerfile_copies_the_npm_registry_pin():
+    """`frontend/.npmrc` 和 package.json 必须同层 COPY 进镜像。
+
+    那份 .npmrc 是**仓库既有约定**（把 registry 钉在 npmmirror），不是某台机器的偏方。
+    漏掉它的症状很难看：`npm ci` 会先跑两分半再去 registry.npmjs.org 上撞
+    ECONNRESET —— 报的是"网络问题"，而根因是构建没继承项目的源配置。
+    写在 Dockerfile 里而不是让人配全局 npm：构建结果不该依赖构建机器的个人环境。
+    """
+    text = WEB_DOCKERFILE.read_text(encoding="utf-8")
+    ci_line = next((ln for ln in text.splitlines() if "npm ci" in ln), "")
+    copies = [ln for ln in text.splitlines() if ln.strip().startswith("COPY")]
+    deps_copy = next(
+        (ln for ln in copies if "package.json" in ln and "package-lock.json" in ln), ""
+    )
+    assert deps_copy, "找不到依赖层的 COPY"
+    assert ".npmrc" in deps_copy, (
+        f"依赖层没带上 .npmrc，容器里会退回官方 registry：{deps_copy}"
+    )
+    assert "npm ci" in text and ci_line, "构建步骤被改动，这条守卫的靶子没了"

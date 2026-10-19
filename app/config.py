@@ -8,6 +8,29 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # 项目根目录（app/config.py 往上两级 = enterprise_knowledge_agent/）
 BASE_DIR = Path(__file__).resolve().parents[1]
 ENV_FILE = BASE_DIR / ".env"
+# 仓库里那份**公开**的模板。prod 的密钥校验拿它当"公开占位符"的唯一来源，
+# 而不是在代码里列一串 `change-me` / `change_this_` / `your_` 的黑名单 ——
+# 模板会改，代码里那份迟早和模板不一致，而且不一致的方向永远是"模板加了新写法、校验没跟上"。
+ENV_EXAMPLE_FILE = BASE_DIR / ".env.example"
+
+
+@lru_cache(maxsize=1)
+def example_env_values() -> dict[str, str]:
+    """解析 `.env.example`，返回 {KEY: 模板给的值}。
+
+    只做最朴素的那件事：取 `KEY=VALUE` 行、去注释、去引号。**不**展开变量、
+    **不**做类型转换 —— 这里要的恰好是"仓库公开写着的那个字符串"，一字不差。
+    """
+    out: dict[str, str] = {}
+    if not ENV_EXAMPLE_FILE.exists():
+        return out
+    for raw in ENV_EXAMPLE_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        out[key.strip()] = value.strip().strip("\"'")
+    return out
 
 # CHUNK_SIZE 的硬上限（单位：字符）。
 # document_chunks.content 是 MySQL TEXT，容量 65535 字节；utf8mb4 下一个汉字占 3~4 字节，
@@ -395,6 +418,24 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "APP_ENV=prod 时 JWT_SECRET 不能是默认值或空值：那是仓库里公开的字符串，"
                     "任何人都能自己签一个管理员 token。"
+                    "生成一个：python -c \"import secrets;print(secrets.token_urlsafe(48))\""
+                )
+            # 只比对代码里那个默认值不够：模板给的是一个**既有 32+ 字符、又不等于
+            # `change-me`** 的占位句，长度与相等两条规则一起放行。
+            # 2026-10-19 第一次真跑应用栈就是这个形状：compose 写死 APP_ENV=prod，
+            # 而 `cp .env.example .env` 就能把服务起起来 —— 签 token 的密钥对任何
+            # 读过仓库的人公开，而系统照常运行、接口照常能用。
+            example = example_env_values()
+            if not example.get("JWT_SECRET"):
+                raise ValueError(
+                    "APP_ENV=prod 时无法核对 JWT_SECRET：没读到 .env.example，或它没有 "
+                    "JWT_SECRET 行。这条校验宁可拒绝启动也不静默跳过 —— "
+                    "看不见数据源的校验比没有校验更危险。"
+                )
+            if self.JWT_SECRET in (DEFAULT_JWT_SECRET, example["JWT_SECRET"]):
+                raise ValueError(
+                    "APP_ENV=prod 时 JWT_SECRET 不能是代码默认值或 .env.example 里那句占位符："
+                    "它们都在仓库里公开，任何人都能自己签一个管理员 token。"
                     "生成一个：python -c \"import secrets;print(secrets.token_urlsafe(48))\""
                 )
             if len(self.JWT_SECRET) < MIN_JWT_SECRET_CHARS:

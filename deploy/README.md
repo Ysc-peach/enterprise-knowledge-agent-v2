@@ -1,8 +1,9 @@
 # 本机起服务：向量库栈（Milvus）与应用栈（api / web / mysql / redis）
 
 Milvus 是**向量路与 Tier 1b 指标**的前置。第一节的命令是 2026-10-17 在一台
-Windows 11 家庭版 + Docker Desktop 上**实际跑通**的；后面"应用栈"那一节是写好的配置，
-**镜像没在这台机器上构建过**（原因和补齐的命令都写在那节末尾）。
+Windows 11 家庭版 + Docker Desktop 上**实际跑通**的；"应用栈"那一节也在
+2026-10-19 晚**真构建、真跑过一遍端到端**（走 nginx 的 8080），
+那节里列了当场炸出来的四个缺陷和各自的守卫。
 
 ## 一次性：起 Milvus standalone
 
@@ -144,13 +145,25 @@ curl http://127.0.0.1:8000/api/health            # 前端：http://127.0.0.1:808
 
 ### 用 prod 环境跑之前必须做的一件事
 
-compose 里 api 的 `APP_ENV=prod`。而 `APP_ENV=prod` 时应用**拒绝带着默认 JWT_SECRET 启动**
-（`change-me` 是仓库里公开的字符串，带着它等于任何人都能自己签一个管理员 token）。
-所以先换一个强值：
+compose 里 api 的 `APP_ENV=prod`。而 prod 时应用**拒绝带着公开的 JWT_SECRET 启动**。
+"公开"的判定有两个来源，缺一不可：
+
+1. 代码里的默认值 `change-me`；
+2. **`.env.example` 里那一句**（`app/config.py` 启动时现读模板来比对）。
+
+第 2 条是 2026-10-19 第一次真跑应用栈补上的：模板那句占位符**长度够 37 字符**，
+只比"等于默认值"和"够不够 32 位"这两条一起放行 —— 而 `cp .env.example .env` 正是
+别人 clone 下来做的第一件事，于是 prod 带着一个仓库里公开的密钥起来了，接口照常、
+日志照常。按前缀猜也不行（模板写的是 `change_this_…`，不是 `change-me…`），
+所以改成**以模板本身为数据源**：模板改了占位符，校验自动跟上。
 
 ```bash
 python -c "import secrets;print(secrets.token_urlsafe(48))"   # 贴进 .env 的 JWT_SECRET=
 ```
+
+不换的实际表现不是"有安全风险"这种抽象说法：**`import app.config` 就抛**，
+容器连 `alembic upgrade head` 都跑不到。而校验看不见自己的数据源时（镜像里没有模板）
+同样拒绝启动，不放行。
 
 这不是给部署添堵：这条校验存在的意义就是"缺了它系统照常运行、而鉴权等于没有"。
 
@@ -160,20 +173,38 @@ compose 建的 `enterprise_kb` 是**应用**的库；评测走 `EVAL_MYSQL_DATAB
 （默认 `enterprise_kb_eval`）。两个名字必须不同 —— 相同的话评测的"灌语料 + 删自己名下行"
 会作用在业务 schema 上，所以 `evaluation/harness.py` 在连接**之前**就拒绝。
 
-### 这份文件验证到了哪一步（说清楚，别假装跑过）
+### 这份文件验证到了哪一步
 
-已验证（`tests/test_deploy_compose.py`，10 条 + 5 处变异验证）：
+**跑过了**（2026-10-19 晚；5 个基础镜像经镜像站 retag 后构建，命令见下一小节）：
 
-- **容器探活命令是真跑过的**：用一个假 `/api/health` 服务测过两种返回 ——
-  全健康时退出 0，"HTTP 200 但 MySQL 挂着"时退出非 0。项目的健康接口**恒返回 200**，
-  差别只在 body 的 `code`，所以任何 `curl -f` 式的探活都会永远绿。
-- `.dockerignore` 挡住了 `.env`，且两个 Dockerfile 都没有 `COPY . .`（两道墙互为备份）。
-- 入口脚本先 `alembic upgrade head` 再 `exec uvicorn`：否则 `main.py` 一被 import 就
-  `init_db()`，表不全时抛的 RuntimeError 在容器日志里长得像"应用崩了"。
-- api 的 `MYSQL_HOST/REDIS_HOST` 盖掉了 .env 里的 127.0.0.1（容器里那指容器自己）。
+- `enterprise-kb-api:dev` 与 `enterprise-kb-web:dev` 都**真构建成功**。容器里 9 条迁移跑通、
+  `APP_ENV=prod` 下调试台没挂载、经 `host.docker.internal` 连上宿主 Milvus 2.6.25、Redis 认证通过。
+- 端到端**走 8080 经 nginx**（不是直连 api）17 项全绿：健康四项、SPA 未知路由回落 index.html、
+  **并发**上传 2 份都走到 completed、向量化 `flushed=true`、混合检索 `retrieval_path=both`、
+  答案含正确数字且**引用正文里真有那个数字**、SSE 经 nginx 确实增量到达
+  （首块 1.55s → 末块 3.03s、18 个不同时刻，不是攒到最后一次性冲出来）、
+  1.5MB 上传没被 413 拦、删干净后 `orphan_vector_count=0`。
+- 配置层守卫 `tests/test_deploy_compose.py` **14 条**；其中 api 探活那条是把 compose 里的
+  命令**原样执行**、对着假 `/api/health` 跑的（全健康退 0，"HTTP 200 但组件挂着"退非 0）。
 
-**未验证：镜像没构建过。** 这台机器 Docker Hub 直连不通，需要下面那套镜像站 retag，
-而拉基础镜像是他的动作。要构建的基础镜像一共 5 个：
+第一次跑起来炸出四个真缺陷，都已修 + 各配一条守卫：
+
+| 症状 | 根因 | 修法 |
+|---|---|---|
+| `npm ci` 跑两分半后 ECONNRESET | 依赖层没 COPY `frontend/.npmrc`，容器里退回官方 registry；而那份 .npmrc 是**仓库既有约定** | `.npmrc` 并进依赖层 |
+| api 连不上库 `Access denied for 'root'` | `${MYSQL_PASSWORD:?}` 后面跟的那句中文被 YAML 当成值拼了上去 → root 密码实测 38 字符 | 报错文案写进花括号**里面** |
+| mysql 报 healthy，可密码根本不对 | **`mysqladmin ping` 认证失败也返回 0**（同一条命令实测 wrongpass：ping 退 0、status 退 1） | 探活改用 `status` |
+| prod 带着公开密钥起来了 | 占位符长度够、又不等于代码默认值，两条旧规则一起放行 | 以 `.env.example` 为数据源；查不到模板时拒绝启动 |
+
+第三行和本文件上面反复强调的是同一种病：**看不见问题的检查比没有检查更坏** ——
+`api` 的 `depends_on: service_healthy` 拿到的是绿色放行，"库密码不对"这种整体起不来的
+故障会被编排系统当成"依赖已就绪"。
+
+`.dockerignore` 里还藏着一个连环坑：`.env.*` 把 `.env.example` 也排除了，所以只加
+`COPY .env.example ./` 会直接构建失败（`"/.env.example": not found`），必须再补一条
+`!.env.example`，而且顺序要在排除项**之后**。
+
+拉基础镜像的命令（这台机器 Docker Hub 直连不通；`quay.io` 可用，etcd 那个不用绕）：
 
 ```bash
 # python:3.12-slim  node:20-alpine  nginx:1.27-alpine  mysql:8.0.36  redis:7-alpine
@@ -183,13 +214,13 @@ for i in library/python:3.12-slim library/node:20-alpine library/nginx:1.27-alpi
 done
 ```
 
-（`quay.io` 直连可用，etcd 那个不用绕。命令与本文件上面 Milvus 那节同源。）
+镜像站只是这台机器的网络问题，**不该固化进 compose/Dockerfile**（所以是 pull 完 retag
+回原名，而不是把 compose 里的 image 改成镜像站地址）。
 
 ## 剩下的缺口
 
-1. **`docker compose up` 之后没做过端到端验收**：上传文档 → 向量化 → 问答 → 看引用。
-   上面那些是配置层的正确性，不等于功能跑通。
-2. **前端的生产构建只在 vite 层面成立**：`npm run build` 是否在 CI/容器里跑得动没验过
-   （`npm ci` 需要 npm registry 可达）。
-3. **多副本会并发跑迁移**：入口脚本按"启动即升级"写，单机部署没问题；
+1. **多副本会并发跑迁移**：入口脚本按"启动即升级"写，单机部署没问题；
    要上多副本得把它改成一次性 job，而不是加个 sleep 假装解决了。
+2. **CI 没跑过**：14 条 deploy 守卫只在这台机器上成立，没有任何工作流在干净环境里复验过。
+3. **前端生产构建只成功过一次**：`npm run build` 在这次容器构建里通了，不等于可重复
+   （依赖 npmmirror 的可用性）。

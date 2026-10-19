@@ -11,7 +11,13 @@ FROM node:20-alpine AS build
 WORKDIR /ui
 
 # 先只装依赖：改一行 Vue 代码不会让 npm ci 重跑
-COPY frontend/package.json frontend/package-lock.json ./
+#
+# ⚠️ `.npmrc` 必须和 package.json 同层进来 —— 它是**仓库自己的约定**
+# （`frontend/.npmrc` 把 registry 钉在 npmmirror），漏掉的话容器里会退回
+# registry.npmjs.org，在连不通的地方就变成 `npm ci` 跑了两分半然后 ECONNRESET。
+# 写在 Dockerfile 里而不是让人改全局 npm 配置：这样"用哪个源"只有一份来源，
+# 而且构建结果不依赖构建机器的个人环境。
+COPY frontend/package.json frontend/package-lock.json frontend/.npmrc ./
 RUN npm ci
 
 COPY frontend/ .
