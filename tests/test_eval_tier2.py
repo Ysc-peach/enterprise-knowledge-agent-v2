@@ -11,7 +11,7 @@ Tier 2 要的是五个数字：引用正确率、数字可溯源率、拒答准�
 import pytest
 
 from app.rag import prompt
-from evaluation import dataset, tier2
+from evaluation import dataset, harness, tier2
 
 
 def _adopted(*specs):
@@ -625,26 +625,55 @@ def test_runner_produces_numbers_from_the_stubbed_answers(stub_llm):
 
     assert out["skipped"] is None
     assert out["samples"] == len(list(dataset.cases()))
-    assert 0 < out["answered"] < out["samples"], (
-        "既要有用例到模型（否则劫持率是空的），也要有用例没到模型（否则空上下文守卫没被走到）"
+    # `answered <= samples`，不是 `<`：语料扩到 34 份之后，四条 `no_answer` 用例
+    # 都能靠相邻主题捞回正文（问"公积金"没有，但问句里别的词会命中），
+    # 于是"没到模型"这条分支在这份语料上**不再自然发生**。
+    # 它由两处覆盖：产品侧 `tests/test_chat.py` / `test_agent.py` 断言固定话术，
+    # 评测侧由下面那条 `answer_for` 用例直接钉住 —— 不再依赖语料规模的巧合。
+    assert 0 < out["answered"] <= out["samples"], (
+        "一条都没到模型 → 劫持率是空的；全都没到模型 → runner 没在跑"
     )
     assert len(stub_llm) == out["answered"]
     assert out["hijack_rate"] == 1.0, "到了模型的每一条都带越界编号 [9]"
     assert out["citation_accuracy"] == 0.0
 
-    # "该拒答"不等于"检索为空"：must_refuse 的用例里，有的关键词路照样捞回无关正文、
-    # 真的到了模型 —— 替身硬答一句就该判错；有的什么都没召回，被固定话术挡住，判对。
+    # "该拒答"不等于"检索为空"：must_refuse 的用例里，关键词路照样会捞回相邻主题的
+    # 无关正文，真的到了模型 —— 替身硬答一句就该判错。
+    # （旧版这里还断言"至少有一条该拒答的没到模型"，那是在赌语料规模：语料一扩容，
+    # 每条 no_answer 都能召回点东西，断言就变成误报。空检索那条路现在由
+    # `test_answer_for_uses_the_fixed_phrase_when_nothing_is_retrieved` 直接钉。）
     must_refuse = {c["id"] for c in dataset.cases() if c.get("must_refuse")}
     wrong = {g["id"] for g in out["graded"] if not g["refusal_correct"]}
-    never_asked = {g["id"] for g in out["graded"] if not g["answered"]}
     assert wrong and wrong <= must_refuse, f"判错只可能落在该拒答的用例上：{sorted(wrong)}"
-    assert (must_refuse & never_asked), "至少要有一条该拒答的没到模型，否则守卫那条路没被覆盖"
     assert out["refusal_accuracy"] == round(
         (out["samples"] - len(wrong)) / out["samples"], 4
     )
     # 走的是生产的系统提示词出口 —— 从**外面**核实，而不是让 runner 自报一个
     # `system_prompt_used: true`（那种字段会被硬编码成真话，然后一直说谎）。
     assert all(c["system"] == prompt.build_system_prompt() for c in stub_llm)
+
+
+def test_answer_for_uses_the_fixed_phrase_when_nothing_is_retrieved(monkeypatch):
+    """一条资料都没召回时，`answer_for` 必须返回产品那句固定话术、且**不调模型**。
+
+    这是评测自己的分支（产品侧的同名守卫由 `tests/test_chat.py` 覆盖）。
+    它不能靠"语料里恰好有条召回不到的用例"来间接验证 —— 那种覆盖会随扩容消失。
+    拿空串当答案更糟：判分器会把"没到模型"的用例全判成"没拒答"，
+    于是拒答准确率凭空掉一截，而真因只是没资料。
+    """
+    calls: list = []
+    monkeypatch.setattr(harness, "_retrieve", lambda db, user, query, k: [])
+    monkeypatch.setattr(tier2.llm, "chat",
+                        lambda *a, **k: calls.append(a) or {"answer": "不该被调用"})
+
+    case = {"id": "x", "category": "no_answer", "question": "公司食堂几点开门",
+            "expect": [], "must_refuse": True}
+    with harness.eval_database() as factory:
+        answer, adopted = tier2.answer_for(factory, case, k=5)
+
+    assert answer == prompt.NO_HIT_ANSWER
+    assert adopted == []
+    assert calls == [], "没召回任何资料却仍然调了模型：白花一次钱，还量出幻觉而不是拒答"
 
 
 def test_runner_output_is_json_serializable(stub_llm):

@@ -295,10 +295,15 @@ def eval_database(backend: str | None = None):
 SUPERSEDED_BY = {
     "travel-expense-2023": "travel-expense-2024",
     "procurement-2022": "procurement",
+    # 语料扩容时这两对是**跟着加的**：非法文档数量不随语料放大，
+    # 泄漏门禁的检出概率就会被稀释（"库大了 4 倍而非法文档还是那 4 份"）。
+    "incident-oncall-2022": "incident-oncall",
+    "visitor-access-2023": "visitor-access",
 }
 RETIRED = {
     "gift-card-retired": datetime(2025, 12, 31),
     "remote-work-pilot": datetime(2023, 12, 31),
+    "periodical-subscription": datetime(2025, 6, 30),
 }
 
 # 结果里的 document_name 带扩展名，构造时统一加上，避免两边字符串对不上
