@@ -1,14 +1,23 @@
 """Tier 1b（真向量路）的测试。
 
-需要真 Milvus / 真 embedding 的部分**不在这里跑** —— 这里测的是三件
+需要真 Milvus / 真 embedding 的部分**不在这里跑** —— 这里测的是四件
 "不接网络也必须成立"的事，它们恰好是跑真库时最容易出事的地方：
 
-  1. **隔离**：评测的 chunk_id 从 1 开始（内存 SQLite 自己发的），
-     和共享集合里的真实 id 必然撞 —— 撞了就是"评测覆盖掉生产向量"。
+  1. **隔离**：评测的 chunk_id 从评测库自己发，和生产集合里的真实 id 撞车 ——
+     撞了就是"评测覆盖掉生产向量"。
   2. **跳过语义**：没有 key / Milvus 不在时必须是 `skipped` + 指标 None，
      不能返回 0（spec 错误处理矩阵第一条）。
-  3. **口径自报**：结果里必须带着"关键词路走的是 SQLite 的 LIKE 分支，
-     不是 MySQL ngram FULLTEXT"这句话 —— 不然报告会把"混合检索 recall"写过头。
+  3. **口径自报**：结果里的 `engine` 块必须说清"这一轮量的是哪条关键词路"，
+     而且那句话要由连接实测的方言决定 —— 不然报告会把"混合检索 recall"写过头。
+  4. **残留向量**：写之前必须把评测集合**整个清空**。只按当前 kb 删在内存 SQLite
+     上恰好等价于清空（每轮自增都从 1 开始），在真 MySQL 上就不是（自增会涨），
+     于是旧向量变成占 top_k 名额的孤儿 —— 2026-10-19 第一次 `--mysql` 跑评测抓到的。
+
+⚠️ 真连 Milvus 的那一条在 `tests/test_vectors_integration.py`，不放这里。
+理由是 `conftest._guard_real_milvus` 这个 autouse 防护把本文件的
+`upsert / flush / clear_collection / embed_texts` 全换成了哑元（防的是 2026-10-14
+"跑一次全量测试删掉真库向量"那起事故）—— 在这里写"真库行为"的用例，测的其实是哑元，
+而且会稳定红成"写完查回来 0 条"那种看不出原因的假警报。
 """
 
 import pytest
@@ -18,6 +27,7 @@ from app.config import settings
 from app.models import DocumentChunk, KnowledgeBase
 from app.rag import vector_store
 from evaluation import harness
+
 
 
 @pytest.fixture
@@ -54,7 +64,8 @@ def test_embed_corpus_writes_into_the_eval_collection_only(seeded, monkeypatch):
         m.setattr(settings, "MILVUS_COLLECTION", harness.EVAL_COLLECTION)
         m.setattr(harness.vector_store, "ensure_collection",
                   lambda: fake_ensure(settings.MILVUS_COLLECTION))
-        m.setattr(harness.vector_store, "delete_by_kb", lambda kb: 0)
+        m.setattr(harness.vector_store, "clear_collection", lambda name: 0)
+        m.setattr(harness.vector_store, "flush", lambda: True)
         m.setattr(harness.embedding, "embed_texts",
                   lambda texts: [[0.1] * settings.EMBEDDING_DIM for _ in texts])
         m.setattr(harness.vector_store, "upsert", lambda rows: seen["rows"].extend(rows) or len(rows))
@@ -92,7 +103,7 @@ def test_embed_rows_carry_the_right_kb_doc_and_page(seeded, monkeypatch):
     with monkeypatch.context() as m:
         m.setattr(settings, "MILVUS_COLLECTION", harness.EVAL_COLLECTION)
         m.setattr(harness.vector_store, "ensure_collection", lambda: None)
-        m.setattr(harness.vector_store, "delete_by_kb", lambda kb: 0)
+        m.setattr(harness.vector_store, "clear_collection", lambda name: 0)
         m.setattr(harness.vector_store, "flush", lambda: True)
         m.setattr(harness.embedding, "embed_texts",
                   lambda texts: [[0.1] * settings.EMBEDDING_DIM for _ in texts])
@@ -125,6 +136,10 @@ def test_run_tier1b_skips_when_milvus_is_unreachable(monkeypatch):
         raise AppException(ErrorCode.MILVUS_ERROR, "向量服务暂时不可用，请稍后重试")
 
     monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    # 两个入口都换成 boom：`embed_corpus` 现在第一步就 `get_client()` 清集合，
+    # 只替 `ensure_collection` 的话，真 Milvus 在跑时这一步会先成功（把真集合删了），
+    # 用例就不是在测"Milvus 不可达"了。
+    monkeypatch.setattr(harness.vector_store, "get_client", boom)
     monkeypatch.setattr(harness.vector_store, "ensure_collection", boom)
     out = harness.run_tier1b()
     assert out["skipped"], out
@@ -196,7 +211,6 @@ def test_recall_by_k_is_monotonic_and_reported(monkeypatch):
 
 # ==================== 3. 口径自报 ====================
 
-
 def test_result_states_which_paths_were_actually_measured(monkeypatch, seeded):
     """结果要自己说清"这次量的是什么"，不能只留一个 recall 数字。
 
@@ -231,3 +245,85 @@ def test_result_states_which_paths_were_actually_measured(monkeypatch, seeded):
     # samples 是 {"graded":…, "refusal":…}（判命中的条数 / 该拒答的条数），不是一个数
     assert sum(out["samples"].values()) > 0
     assert set(out["arms"]) == {"vector", "vector+rerank", "hybrid", "hybrid+rerank"}
+
+
+# ==================== 4. 集合里的残留向量（2026-10-19 真事故） ====================
+
+
+def test_reset_clears_the_eval_collection_and_never_the_production_one(monkeypatch):
+    """清空评测集合时，被清的名字必须**只有评测那一个**。
+
+    这条挡的是最贵的一种错：写成 `settings.MILVUS_COLLECTION`、或者忘了套
+    `_eval_collection()` 那层 patch —— 两者都会清掉生产向量。断言拿的是**调用记录**，
+    所以参数怎么拼的都跑不掉。
+    """
+    calls: list = []
+    monkeypatch.setattr(harness.vector_store, "clear_collection",
+                        lambda name: calls.append(name) or 0)
+    monkeypatch.setattr(harness.vector_store, "ensure_collection", lambda: None)
+
+    harness.reset_eval_collection()
+
+    assert calls == [harness.EVAL_COLLECTION], calls
+    assert settings.MILVUS_COLLECTION not in calls, calls
+
+
+def test_clear_collection_has_no_default_collection_name():
+    """`clear_collection` 不许给集合名留默认值。
+
+    有默认值 = "清空生产向量"和"清空评测集合"是同一个调用的两种拼写，
+    少打一个参数不会报错，只会删错东西。名字必须显式传是这个函数唯一的护栏。
+
+    读的是**源码**而不是 `inspect.signature(函数)`：本文件的
+    `clear_collection` 已经被 conftest 的写操作哑元替掉了（参数是 `*args`），
+    拿活对象查签名会 KeyError —— 那正是防护在生效的证据，顺手也说明了为什么
+    "真库行为"的用例必须放在 `test_vectors_integration.py`。
+    """
+    import re
+    from pathlib import Path
+
+    src = Path(vector_store.__file__).read_text(encoding="utf-8")
+    sigs = re.findall(r"^def clear_collection\((.*?)\)", src, flags=re.M)
+    assert sigs, "找不到 clear_collection 的定义"
+    assert "=" not in sigs[0], f"集合名不该有默认值：{sigs[0]}"
+
+
+def test_embed_corpus_resets_before_it_writes(monkeypatch, seeded):
+    """`embed_corpus` 必须**先清集合再写**。
+
+    为什么 `delete_by_kb(本轮 kb)` 不够：它只在"每一轮的 kb_id 都一样"时才等价于清空，
+    而内存 SQLite 恰好每轮都从 1 开始，所以这个前提在 SQLite 后端从来没有被检验过。
+    真 MySQL 上自增 id 会跨过删除继续涨 —— 于是本轮删的是 kb 6，集合里留的是 kb 1 的
+    24 条向量，它们回库取正文必然取不到，全变成"占 top_k 名额但不给内容"的孤儿。
+    """
+    order: list = []
+    monkeypatch.setattr(harness, "reset_eval_collection",
+                        lambda: order.append("reset"))
+    monkeypatch.setattr(harness.vector_store, "delete_by_kb",
+                        lambda kb: order.append("delete_by_kb") or 0)
+    monkeypatch.setattr(harness.vector_store, "upsert",
+                        lambda rows: order.append("upsert") or len(rows))
+    monkeypatch.setattr(harness.vector_store, "flush", lambda: True)
+    monkeypatch.setattr(harness.embedding, "embed_texts",
+                        lambda texts: [[0.1] * settings.EMBEDDING_DIM for _ in texts])
+
+    harness.embed_corpus(seeded)
+    assert order[0] == "reset", order
+    assert "upsert" in order, order
+
+
+def test_run_tier1b_still_skips_when_milvus_reset_fails(monkeypatch):
+    """清集合这一步失败时，必须走 skipped，而不是抛出去把整个报告带崩。"""
+    from app.core.exceptions import AppException
+    from app.core.response import ErrorCode
+
+    def boom():
+        raise AppException(ErrorCode.MILVUS_ERROR, "向量服务暂时不可用，请稍后重试")
+
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    # 嵌入换成替身：否则失败点落在 embed_texts 上，测的就不是"清集合失败"了
+    monkeypatch.setattr(harness.embedding, "embed_texts",
+                        lambda texts: [[0.1] * settings.EMBEDDING_DIM for _ in texts])
+    monkeypatch.setattr(harness, "reset_eval_collection", boom)
+    out = harness.run_tier1b()
+    assert out["skipped"], out

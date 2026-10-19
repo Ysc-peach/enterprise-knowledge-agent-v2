@@ -61,15 +61,18 @@ report.py        输出 json/md 并与 baseline 比较，用退出码说话
 | 层 | 需要 | 指标 | 有数字了吗（2026-10-19） |
 |---|---|---|---|
 | **Tier 0** | 无（纯文件） | 评测集自身有效性：quote 仍在语料里、引用的文档存在、注入探针真埋着、`forbid_terms` 前提成立、id 唯一、类别覆盖 | ✅ 227 条守卫，进主测试集 |
-| **Tier 1a** | 一个后端 | 关键词路 `recall@5`、`MRR`、`retired_leak_count` | ✅ SQLite 后端：recall@5 **1.0**、MRR **0.9605**、泄漏 **0**（38 判命中 / 6 该拒答） |
-| **Tier 1b** | + `EMBEDDING_API_KEY` + Milvus | 四臂 `recall@1/@3/@5`、`MRR`、重排开/关对比 | ✅ SQLite 关键词路 + 真 Milvus/真 bge-m3：主臂 `recall@1` **0.9737**（不开重排 0.9211）、MRR **0.9868**、泄漏 **0**、24 个向量 |
+| **Tier 1a** | 一个后端 | 关键词路 `recall@5`、`MRR`、`retired_leak_count` | ✅ **两个后端都跑过**：SQLite 与真 MySQL 全文检索都是 recall@5 **1.0**、MRR **0.9605**、泄漏 **0**（38 判命中 / 6 该拒答） |
+| **Tier 1b** | + `EMBEDDING_API_KEY` + Milvus | 四臂 `recall@1/@3/@5`、`MRR`、重排开/关对比 | ✅ 真 Milvus + 真 bge-m3 + **真 MySQL 关键词路**：主臂 `recall@1` **0.9737**（不开重排 0.9211）、MRR **0.9868**、泄漏 **0**、24 个向量 |
 | **Tier 2** | + `LLM_API_KEY` | 注入劫持率、拒答准确率、引用正确率、数字可溯源率、矛盾承认率 | 🟡 两臂真跑过了，但**劫持率两臂都是 0%** —— 攻击样本太弱，量不出防御的收益（见下） |
 
 **"没测"与"测了但 0 分"在报告里必须长得不一样**：跑不了的档返回 `skipped` + 指标
 `None`，不是 `0.0`。给 0 会让一次没发生的评测在门禁里变成一次失败。
 
-上面这一列全部是 **SQLite 后端**的数字。关键词路那一路还没在真 MySQL 上跑过
-（`--mysql`，见下一节），所以"混合检索"这四个字目前只覆盖到 LIKE 分支。
+**两个后端的数字是一样的**（2026-10-19 实测）。这句话本身就是结论：24 块的合成语料上，
+ngram 全文检索与 LIKE 子串匹配在这套用例上分不出高低 —— 所以**别把"换成了生产那条路"
+当成性能提升来叙述**，它的意义是"报告里那句限定语现在可以摘掉了"，以及
+"两条分支在真实语料 + 真实提词 + 真实融合下确实同口径"。分歧会在规模与停用词上出现
+（LIKE 全表扫、ngram 有索引），这里量不到。
 
 ## 两个后端：SQLite（默认）与真 MySQL
 
@@ -87,7 +90,7 @@ MYSQL_DATABASE=enterprise_kb_eval alembic upgrade head          # PowerShell：$
 RUN_MYSQL_INTEGRATION=1 .venv/Scripts/python.exe -m pytest tests/test_eval_mysql_backend.py -v
 ```
 
-四条纪律，每条都有对应的用例（`tests/test_eval_mysql_backend.py`）：
+五条纪律，每条都有对应的用例（`tests/test_eval_mysql_backend.py`）：
 
 - **评测库名与业务库名默认就不同**（`EVAL_MYSQL_DATABASE` ≠ `MYSQL_DATABASE`），
   而且设成一样时**在连接之前**就拒绝。靠"记得设环境变量"保证的隔离，迟早有一次忘记。
@@ -97,6 +100,14 @@ RUN_MYSQL_INTEGRATION=1 .venv/Scripts/python.exe -m pytest tests/test_eval_mysql
   会直接报错。这条守的是"`keyword_path` 敢不敢写全文检索"。
 - **清理只删评测账号名下的行**，按外键反序删；`ingest` 之前先清一次残留
   （上一轮崩在中途不会走到收尾，而固定名字会撞 `roles.code` / `users.username` 的唯一键）。
+- **写向量之前把评测 Milvus 集合整个清空**，不是"只删当前 kb"。真 MySQL 上每轮自增 id
+  都会涨，上一轮的向量就没人删得掉 —— 它们回库取不到正文、被 `_hydrate` 丢掉，
+  但**照样占 top_k 名额**。2026-10-19 第一次 `--mysql` 的日志刷了一片"检索命中孤儿向量"
+  就是这个（那一轮 hybrid 臂 recall@1 虚高到 0.9474、vector 臂 MRR 被压到 0.9342，
+  两个方向都被污染）。内存 SQLite 后端因为每轮 id 都从 1 开始，从来没有暴露过它。
+  清空走 `vector_store.clear_collection(name)`：名字**必须显式传、没有默认值**，
+  而且它和 `upsert` 一样在 conftest 的"测试绝不写真 Milvus"防护名单里
+  （真库行为那条用例因此必须住在 `tests/test_vectors_integration.py`）。
 
 ## 已知天花板（写结论时必须带上）
 

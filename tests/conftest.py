@@ -114,8 +114,9 @@ def _guard_real_milvus(monkeypatch, request):
     结果：每跑一次全量测试，真库 `doc_id=1` / `kb_id=1` 的向量就被真删一次。
     "数据又丢了"就是这么来的（当天跑三次全量 → 删三次，而后只能重新向量化）。
 
-    防护语义：`upsert` / `delete_by_document` / `delete_by_kb` / `flush` / `ensure_loaded`
-    走哑元（不执行真操作、返回无害值）。**只读函数（search / count / list_*）不拦** ——
+    防护语义：`upsert` / `delete_by_document` / `delete_by_kb` / `clear_collection` /
+    `flush` / `ensure_loaded` 走哑元（不执行真操作、返回无害值）。**只读函数（search /
+    count / list_*）不拦** ——
     它们不产生破坏，拦了反而让"检索路径"的用例失去意义。
 
     放行条件：`tests/test_vectors_integration.py`（唯一真连 Milvus 的集成测试，
@@ -156,6 +157,9 @@ def _guard_real_milvus(monkeypatch, request):
     # 调用方只在 removed 非零时打日志，返回 0 不会伪造"已清理"的记录
     monkeypatch.setattr(vector_store, "delete_by_document", _guard("delete_by_document", 0))
     monkeypatch.setattr(vector_store, "delete_by_kb", _guard("delete_by_kb", 0))
+    # `clear_collection` 是"按主键清空整个集合"，破坏半径比 delete_by_kb 更大一档，
+    # 而且它是**产品函数**（评测与运维重建走它）—— 测试里没有理由真执行它。
+    monkeypatch.setattr(vector_store, "clear_collection", _guard("clear_collection", 0))
     # flush / load 同样是**对共享实例改状态**的操作（2026-10-14 新加的这两条）。
     # 不拦的话：每跑一次向量化用例，就真去 flush / load 一次真库的 collection。
     monkeypatch.setattr(vector_store, "flush", _guard("flush", True))

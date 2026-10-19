@@ -154,3 +154,40 @@ def test_delete_by_document_and_kb_makes_rows_disappear(milvus):
 
     vector_store.delete_by_kb(KB_B)
     assert vector_store.count([KB_B]) == 0
+
+
+def test_clear_collection_removes_what_delete_by_kb_cannot(milvus):
+    """清空集合要能把"别的 kb 那批"也清掉 —— 这条钉住 2026-10-19 的评测事故。
+
+    事故机制：评测每轮的 `kb_id` 在真 MySQL 上会一直涨（自增跨过 DELETE 继续走），
+    于是 `delete_by_kb(本轮)` 一条都删不到上一轮那批。旧向量留在集合里当孤儿：命中之后
+    回库取不到正文、被 `_hydrate` 丢掉，但**照样占 top_k 名额** —— recall 于是被压成
+    一个看不出原因的低值。内存 SQLite 后端从来没有暴露它，因为那里每轮自增都从 1 开始。
+
+    为什么必须放在这个文件：`conftest._guard_real_milvus` 会把别的文件里的
+    `upsert / flush / clear_collection` 换成哑元（防的是"跑一次全量测试删掉真库向量"
+    那起事故），在别处写这条测的是哑元。
+
+    全程只碰 `document_chunks_eval`；生产集合的前后条数一并断言 —— 它就是真实数据。
+    """
+    from unittest.mock import patch
+
+    from evaluation import harness
+
+    stale_kb = 900000880
+    cid = _cid()
+    prod_before = vector_store.count()          # 生产集合（真实数据所在）
+
+    with patch.object(settings, "MILVUS_COLLECTION", harness.EVAL_COLLECTION):
+        vector_store.ensure_collection()
+        vector_store.upsert([vector_store.ChunkVector(cid, cid, stale_kb, 1, _vec(0.5))])
+        assert vector_store.count([stale_kb]) >= 1, "残留没造出来，这条用例等于没跑"
+
+        harness.reset_eval_collection()
+
+        after = vector_store.count()
+        assert after == 0, f"清空后评测集合还剩 {after} 条"
+        assert vector_store.search(_vec(0.5), [stale_kb], top_k=5) == [], \
+            "被清掉的向量仍然能检索到"
+
+    assert vector_store.count() == prod_before, "reset 动到生产集合了"

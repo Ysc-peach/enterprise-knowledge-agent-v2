@@ -232,7 +232,8 @@ def test_milvus_destructive_calls_are_guarded():
     """
     from app.rag import embedding, vector_store
 
-    for name in ("upsert", "delete_by_document", "delete_by_kb", "flush", "ensure_loaded"):
+    for name in ("upsert", "delete_by_document", "delete_by_kb", "clear_collection",
+                 "flush", "ensure_loaded"):
         fn = getattr(vector_store, name)
         assert getattr(fn, "_is_milvus_guard", False) is True, (
             f"vector_store.{name} 没有走防护哑元 —— "

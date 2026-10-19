@@ -342,6 +342,33 @@ def delete_by_kb(knowledge_base_id: int) -> int:
     return int((result or {}).get("delete_count", 0))
 
 
+def clear_collection(name: str) -> int:
+    """清空**指定名字**的集合（按主键区间删全部），并落盘。返回删除统计条数。
+
+    ⚠️ 名字必须显式传，且没有默认值：这个函数能清掉任何一个集合，包括生产那个。
+    读 `settings.MILVUS_COLLECTION` 当默认值的话，"清空评测集合"和"清空生产向量"
+    就成了同一个调用的两种拼写 —— 那不是接口，那是事故。
+    产品的请求链路里没有一处调它；它服务的是运维重建与评测（`evaluation/harness.py`）。
+
+    为什么用 `delete(filter="chunk_id >= 0")` 而不是 drop collection：真库实测
+    （2026-10-19），同一个客户端先写过这个集合、再 drop + 同名 create，之后的 upsert
+    会落到那个已被丢掉的 collection id 上 —— 服务端不报错、写入照报成功，按名字查回来
+    是 0 条。删集合动的是"名字 → id"的映射，清行不动它。
+
+    删除统计（`delete_count`）各版本口径不一致，只用于日志，不当强保证 ——
+    与 `delete_by_kb` 同一个约定。
+    """
+    client = get_client()
+    try:
+        result = client.delete(collection_name=name, filter=f"{F_ID} >= 0")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("清空集合失败 collection=%s err=%s", name, str(exc)[:200])
+        raise
+    # 删完立刻落盘：不 flush 的话删除只活在内存段里，紧接着的检索还能读到旧行
+    _flush_best_effort(lambda: client, name)
+    return int((result or {}).get("delete_count", 0))
+
+
 def count(kb_ids: list[int] | None = None) -> int:
     """统计条数。kb_ids 为 None 表示全部；空列表返回 0（不是"全部"）。
 

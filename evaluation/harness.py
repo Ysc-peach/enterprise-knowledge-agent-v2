@@ -432,12 +432,36 @@ def _eval_collection():
         yield
 
 
+def reset_eval_collection() -> int:
+    """把评测集合**清空**（按主键删行，不删集合），返回删除统计里的条数。
+
+    为什么不是 `delete_by_kb(本轮 kb)`（2026-10-19 真事故）：第一次跑 `--mysql` 时
+    日志刷了一片"检索命中孤儿向量"。集合里留的是**上一轮**的向量，而那一轮的 `kb_id`
+    和这一轮不同 —— 真 MySQL 的自增 id 会跨过 DELETE 继续涨（前面几轮真库用例已经把
+    `knowledge_bases` 推到 id=6、chunk 推到 121~144），于是 `delete_by_kb(6)` 一条都没
+    删到，chunk 1~24 那批旧向量全部变成孤儿：命中之后回库取不到正文、被 `_hydrate` 丢掉，
+    但**它们照样占 top_k 名额**。数字看着仍然正常（0.89 这种），只是被压低了没人知道。
+    内存 SQLite 后端从来没暴露这一点：那里每轮的 kb/chunk 自增都从 1 开始，
+    "只删当前 kb"恰好等价于清空 —— 一个靠实现细节成立的隐含假设。
+
+    为什么不是 drop + 重建：真库实测，同一个客户端**先写过**这个集合再 drop/create，
+    之后的 upsert 会落到那个已被丢掉的 collection id 上 —— 服务端不报错、`upsert`
+    照报 24 条，按名字查回来是 0 条。删集合改的是"名字 → id"的映射，清空只改行，
+    后者没这个坑。
+
+    名字一律用 `EVAL_COLLECTION` 常量、**不读配置**：读配置的话，一次"把常量换成
+    `settings.MILVUS_COLLECTION`"的"重构"就会清空生产向量。那条风险有专门用例守着。
+    """
+    with _eval_collection():
+        vector_store.ensure_collection()      # 存在 + 已 load，幂等
+    return vector_store.clear_collection(EVAL_COLLECTION)
+
+
 def embed_corpus(session_factory) -> int:
     """用真 bge-m3 把评测 chunk 灌进评测集合，返回写入条数。
 
-    先按 kb 删一遍再写：每次 `ingest` 都是一座全新的内存库、一批全新的 chunk_id，
-    不清的话上一轮的向量会留在集合里 —— 它们回库取正文时必然取不到（那块 SQLite 已经没了），
-    于是变成占名额的孤儿，把 recall 拉低成"看起来检索变差了"。
+    先清集合再写（理由见 `reset_eval_collection`）：上一轮的向量留在里面，
+    就会变成占名额的孤儿，把 recall 拉低成"看起来检索变差了"。
     """
     with session_factory() as db:
         rows = list(db.execute(
@@ -461,9 +485,7 @@ def embed_corpus(session_factory) -> int:
         for (chunk, kb_id), vec in zip(rows, vectors)
     ]
     with _eval_collection():
-        vector_store.ensure_collection()
-        for kb_id in sorted({kb for _c, kb in rows}):
-            vector_store.delete_by_kb(kb_id)
+        reset_eval_collection()
         written = vector_store.upsert(to_write)
         vector_store.flush()
     return written
