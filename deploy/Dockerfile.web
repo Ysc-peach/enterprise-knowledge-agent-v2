@@ -1,0 +1,29 @@
+# 前端镜像：构建 + 托管两段。构建上下文同样是**仓库根**：
+#   docker build -f deploy/Dockerfile.web -t enterprise-kb-web:dev .
+#
+# 为什么用 nginx 而不是把 dist 挂进 FastAPI：
+#   静态资源与 API 的失败模式完全不同（一个看缓存头，一个看上游超时），
+#   混在一个进程里就要在应用代码里写 web 服务器的活；
+#   而且后端本来就没打算知道自己被谁转发 —— 保持"同源由反代负责"这个边界，
+#   和本机开发时 vite proxy 的角色一致。
+FROM node:20-alpine AS build
+
+WORKDIR /ui
+
+# 先只装依赖：改一行 Vue 代码不会让 npm ci 重跑
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+
+COPY frontend/ .
+# 产物里的 mock-sse.js / vite.config.js 都不会进 dist：
+# `mockSsePlugin` 只挂在 dev server 上（见 vite.config.js 的注释），
+# 所以"生产包里没有假流式"这件事由构建配置保证，不是靠人记得删。
+RUN npm run build
+
+
+FROM nginx:1.27-alpine
+
+COPY --from=build /ui/dist /usr/share/nginx/html
+COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
+
+EXPOSE 80

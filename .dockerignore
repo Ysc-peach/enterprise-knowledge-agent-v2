@@ -1,0 +1,46 @@
+# 构建上下文里没有的东西才不会进镜像。这份名单的第一条是 `.env` ——
+# 里面是 MySQL 密码和两个付费 key，一旦 `COPY . .` 就把它们烤进了层里，
+# 之后 `docker save` / 推到 registry 就等于把凭据发出去了，删掉文件也拿不回来
+# （层还在历史里）。
+.env
+.env.*
+
+.git
+.gitignore
+.idea
+.vscode
+*.md
+!README.md
+docs/
+
+# Python 本机产物与虚拟环境（几百 MB，且和 Linux 层的依赖不兼容）
+.venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# 运行期数据：容器里由 volume 提供，不能从宿主机复制进去
+logs/
+uploads/
+evaluation/results/
+deploy/volumes/
+
+# 评测层与测试：跑在 CI 或本机，不属于运行时镜像
+tests/
+evaluation/
+scripts/
+devtools/
+
+# 前端：镜像内部自己 build，宿主机的产物和依赖一律不带进去
+frontend/node_modules/
+frontend/dist/
+frontend/*.timestamp-*.mjs
+**/node_modules/
+
+# Windows 上留下的杂项
+hs_err_pid*.log
+*.stackdump

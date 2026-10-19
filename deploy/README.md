@@ -1,7 +1,8 @@
-# 本机起依赖服务（Milvus / 后续 MySQL / Redis）
+# 本机起服务：向量库栈（Milvus）与应用栈（api / web / mysql / redis）
 
-Milvus 是**向量路与 Tier 1b 指标**的前置。这份文件记的是 2026-10-17 在一台
-Windows 11 家庭版 + Docker Desktop 上**实际跑通**的命令，不是设想中的流程。
+Milvus 是**向量路与 Tier 1b 指标**的前置。第一节的命令是 2026-10-17 在一台
+Windows 11 家庭版 + Docker Desktop 上**实际跑通**的；后面"应用栈"那一节是写好的配置，
+**镜像没在这台机器上构建过**（原因和补齐的命令都写在那节末尾）。
 
 ## 一次性：起 Milvus standalone
 
@@ -77,11 +78,79 @@ docker compose down          # 停，保留数据
 docker compose down -v && rm -rf volumes   # 连数据一起清（确认里面没有真东西再敲）
 ```
 
-## 还没做的两件事
+## 应用栈：api + web + mysql + redis
 
-1. **MySQL / Redis 没进这个 compose**。Redis 本机已有（`D:\Redis\redis-5.0.5`）；
-   MySQL 是本机一个**已装但停着**的 `MySQL80` 服务，里面有真实数据 ——
-   要不要为它再起一个容器（端口撞 3306）、还是直接启本机服务，是个需要你决定的取舍，
-   所以没顺手替你写进来。
-2. **Tier 1b 的质量指标仍未跑**：`recall@5` / `MRR` / 重排开关对比要用真 BGE-M3 灌语料，
-   缺 `EMBEDDING_API_KEY`。上面那 5 条通的是"向量路管线通了"，不是"检索质量是多少"。
+`docker-compose.app.yml` 是**应用**的那一份，和上面 Milvus 那份是两个独立 project。
+刻意不合并：Milvus 那份是官方发布资产（etcd/minio 的版本、健康检查、内部网络都跟着上游走），
+把它和我们的服务写进一个文件，以后每次升 Milvus 都要重新对一遍 diff。
+api 通过 `host.docker.internal` 打到宿主机暴露的 19530，不做跨 project 的网络耦合。
+
+```bash
+# 1) 先起向量库
+docker compose up -d && docker compose ps        # 等 healthy
+
+# 2) 再起应用栈。--env-file 是必需的：compose 只做它自己目录旁 .env 的插值，
+#    而我们的 .env 在仓库根（MYSQL_PASSWORD 要同时喂给 mysql 服务和 api 容器）
+docker compose --env-file .env -f deploy/docker-compose.app.yml up -d --build
+
+# 3) 看探活
+docker compose -f deploy/docker-compose.app.yml ps
+curl http://127.0.0.1:8000/api/health            # 前端：http://127.0.0.1:8080
+```
+
+访问入口只有两个：`8080`（web，nginx 静态 + `/api` 反代）与 `8000`（api）。
+**MySQL / Redis 不映射端口** —— 这台机器上本来就有一个原生 `MySQL80` 服务占着 3306，
+再映射一次只是多一个"两个 3306 谁是谁"的坑，而在公司电脑上把数据库端口暴露到内网
+是一条真实的攻击面。
+
+### 用 prod 环境跑之前必须做的一件事
+
+compose 里 api 的 `APP_ENV=prod`。而 `APP_ENV=prod` 时应用**拒绝带着默认 JWT_SECRET 启动**
+（`change-me` 是仓库里公开的字符串，带着它等于任何人都能自己签一个管理员 token）。
+所以先换一个强值：
+
+```bash
+python -c "import secrets;print(secrets.token_urlsafe(48))"   # 贴进 .env 的 JWT_SECRET=
+```
+
+这不是给部署添堵：这条校验存在的意义就是"缺了它系统照常运行、而鉴权等于没有"。
+
+### 库名与评测分开
+
+compose 建的 `enterprise_kb` 是**应用**的库；评测走 `EVAL_MYSQL_DATABASE`
+（默认 `enterprise_kb_eval`）。两个名字必须不同 —— 相同的话评测的"灌语料 + 删自己名下行"
+会作用在业务 schema 上，所以 `evaluation/harness.py` 在连接**之前**就拒绝。
+
+### 这份文件验证到了哪一步（说清楚，别假装跑过）
+
+已验证（`tests/test_deploy_compose.py`，10 条 + 5 处变异验证）：
+
+- **容器探活命令是真跑过的**：用一个假 `/api/health` 服务测过两种返回 ——
+  全健康时退出 0，"HTTP 200 但 MySQL 挂着"时退出非 0。项目的健康接口**恒返回 200**，
+  差别只在 body 的 `code`，所以任何 `curl -f` 式的探活都会永远绿。
+- `.dockerignore` 挡住了 `.env`，且两个 Dockerfile 都没有 `COPY . .`（两道墙互为备份）。
+- 入口脚本先 `alembic upgrade head` 再 `exec uvicorn`：否则 `main.py` 一被 import 就
+  `init_db()`，表不全时抛的 RuntimeError 在容器日志里长得像"应用崩了"。
+- api 的 `MYSQL_HOST/REDIS_HOST` 盖掉了 .env 里的 127.0.0.1（容器里那指容器自己）。
+
+**未验证：镜像没构建过。** 这台机器 Docker Hub 直连不通，需要下面那套镜像站 retag，
+而拉基础镜像是他的动作。要构建的基础镜像一共 5 个：
+
+```bash
+# python:3.12-slim  node:20-alpine  nginx:1.27-alpine  mysql:8.0.36  redis:7-alpine
+for i in library/python:3.12-slim library/node:20-alpine library/nginx:1.27-alpine \
+         library/mysql:8.0.36 library/redis:7-alpine; do
+  docker pull docker.m.daocloud.io/$i && docker tag docker.m.daocloud.io/$i ${i#library/}
+done
+```
+
+（`quay.io` 直连可用，etcd 那个不用绕。命令与本文件上面 Milvus 那节同源。）
+
+## 剩下的缺口
+
+1. **`docker compose up` 之后没做过端到端验收**：上传文档 → 向量化 → 问答 → 看引用。
+   上面那些是配置层的正确性，不等于功能跑通。
+2. **前端的生产构建只在 vite 层面成立**：`npm run build` 是否在 CI/容器里跑得动没验过
+   （`npm ci` 需要 npm registry 可达）。
+3. **多副本会并发跑迁移**：入口脚本按"启动即升级"写，单机部署没问题；
+   要上多副本得把它改成一次性 job，而不是加个 sleep 假装解决了。

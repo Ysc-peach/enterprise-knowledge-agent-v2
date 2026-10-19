@@ -9,6 +9,13 @@
 pytest==8.3.4
 pytest-asyncio==0.25.2
 
+# PyYAML is pinned here (not left to whatever pulls it in transitively) because
+#   tests/test_deploy_compose.py parses deploy/docker-compose.app.yml to verify
+#   the container healthcheck command actually distinguishes healthy from
+#   "HTTP 200 but MySQL down". The app itself never reads YAML at runtime, so
+#   this stays out of requirements.txt and out of the production image.
+PyYAML==6.0.3
+
 # NOTE: httpx is NOT listed here on purpose. It is a RUNTIME dependency
 #   (app/rag/reranker.py) and already pinned in requirements.txt, which this
 #   file includes. Starlette's TestClient happens to need it too, so tests

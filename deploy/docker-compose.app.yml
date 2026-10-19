@@ -1,0 +1,102 @@
+# 应用栈（api + web + mysql + redis）。Milvus 那一栈在 `docker-compose.yml` 里，
+# 是两个独立 project —— 刻意不合并：向量库那份是官方发布资产（etcd/minio 的版本、
+# 健康检查、内部网络都跟着上游走），把它和我们的服务写进一个文件，
+# 以后每次升级 Milvus 都要重新对一遍 diff。
+# api 通过 `host.docker.internal` 打到宿主机上暴露的 19530，不走跨 project 的网络耦合。
+#
+# ⚠️ 跑之前先起 Milvus 那一栈，再执行（compose 的变量插值只读它自己目录旁的 .env，
+# 我们的 .env 在仓库根，所以要显式指一次）：
+#   docker compose -f deploy/docker-compose.yml up -d          # 另一份文档里讲了镜像站怎么绕
+#   docker compose --env-file .env -f deploy/docker-compose.app.yml up -d --build
+name: enterprise-kb-app
+
+services:
+  mysql:
+    image: mysql:8.0.36
+    # 容器化 MySQL 不带本机的 ngram 配置也不影响：`WITH PARSER ngram` 是建索引时指定的，
+    # ngram_token_size 默认就是 2，与提词侧"单字全滤"的口径一致。
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    environment:
+      # 从 .env 取，**不给默认值**：留空就会得到一个"root 密码为空"的库，
+      # 那台机器上一旦暴露端口就是白送。缺变量时让 compose 直接报错才是对的行为。
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:?}.env 里必须有 MYSQL_PASSWORD
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-enterprise_kb}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-p${MYSQL_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 40s     # 第一次建 data directory 要半分钟，太短会在启动阶段就判死
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  api:
+    build:
+      context: ..                       # 上下文是仓库根，见 deploy/Dockerfile 顶部
+      dockerfile: deploy/Dockerfile
+    image: enterprise-kb-api:dev
+    # 秘密只在这一步进来，且**不进镜像层**（.dockerignore 已把 .env 挡在构建上下文外）。
+    env_file:
+      - ../.env
+    environment:
+      # 容器里的服务发现必须盖掉 .env 里那些 127.0.0.1 —— 那是"本机开发"的合理默认，
+      # 在容器里指的是容器自己。写在 environment 里而不是让人改 .env：
+      # 这份文件说的就是"我在 compose 网络里"，让它自己盖对。
+      MYSQL_HOST: mysql
+      REDIS_HOST: redis
+      MILVUS_HOST: host.docker.internal   # Milvus 在另一个 project，走宿主网关
+      APP_ENV: prod                       # 不挂载 devtools；JWT_SECRET 会做启动校验
+      APP_RELOAD: "false"                 # --reload 在生产里除了抖进程没有别的作用
+      UPLOAD_DIR: /app/uploads
+      LOG_LEVEL: INFO
+    volumes:
+      - uploads:/app/uploads
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # Linux 上没有内置这个域名，得显式加
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    healthcheck:
+      # 🔴 判 `code == 0`，不是判 HTTP 200：项目约定 /api/health 恒返回 200，
+      # MySQL/Milvus/Redis 挂了也在 body 的 code 里报错（见 app/api/health.py）。
+      # 用状态码探活会得到一个"永远健康"的检查 —— 那比没有检查更坏。
+      # 副作用要知道：Milvus 那一栈没起时，这个容器会被判 unhealthy，这是对的。
+      test: >-
+        python -c "import json,urllib.request;
+        d=json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3));
+        raise SystemExit(0 if d.get('code') == 0 else 1)"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s     # 里面包含 `alembic upgrade head`（首次建表要跑 9 个迁移）
+
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.web
+    image: enterprise-kb-web:dev
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
+
+volumes:
+  mysql-data:
+  redis-data:
+  uploads:
