@@ -41,6 +41,12 @@ def _get_client() -> OpenAIEmbeddings:
             base_url=settings.EMBEDDING_BASE_URL,
             api_key=settings.EMBEDDING_API_KEY,
             check_embedding_ctx_length=False,  # 见本文件顶部说明，不能删
+            # 这两个是"不写就把命交给 SDK 默认值"的那类参数：OpenAI SDK 默认
+            # 读超时 **600 秒**、重试 **2 次**。`embed_query` 站在 `/api/chat`
+            # 与 `/api/search` 的请求路径上，上游一抖就是一个 worker 被占住十分钟
+            # （乘上重试是半小时），而批量向量化一次 64 条走的是同一个客户端。
+            timeout=settings.EMBEDDING_TIMEOUT,
+            max_retries=0,  # 理由同 llm.py：付费上游的重试会同时放大花费与尾延迟
         )
         logger.info(
             "Embedding 客户端就绪 model=%s base_url=%s batch=%s",

@@ -14,6 +14,18 @@ ENV_FILE = BASE_DIR / ".env"
 # 留一倍余量取 8000 字符。需求里 chunk 是 500~800 token，正常配置离这个上限很远。
 CHUNK_SIZE_HARD_LIMIT = 8000
 
+# JWT 密钥的"仓库里那个值"。prod 带着它启动 = 任何人都能自己签一个 admin 的 token，
+# 因为签名密钥是公开的。单独抽成常量是为了：校验它、以及让测试不必复制这个字符串
+# （复制了就有"改了默认值忘了改测试"的风险）。
+DEFAULT_JWT_SECRET = "change-me"
+# HS256 的密钥下限取 32 字节 = 256 位，与哈希输出等长。
+# 短于输出长度时，暴力空间的下限由**密钥**决定，不由算法决定 ——
+# 所以"我用了 HS256 所以很安全"在短密钥上不成立。
+MIN_JWT_SECRET_CHARS = 32
+
+# 允许的环境取值。拼错的值必须当场拒绝，见 `_check_deployment_safety`。
+VALID_APP_ENVS = ("dev", "test", "prod")
+
 
 class Settings(BaseSettings):
     """全部配置集中在这里，从 .env 读取，代码里任何地方都用 settings.xxx。"""
@@ -79,7 +91,8 @@ class Settings(BaseSettings):
     MILVUS_TIMEOUT: float = 10.0
 
     # ===== JWT =====
-    JWT_SECRET: str = "change-me"
+    # 默认值只给 dev 用；prod 带着它启动会在 `_check_deployment_safety` 里被拒。
+    JWT_SECRET: str = DEFAULT_JWT_SECRET
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = 1440
 
@@ -241,6 +254,11 @@ class Settings(BaseSettings):
     # （100 条一批约 2 秒，逐条送则约 100 秒，差 50 倍）。
     # 默认 64 是折中：批量收益已基本饱和，而单次失败要重试的数据量还不大。
     EMBEDDING_BATCH_SIZE: int = 64
+    # 嵌入调用的超时。langchain 的 OpenAIEmbeddings 不传时走 OpenAI SDK 默认值
+    # **600 秒**，而 `embed_query` 在 `/api/chat`、`/api/search` 的请求路径上 ——
+    # 上游一抖就能把一个 worker 占住十分钟（配上默认重试是三倍）。
+    # 30 秒 = 实测批量延迟的十几倍余量，正常情况永远撞不到。
+    EMBEDDING_TIMEOUT: float = 30.0
 
     @model_validator(mode="after")
     def _check_document_settings(self) -> "Settings":
@@ -353,6 +371,37 @@ class Settings(BaseSettings):
                 f"当前候选 {self.RAG_CANDIDATE_K} < 最终要 {self.RAG_TOP_K} 条，"
                 "精排就没有挑选余地了（重排的意义就是「多召回、再精选」）"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _check_deployment_safety(self) -> "Settings":
+        """部署面的两条：环境取值合法，prod 不许带着公开密钥启动。
+
+        为什么这两条要抛而不是告警：默认密钥下系统**照常运行** —— 接口能用、
+        测试全绿、日志正常，唯一的事实是任何人都能自己签一个 admin token。
+        这种"看起来一切正常的完全失效"只能在启动时拦。
+
+        `APP_ENV` 那一半不是凑数：拼成 `production` / `Prod ` 都会落进"非 prod"分支，
+        于是这一整个校验一次都不执行，而且没有任何地方会报错。
+        校验器自己可以被绕过，比没有校验器更糟。
+        """
+        if self.APP_ENV not in VALID_APP_ENVS:
+            raise ValueError(
+                f"APP_ENV 只能是 {'/'.join(VALID_APP_ENVS)} 之一，当前 {self.APP_ENV!r} —— "
+                "拼错的环境名会被当成非 prod，下面的密钥校验就整个被跳过了"
+            )
+        if self.APP_ENV == "prod":
+            if self.JWT_SECRET == DEFAULT_JWT_SECRET or not self.JWT_SECRET:
+                raise ValueError(
+                    "APP_ENV=prod 时 JWT_SECRET 不能是默认值或空值：那是仓库里公开的字符串，"
+                    "任何人都能自己签一个管理员 token。"
+                    "生成一个：python -c \"import secrets;print(secrets.token_urlsafe(48))\""
+                )
+            if len(self.JWT_SECRET) < MIN_JWT_SECRET_CHARS:
+                raise ValueError(
+                    f"APP_ENV=prod 时 JWT_SECRET 至少 {MIN_JWT_SECRET_CHARS} 字符"
+                    "（HS256 的密钥短于哈希输出长度时，暴力空间由密钥决定）"
+                )
         return self
 
     @property

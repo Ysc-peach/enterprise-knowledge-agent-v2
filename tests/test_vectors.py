@@ -580,6 +580,43 @@ def test_embedding_client_disables_tiktoken_preprocessing(monkeypatch):
     emb.reset_client()
 
 
+def test_embedding_client_sets_timeout_and_no_retries(monkeypatch):
+    """嵌入客户端必须自己带 `timeout` 且 `max_retries=0`。
+
+    这条比 LLM 那条更要命：`embed_query` 在 `/api/chat`、`/api/search` 的**请求路径上**，
+    而 langchain 的 `OpenAIEmbeddings` 不传 timeout 时走 OpenAI SDK 默认 ——
+    读超时 **600 秒**、重试 **2 次**。硅基流动那台机器一旦抖动，
+    一个请求最坏能把 worker 占住半小时，而批量向量化（64 条/请求）是同样的乘法。
+    """
+    import app.rag.embedding as emb
+
+    emb.reset_client()
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "dummy-key")
+    monkeypatch.setattr(settings, "EMBEDDING_BASE_URL", "https://example.invalid/v1")
+
+    captured: dict = {}
+
+    class _FakeEmbeddings:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(emb, "OpenAIEmbeddings", _FakeEmbeddings)
+
+    emb._get_client()
+    emb.reset_client()
+
+    assert captured.get("timeout") == settings.EMBEDDING_TIMEOUT, (
+        "嵌入没设 timeout：默认 600 秒 × 3 次，能把一个 worker 占住半小时"
+    )
+    assert captured.get("max_retries") == 0, (
+        f"max_retries={captured.get('max_retries')!r}：付费上游默认重试会把花费和尾延迟一起放大"
+    )
+    # 这三条是同一个构造函数的既有约定，一起钉住，别被"补 timeout"顺手改坏
+    assert captured.get("check_embedding_ctx_length") is False
+    assert captured.get("model") == settings.EMBEDDING_MODEL
+    assert captured.get("base_url") == settings.EMBEDDING_BASE_URL
+
+
 def test_embedding_raises_clear_error_without_key(monkeypatch):
     import app.rag.embedding as emb
 

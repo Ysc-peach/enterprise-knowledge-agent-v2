@@ -45,6 +45,14 @@ def _get_client() -> ChatOpenAI:
             base_url=settings.LLM_BASE_URL,
             api_key=settings.LLM_API_KEY,
             timeout=settings.LLM_TIMEOUT,
+            # 显式关掉 SDK 重试。不传时 langchain-openai 走 OpenAI SDK 默认的
+            # **max_retries=2**，于是一次超时最坏等 3 × LLM_TIMEOUT = 180 秒才失败；
+            # 而超时只是客户端放弃 —— 服务端很可能已经把那条 completion 生成完了，
+            # 三次尝试就是三次计费，用户那边只看到转圈三分钟。
+            # 做成 0 而不是配置项：重试对付费上游不是中性的（花费、尾延迟、重复答案
+            # 一起放大），要打开应该是一次有意识的代码改动，而不是一次环境变量拼写。
+            # 降级路径本来就有：异常收敛成 AppException，服务层给用户明确报错。
+            max_retries=0,
             max_tokens=settings.LLM_MAX_TOKENS,
             temperature=settings.LLM_TEMPERATURE,
             # 流式也要拿到用量。langchain-openai 只在"没传自定义 base_url
