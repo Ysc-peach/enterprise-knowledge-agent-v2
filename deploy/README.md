@@ -78,6 +78,45 @@ docker compose down          # 停，保留数据
 docker compose down -v && rm -rf volumes   # 连数据一起清（确认里面没有真东西再敲）
 ```
 
+## 本机 Redis（给原生跑 uvicorn 用）
+
+限流是 Redis 固定窗口，`/health` 会把 redis 单独报出来，所以本机开发也想让它绿。
+**用 Docker 跑一份 redis:7，而不是解压本机那个 2016 年的 Windows 版**：
+
+`D:\Redis\Redis-x64-3.2.100.zip` 解压出来的 3.2.100 能用 `protocol=2` 连上，
+但 redis-py 8 默认发 **RESP3 握手（`HELLO`）**，Redis 6 以下没有这个命令，
+直接 `ResponseError: unknown command 'HELLO'`。要么把客户端钉回 RESP2（改产品代码去迁就
+一个九年前的二进制，不值），要么换服务端 —— 换服务端还顺带和生产对齐了。
+
+```bash
+# 一次性：拉镜像（Docker Hub 直连不通，走镜像站再 retag，同 Milvus 那节的做法）
+docker pull docker.m.daocloud.io/library/redis:7-alpine
+docker tag docker.m.daocloud.io/library/redis:7-alpine redis:7-alpine
+
+# 起服务。密码从 .env 读，不写进命令行历史；只绑 127.0.0.1，不暴露到内网
+PW=$(.venv/Scripts/python -c "from app.config import settings;print(settings.REDIS_PASSWORD)")
+docker run -d --name enterprise-kb-redis --restart unless-stopped \
+  -p 127.0.0.1:6379:6379 redis:7-alpine \
+  redis-server --requirepass "$PW" --maxmemory-policy allkeys-lru
+
+docker ps --filter name=enterprise-kb-redis --format "{{.Names}} {{.Status}} {{.Ports}}"
+```
+
+`.env` 里对应的是 `REDIS_HOST=127.0.0.1` / `REDIS_PORT=6379` / `REDIS_PASSWORD=<同一个值>`。
+⚠️ 这两项曾经是占位符 `your_redis_host` / `your_redis_password` —— 那种状态下
+`/health` 永远红，而且报的是"连不上"，不会提示你配置没填。
+
+验证（不启动应用也能查）：
+
+```bash
+RUN_REDIS_INTEGRATION=1 .venv/Scripts/python -m pytest tests/test_limiter_integration.py -v
+.venv/Scripts/python -c "from app.api import health; print(health._probe_all())"
+```
+
+**和 `docker-compose.app.yml` 的关系**：那份 compose 里也有一个 redis，但它**不映射端口**
+（只服务容器内的 api）。所以本机"应用跑在宿主机 + Redis 跑在独立容器"这个组合不冲突；
+真要全容器化，就把这个独立容器停掉：`docker stop enterprise-kb-redis`。
+
 ## 应用栈：api + web + mysql + redis
 
 `docker-compose.app.yml` 是**应用**的那一份，和上面 Milvus 那份是两个独立 project。
