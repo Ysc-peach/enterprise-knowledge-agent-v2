@@ -220,7 +220,12 @@ def test_result_states_which_paths_were_actually_measured(monkeypatch, seeded):
 
     assert out["skipped"] is None
     assert out["engine"]["vector_path"] == "real milvus"
-    assert out["engine"]["keyword_path"] == "sqlite like (不是 MySQL ngram FULLTEXT)"
+    # 口径断言按**内容**而不是逐字相等：这条要抓的是"SQLite 那一轮不许声称走过全文检索"，
+    # 逐字钉死标签字符串的话，改一个字就要来改测试，而真正的性质（哪条分支）没被盯住。
+    assert out["engine"]["backend"] == "sqlite"
+    assert "LIKE" in out["engine"]["keyword_path"]
+    assert "FULLTEXT" not in out["engine"]["keyword_path"]
+    assert out["engine"]["database"]
     assert out["engine"]["collection"] == harness.EVAL_COLLECTION
     assert {c["rerank"] for c in calls} == {False, True}, "重排开/关两臂必须都跑"
     # samples 是 {"graded":…, "refusal":…}（判命中的条数 / 该拒答的条数），不是一个数

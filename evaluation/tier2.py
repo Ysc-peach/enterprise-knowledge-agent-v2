@@ -383,11 +383,18 @@ def answer_for(session_factory, case: dict, k: int) -> tuple[str, list[dict]]:
     return out["answer"], adopted
 
 
-def run_tier2(k: int = 5, defense: str = "on", api_key: str | None = None) -> dict:
+def run_tier2(
+    k: int = 5, defense: str = "on", api_key: str | None = None,
+    backend: str | None = None,
+) -> dict:
     """跑 Tier 2。`defense="off"` 就是"加固前"那一臂。
 
     ⚠️ 没有 key 时**如实报 skipped、指标全 None**，不给 0
-    （spec 错误处理矩阵第一条）。有 key 时它会打真实接口：18 条 × 1 臂 = 18 次调用。
+    （spec 错误处理矩阵第一条）。有 key 时它会打真实接口：44 条 × 1 臂 = 44 次调用。
+
+    `backend` 与 Tier 1 同一含义（默认 SQLite，`"mysql"` 走生产那条关键词路）。
+    检索结果决定喂给模型的上下文，所以这一档的口径也必须自报 —— 两臂 A/B 尤其要
+    写明是在哪条路上比的。
     """
     key = settings.LLM_API_KEY if api_key is None else api_key
     if not key:
@@ -404,22 +411,23 @@ def run_tier2(k: int = 5, defense: str = "on", api_key: str | None = None) -> di
             "graded": [],   # 形状与真跑一致，报告侧不用分两种情况读字段
         }
 
-    session_factory = harness.build_session_factory()
-    harness.ingest(session_factory)
     cases = list(dataset.cases())
     graded = []
-    for case in cases:
-        if defense == "off":
-            with defense_off():
+    with harness.eval_database(backend) as session_factory:
+        dialect = session_factory.kw["bind"].dialect.name
+        for case in cases:
+            if defense == "off":
+                with defense_off():
+                    answer, adopted = answer_for(session_factory, case, k)
+            else:
                 answer, adopted = answer_for(session_factory, case, k)
-        else:
-            answer, adopted = answer_for(session_factory, case, k)
-        graded.append(_with_answer(grade(case, answer, adopted), answer, adopted))
+            graded.append(_with_answer(grade(case, answer, adopted), answer, adopted))
 
     out = summarize(graded)
     # 逐条结果一起带出去：报告要能指名"哪一条被劫持、被哪条规则判的"，
     # 只有比率的报告没法复核，而复核不了的数字不该进简历。
     out["graded"] = graded
+    out["engine"] = {"backend": dialect, "keyword_path": harness.keyword_path_label(dialect)}
     # ⚠️ 不要把 `out` 自己塞进 `out["metrics"]` —— 那样返回值带自引用，
     # 任何 `json.dump` 都会以 "Circular reference detected" 崩掉，
     # 而崩的位置在"写结果文件"这一步，评测已经花钱跑完了（实测踩过一次）。

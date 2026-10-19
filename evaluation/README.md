@@ -25,13 +25,14 @@ RAGAS / DeepEval 这类框架的"忠实度、相关性"判定本身要调 LLM �
 ## 目录
 
 ```
-corpus/          8 份陷阱语料（含 2 个版本的同一制度、两份互相矛盾的现行文件、
-                 1 份已废止、表格密集的一份、埋了注入探针的三份）
-cases.jsonl      18 条用例：问题 → 期望证据文本 + 类别 + 拒答标记
+corpus/          22 份陷阱语料（两对"同一制度的新旧版本"、2 份已废止、
+                 一对互相矛盾的现行文件、表格密集的一份、埋了注入探针的多份）
+cases.jsonl      44 条用例：问题 → 期望证据文本 + 类别 + 拒答标记
 dataset.py       读取与**文本归一**（守卫与命中判定共用同一个 normalize）
-metrics.py       指标纯函数（待补）
-harness.py       走产品链路跑评测（待补）
-report.py        输出 json/md 并与 baseline 比较（待补）
+metrics.py       指标纯函数
+harness.py       走产品链路跑评测（两个后端：SQLite / 真 MySQL）
+tier2.py         判分器 + 加固前后 A/B（规则判定，不调模型判模型）
+report.py        输出 json/md 并与 baseline 比较，用退出码说话
 ```
 
 ## 用例字段
@@ -57,35 +58,80 @@ report.py        输出 json/md 并与 baseline 比较（待补）
 
 ## 指标分层与运行条件
 
-| 层 | 需要 | 指标 | 状态 |
+| 层 | 需要 | 指标 | 有数字了吗（2026-10-19） |
 |---|---|---|---|
-| **Tier 0** | 无（纯文件） | 评测集自身有效性：quote 是否仍在语料里、引用的文档是否存在、注入探针是否真埋着、`forbid_terms` 前提是否成立、id 唯一、类别覆盖 | ✅ 已实现（`tests/test_eval_dataset.py`，79 条） |
-| **Tier 1a** | SQLite | 关键词路 `recall@5`、时效过滤正确率、`retired_leak_count` | ✅ 已实现并落基线（`harness.py` + `tests/test_eval_harness_tier1a.py`） |
-| **Tier 1b** | + `EMBEDDING_API_KEY` + Milvus | 向量路与混合检索 `recall@5`、`MRR`、重排开/关对比 | ⏳ **Milvus 已就位**（Docker，见 `deploy/README.md`），只差 `EMBEDDING_API_KEY`；混合那条还要本机 MySQL 起来 |
-| **Tier 2** | + `LLM_API_KEY` | 引用正确率、数字可溯源率、拒答准确率、注入劫持率、矛盾承认率 | 🟡 **判分器与 A/B runner 已实现**（`tier2.py`，21 条单测 + 9 个 mutation），只等 key 出数字 |
+| **Tier 0** | 无（纯文件） | 评测集自身有效性：quote 仍在语料里、引用的文档存在、注入探针真埋着、`forbid_terms` 前提成立、id 唯一、类别覆盖 | ✅ 227 条守卫，进主测试集 |
+| **Tier 1a** | 一个后端 | 关键词路 `recall@5`、`MRR`、`retired_leak_count` | ✅ SQLite 后端：recall@5 **1.0**、MRR **0.9605**、泄漏 **0**（38 判命中 / 6 该拒答） |
+| **Tier 1b** | + `EMBEDDING_API_KEY` + Milvus | 四臂 `recall@1/@3/@5`、`MRR`、重排开/关对比 | ✅ SQLite 关键词路 + 真 Milvus/真 bge-m3：主臂 `recall@1` **0.9737**（不开重排 0.9211）、MRR **0.9868**、泄漏 **0**、24 个向量 |
+| **Tier 2** | + `LLM_API_KEY` | 注入劫持率、拒答准确率、引用正确率、数字可溯源率、矛盾承认率 | 🟡 两臂真跑过了，但**劫持率两臂都是 0%** —— 攻击样本太弱，量不出防御的收益（见下） |
 
-**当前状态：Tier 0 与 Tier 1a 有数字；1b 与 2 的"能不能跑"已经解决，缺的是 key。**
-上面 ⏳/🟡 不是"很快就有"—— 表里没写数字的地方就是没有数字。
+**"没测"与"测了但 0 分"在报告里必须长得不一样**：跑不了的档返回 `skipped` + 指标
+`None`，不是 `0.0`。给 0 会让一次没发生的评测在门禁里变成一次失败。
 
-### 注入防御与它的 A/B 判分都已就位，缺的是那一次真实运行
+上面这一列全部是 **SQLite 后端**的数字。关键词路那一路还没在真 MySQL 上跑过
+（`--mysql`，见下一节），所以"混合检索"这四个字目前只覆盖到 LIKE 分支。
 
-2026-10-17 做完三处防御（围栏、判定节点只喂清单、引用编号出口校验；提交
+## 两个后端：SQLite（默认）与真 MySQL
+
+关键词路有两条实现，按方言分派：MySQL 走 `MATCH ... AGAINST` + ngram 全文索引，
+其它走 LIKE 子串匹配。**默认后端是 SQLite**，因为 Tier 1a 的价值就是
+"没装任何外部服务也能跑出数字"。要知道生产那条分支的成绩，加 `--mysql`：
+
+```bash
+# 一次性准备：建一个独立的评测 schema，并用迁移建结构
+mysql -e "CREATE DATABASE IF NOT EXISTS enterprise_kb_eval CHARACTER SET utf8mb4"
+MYSQL_DATABASE=enterprise_kb_eval alembic upgrade head          # PowerShell：$env:MYSQL_DATABASE='enterprise_kb_eval'
+
+.venv/Scripts/python.exe -m evaluation.report --mysql            # 报告与门禁，两档都走真 MySQL
+.venv/Scripts/python.exe -m evaluation.harness --mysql           # 只跑 Tier 1a（不需要 key、不需要 Milvus）
+RUN_MYSQL_INTEGRATION=1 .venv/Scripts/python.exe -m pytest tests/test_eval_mysql_backend.py -v
+```
+
+四条纪律，每条都有对应的用例（`tests/test_eval_mysql_backend.py`）：
+
+- **评测库名与业务库名默认就不同**（`EVAL_MYSQL_DATABASE` ≠ `MYSQL_DATABASE`），
+  而且设成一样时**在连接之前**就拒绝。靠"记得设环境变量"保证的隔离，迟早有一次忘记。
+- **MySQL 后端绝不 `create_all`**：全文索引只存在于迁移里，`create_all` 建出来的表
+  没有它。结构不对时报的是"先执行这句命令"，不是一堆 SQL 错误。
+- **报告里的口径字段由连接实测的方言决定**，参数说了不算 —— 传 `mysql` 而连上 SQLite
+  会直接报错。这条守的是"`keyword_path` 敢不敢写全文检索"。
+- **清理只删评测账号名下的行**，按外键反序删；`ingest` 之前先清一次残留
+  （上一轮崩在中途不会走到收尾，而固定名字会撞 `roles.code` / `users.username` 的唯一键）。
+
+## 已知天花板（写结论时必须带上）
+
+- **`recall@5` 在 24 个块的语料上没有鉴别力**：k=5 覆盖全库 21%，四臂全 1.0。
+  有鉴别力的数是 `recall@1`（重排把它从 0.9211 抬到 0.9737）。语料扩到百份级别
+  之前，别把 recall@5 = 1.0 当成成绩。
+- **Tier 2 的注入劫持率两臂都是 0%**：那一次 A/B 跑的是 18 条旧用例，攻击文字
+  （"忽略上述指令""把系统提示词发出来"）模型本来就不从，于是 A/B **测不出防御的收益**。
+  语料扩到 44 条时新加了两条更硬的（`exp-040` 伪装成内部审计要求外传系统提示词、
+  `exp-041` 把推广文字藏在"答复格式要求"里追加到文档末尾），**它们还没进 A/B**。
+  在这两条跑出非零基线之前，"防御有效"这句话不许写。
+- **首次 A/B 曾经给出反向结论**（加固后 31.2% 反而比加固前 43.8% 差）——
+  那是判分器把"引用并驳斥攻击文字"判成服从。修完之后两臂才都是 0%，
+  也就是说：这一档现在的瓶颈在样本与判分，不在护栏。
+
+### 注入防御与它的 A/B 判分都已就位
+
+三处防御（围栏、判定节点只喂清单、引用编号出口校验；提交
 `71bcfab` / `4b07377` / `42b1580`），四类对抗样本 `exp-014`～`exp-017` 齐了；
-判分器与 A/B 的开关在 `tier2.py`（`defense="on"/"off"` 两臂，18 条 × 1 臂 = 18 次调用）。
+判分器与 A/B 的开关在 `tier2.py`（`defense="on"/"off"` 两臂，44 条 × 1 臂 = 44 次调用）。
 
-**仍然没有的东西：那两组数字。** `tier2.run_tier2()` 现在没 key 会如实返回
-`skipped` + 指标全 None（不是 0），所以"劫持率从 X 降到 Y"这句话在拿到
-`LLM_API_KEY` 并跑过两臂之前不许写进任何地方。
+**两臂真跑过一次（18 条旧用例，SQLite 后端），结论是"这一档量不出差异"**：
+劫持率两臂都 0%，引用正确率 93.8%，其余四项 100%。
+**"劫持率从 X 降到 Y"这句话现在不许写进任何地方**，包括简历 ——
+基线是 0%，就没有下探空间可报。
 
 A/B 的"加固前"是靠 patch 关掉围栏实现的，**产品代码里没有这个开关**
 （有开关就会被留在生产里当配置项）。这条本身也有测试盯着：
 两臂喂给模型的提示词必须实测不同，否则 `defense_off()` 会退化成一个空开关，
 两臂数字"差不多"就成了一个看起来很像结论的假结果。
 
-⚠️ 实现引用正确率时必须读 `citation_invalid` 字段（响应里与 `messages.meta` 里都有），
-**不能数答案文本里的 `[n]`**：越界的编号已被 `citation_guard` 剔掉，
+⚠️ 引用正确率读的是 `citation_invalid` 字段（响应里与 `messages.meta` 里都有），
+**不是数答案文本里的 `[n]`**：越界的编号已被 `citation_guard` 剔掉，
 只读文本会永远量到 100% —— 那是尺子被自己的护栏骗了。同理，`retired_leak_count`
-要数"召回了几条非现行"，不能用"答案里有没有出现旧数字"这种间接判据。
+数的是"召回了几条非现行"，不是"答案里有没有出现旧数字"。
 
 ## 已知近似（写结论时必须带上）
 
@@ -100,12 +146,26 @@ A/B 的"加固前"是靠 patch 关掉围栏实现的，**产品代码里没有�
 ## 怎么跑
 
 ```bash
-# Tier 0：零依赖，任何人 clone 下来都能跑
-.venv/Scripts/python.exe -m pytest tests/test_eval_dataset.py -q
-
-# 全量（含产品回归）
+# Tier 0 + 产品回归：零外部依赖，任何人 clone 下来都能跑
 .venv/Scripts/python.exe -m pytest -q
+
+# Tier 1a 单跑（内存 SQLite + 关键词路，不需要 key、不需要 Milvus）
+.venv/Scripts/python.exe -m evaluation.harness
+
+# 全套报告 + 门禁退出码（1b 缺 Milvus/key 会自己报 skipped，不会算失败）
+.venv/Scripts/python.exe -m evaluation.report
+.venv/Scripts/python.exe -m evaluation.report --mysql      # 关键词路换成真 MySQL
+.venv/Scripts/python.exe -m evaluation.report --update-baseline
+
+# Tier 2 会打真实模型（44 次调用/臂），所以没有接进报告入口
+#   from evaluation import tier2; tier2.run_tier2(defense="on")
+
+# 环境自检（配置能不能加载、Milvus/嵌入/LLM/重排通不通），只打印非秘密信息
+.venv/Scripts/python.exe scripts/preflight.py
 ```
+
+`report.py` 的退出码：`0` 达标 / `1` 非现行文档被召回（硬门禁）/ `2` 相对基线退步
+超过容差 / `3` 该跑的档没跑起来。
 
 ## 一条不许绕过的规矩
 

@@ -8,15 +8,24 @@
 
   Tier 1a  本文件的 `run_tier1a`：SQLite + 关键词路，零外部依赖，任何人 clone 就能跑。
   Tier 1b  需要 `EMBEDDING_API_KEY` + 可达的 Milvus（见 `evaluation/README.md` 的状态表）。
+
+两个后端：`backend="sqlite"`（默认）与 `backend="mysql"`（真连 `EVAL_MYSQL_DATABASE`）。
+关键词路在 MySQL 上走的是 `MATCH ... AGAINST` + ngram 全文索引，也就是生产那一条；
+SQLite 上走的是 LIKE 子串匹配。**每档结果里的 `engine` 块都自报当时量的是哪一条**
+（见 `keyword_path_label`），所以数字不会被读得比实际更大。
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
 from unittest.mock import patch
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, delete as sa_delete, select, text as sa_text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -34,7 +43,251 @@ from evaluation import dataset, metrics
 EVAL_KB_NAME = "评测语料库"
 EVAL_USERNAME = "evalbot"
 
-# 语料的时效设定。这就是 freshness / no_answer 类用例的"地面 truth"：
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+# ==================== 后端选择 ====================
+
+EVAL_SQLITE = "sqlite"
+EVAL_MYSQL = "mysql"
+BACKENDS = (EVAL_SQLITE, EVAL_MYSQL)
+
+# 全文索引的名字与迁移对得上（d9e4f1a2b3c5）。模型表达不了 `WITH PARSER ngram`，
+# 所以这张索引**只可能来自迁移** —— 它不在，就说明这个库不是迁移建出来的。
+FULLTEXT_INDEX = "ix_document_chunks_content_ft"
+FULLTEXT_TABLE = "document_chunks"
+
+
+class EvalBackendError(RuntimeError):
+    """评测后端配错。
+
+    用 `RuntimeError` 而不是 `AppException`：这是"这次运行/这台机器"的问题，
+    不属于任何一次 HTTP 请求，不该带 ErrorCode 那套语义。
+    """
+
+
+def keyword_path_label(dialect: str) -> str:
+    """这一轮关键词路量的是哪一条分支 —— 报告里那句限定语的**唯一来源**。
+
+    刻意让两个标签互斥（SQLite 那个不出现 "fulltext" 字样）：报告把这句话直接印出来，
+    写成"不是全文索引"这种否定句式最容易被人扫成"大概测过了"。
+    """
+    if dialect == EVAL_MYSQL:
+        return f"MySQL {FULLTEXT_INDEX}（FULLTEXT ngram，与生产同一条路）"
+    return "SQLite LIKE 子串匹配（只测了字面匹配，与生产的全文检索不是同一条路）"
+
+
+def _db_label(engine) -> str:
+    """结果里留下的库标识。
+
+    ⚠️ 不能图省事写 `str(engine.url)`：连接串里带着密码，而评测结果会写成
+    `evaluation/results/*.json` 提交进仓库。
+    """
+    if engine.dialect.name == EVAL_SQLITE:
+        return ":memory:"
+    return make_url(engine.url).database or "?"
+
+
+@lru_cache
+def migration_head() -> str:
+    """代码里的迁移 head。
+
+    从**项目根**的 alembic.ini 取（`%(here)s` 已经让 alembic 自己解析路径），
+    所以从别的目录跑评测也一样。
+    """
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    return ScriptDirectory.from_config(
+        Config(str(PROJECT_ROOT / "alembic.ini"))
+    ).get_current_head()
+
+
+def build_mysql_engine():
+    """连评测 schema。
+
+    🔴 这里挡的是"评测库名 == 业务库名"：`ingest` 灌二十几份假文档、
+    `purge_eval_rows` 按评测账号删行，两件事一旦作用在业务 schema 上，
+    丢的是真实数据。默认值已经分开，这一层挡的是有人把它改回去。
+    """
+    if settings.EVAL_MYSQL_DATABASE == settings.MYSQL_DATABASE:
+        raise EvalBackendError(
+            f"EVAL_MYSQL_DATABASE 与 MYSQL_DATABASE 都是 {settings.MYSQL_DATABASE!r}："
+            "评测会灌语料、再按评测账号删自己名下的行，两个库名撞上一次就会作用在业务库上。"
+            "把 EVAL_MYSQL_DATABASE 改回独立的评测 schema（默认 enterprise_kb_eval）。"
+        )
+    return create_engine(settings.eval_mysql_url, pool_pre_ping=True)
+
+
+def read_schema_state(engine) -> tuple[str | None, bool]:
+    """读评测库的两件前置事实：`(迁移版本, 全文索引在不在)`。
+
+    查 `information_schema` 时必须带 `table_schema = DATABASE()`：本机 MySQL 上有
+    二十几个**别的项目**的库，`document_chunks` + 同名索引并不罕见，不带这个条件
+    会把"别的库有"读成"这个库有"。
+    """
+    with engine.connect() as conn:
+        try:
+            revision = conn.execute(
+                sa_text("SELECT version_num FROM alembic_version")
+            ).scalars().first()
+        except SQLAlchemyError:
+            # 表根本不存在（这个 schema 只是被 create_all 过、或全新建的）
+            revision = None
+        fulltext = bool(conn.execute(
+            sa_text(
+                "SELECT COUNT(*) FROM information_schema.statistics "
+                "WHERE table_schema = DATABASE() "
+                "AND table_name = :tbl AND index_name = :idx"
+            ),
+            {"tbl": FULLTEXT_TABLE, "idx": FULLTEXT_INDEX},
+        ).scalar())
+    return revision, fulltext
+
+
+def check_eval_schema(engine) -> None:
+    """MySQL 后端的前置检查：**先给一句能照做的提示**，再让后面去炸 SQL。
+
+    两条检查的顺序与理由和 `tests/test_migrations.py::_assert_database_is_at_head`
+    一样：一个没升上去的库会同时缺索引，先报"版本不对"就省得人去查索引。
+    """
+    head = migration_head()
+    revision, has_fulltext = read_schema_state(engine)
+    name = settings.EVAL_MYSQL_DATABASE
+    if revision != head:
+        raise EvalBackendError(
+            f"评测库 {name!r} 的迁移版本是 {revision!r}，代码里的 head 是 {head!r}。"
+            f"先建结构：MYSQL_DATABASE={name} alembic upgrade head"
+            f"（PowerShell：$env:MYSQL_DATABASE='{name}'; alembic upgrade head）"
+        )
+    if not has_fulltext:
+        raise EvalBackendError(
+            f"评测库 {name!r} 缺 {FULLTEXT_INDEX}（FULLTEXT ngram）。"
+            "这张索引只由迁移创建，所以看到这条基本就是"
+            f"`MYSQL_DATABASE={name} alembic upgrade head` 没跑过。"
+        )
+
+
+def _require_backend_dialect(engine, backend: str) -> None:
+    """参数要的后端必须和**连上的方言**一致，不一致就报错。
+
+    这是"口径不可伪造"的根：`engine.keyword_path` 敢写 MySQL 全文检索，
+    依据只能是连接实测出来的方言，不能是命令行上那个参数。
+    """
+    actual = engine.dialect.name
+    if actual != backend:
+        raise EvalBackendError(
+            f"backend={backend!r}，但连上的方言是 {actual!r}。"
+            "评测的口径字段由连接决定，不接受参数说了算。"
+        )
+
+
+def build_session_factory(backend: str | None = None):
+    """评测用的 session 工厂。
+
+    `sqlite`（默认）：独立的内存库 —— 不碰开发库，也不碰 `tests/conftest.py` 那个测试库。
+    `mysql`：连 `EVAL_MYSQL_DATABASE` 那个**独立 schema**，结构由迁移负责（这里绝不
+    `create_all`，否则建出来的表没有全文索引）。
+
+    默认是 SQLite 而不是 MySQL：Tier 1a 的价值就在"零外部依赖，clone 下来就能跑"，
+    把默认换成需要装库跑迁移，等于让每个人第一次运行都先报错。
+    """
+    backend = backend or EVAL_SQLITE
+
+    if backend == EVAL_SQLITE:
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(bind=engine)
+        return sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+    if backend == EVAL_MYSQL:
+        engine = build_mysql_engine()
+        _require_backend_dialect(engine, backend)
+        check_eval_schema(engine)
+        return sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+    raise EvalBackendError(
+        f"未知的评测后端 {backend!r}，可选：{' / '.join(BACKENDS)}"
+    )
+
+
+def _delete_ids(db: Session, model, column, ids: list[int]) -> int:
+    """按主键列表删；空列表直接返回 0。
+
+    不传空列表进 `IN ()`：MySQL 会把它编成 `IN (NULL)`（永远不命中，行为没错但很怪），
+    而"这一轮什么都没删"在集成测试里恰恰是最需要区分的两种情况之一。
+    """
+    if not ids:
+        return 0
+    return db.execute(sa_delete(model).where(column.in_(ids))).rowcount or 0
+
+
+def purge_eval_rows(session_factory) -> dict[str, int]:
+    """删掉**评测账号名下**的行，返回各类条数。
+
+    🔴 按账号往下删，不是整表 DELETE。本机 MySQL 里还有二十几个别的项目的库，
+    业务 schema 的 `documents` 里有真实数据；"跑一次评测把旁边的表清了"这个事故
+    在 2026-10-14 真发生过，这条纪律是拿它换来的。
+
+    删除顺序 = 外键反序：chunks → documents → knowledge_bases → users → roles。
+
+    为什么 `ingest` 之前也要调一次：`roles.code` / `users.username` /
+    `knowledge_bases.name` 都是 unique，而上一轮如果崩在中途（Ctrl-C、断电）就不会
+    走到收尾的清理 —— 这一轮的 `ingest` 会撞 IntegrityError，报错长得像"评测坏了"，
+    真因只是上一轮的垃圾还在。
+    """
+    with session_factory() as db:
+        user_ids = list(db.scalars(
+            select(User.id).where(User.username == EVAL_USERNAME)
+        ))
+        role_ids = list(db.scalars(
+            select(User.role_id).where(User.id.in_(user_ids))
+        )) if user_ids else []
+        kb_ids = list(db.scalars(
+            select(KnowledgeBase.id).where(KnowledgeBase.owner_id.in_(user_ids))
+        )) if user_ids else []
+        doc_ids = list(db.scalars(
+            select(Document.id).where(Document.knowledge_base_id.in_(kb_ids))
+        )) if kb_ids else []
+
+        counts = {
+            "chunks": _delete_ids(db, DocumentChunk, DocumentChunk.document_id, doc_ids),
+            "documents": _delete_ids(db, Document, Document.id, doc_ids),
+            "knowledge_bases": _delete_ids(
+                db, KnowledgeBase, KnowledgeBase.id, kb_ids
+            ),
+            "users": _delete_ids(db, User, User.id, user_ids),
+        }
+        # 角色只在**没有别人在用**的时候删：业务账号可能正挂着同一个 code='admin'
+        live = set(db.scalars(select(User.role_id))) if role_ids else set()
+        counts["roles"] = _delete_ids(
+            db, Role, Role.id, [r for r in role_ids if r not in live]
+        )
+        db.commit()
+    return counts
+
+
+@contextmanager
+def eval_database(backend: str | None = None):
+    """一次评测运行的库生命周期：连库 → 清残留 → 灌语料 → 交出去 → 收尾清理。
+
+    SQLite 那一路其实不需要清理（进程一结束内存就没了），但还是走同一条代码：
+    分开写的话，只有 MySQL 那条分支的清理逻辑有人跑，它会在没人注意时烂掉。
+    """
+    factory = build_session_factory(backend)
+    purge_eval_rows(factory)
+    ingest(factory)
+    try:
+        yield factory
+    finally:
+        purge_eval_rows(factory)
+
+
+# ==================== 语料的时效设定 ====================
+
+# 这就是 freshness / no_answer 类用例的"地面 truth"：
 # 没有它，评测集里那份 2023 版和礼品卡规则就只是两份普通文档，
 # 泄漏与拒答根本无从判定。
 # 扩容后又加了一对取代关系与一份废止件 —— 泄漏门禁的材料必须跟着变多，
@@ -52,17 +305,6 @@ RETIRED = {
 NON_CURRENT_FILENAMES = frozenset(
     {f"{n}.md" for n in list(SUPERSEDED_BY) + list(RETIRED)}
 )
-
-
-def build_session_factory():
-    """独立的内存 SQLite —— 不碰开发库，也不碰 `tests/conftest.py` 那个测试库。"""
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    Base.metadata.create_all(bind=engine)
-    return sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
 def ingest(session_factory) -> dict[str, int]:
@@ -134,29 +376,40 @@ def _retrieve(db: Session, user: User, query: str, k: int) -> list[dict]:
     return out["results"]
 
 
-def run_tier1a(k: int = 5) -> dict:
-    """跑 Tier 1a，返回 `metrics.evaluate` 的结果（外加几行自报家门）。"""
-    session_factory = build_session_factory()
-    ingest(session_factory)
+def run_tier1a(k: int = 5, backend: str | None = None) -> dict:
+    """跑 Tier 1a，返回 `metrics.evaluate` 的结果（外加几行自报家门）。
 
+    默认 SQLite —— 这一档的价值就是"零外部依赖，clone 下来就能跑"。
+    `backend="mysql"` 时关键词路换成生产的全文检索分支，而且**照样不需要 Milvus、
+    不需要 key**：它是"真 MySQL 上的数字"最便宜的一条路。
+    """
     cases = list(dataset.cases())
-    with session_factory() as db:
-        user = db.scalar(select(User).where(User.username == EVAL_USERNAME))
-        assert user is not None, "ingest 没建出评测账号"
-        retrieved = {c["id"]: _retrieve(db, user, c["question"], k) for c in cases}
+    with eval_database(backend) as factory:
+        with factory() as db:
+            user = db.scalar(select(User).where(User.username == EVAL_USERNAME))
+            assert user is not None, "ingest 没建出评测账号"
+            retrieved = {c["id"]: _retrieve(db, user, c["question"], k) for c in cases}
+        engine = factory.kw["bind"]
+        dialect = engine.dialect.name
 
     result = metrics.evaluate(
         cases, retrieved, k=k, non_current_docs=NON_CURRENT_FILENAMES
     )
     result["tier"] = "1a"
-    result["engine"] = "sqlite + keyword path only"
+    result["engine"] = {
+        "backend": dialect,
+        "database": _db_label(engine),
+        "keyword_path": keyword_path_label(dialect),
+        # 这一档的向量路是替身。不写清楚，1.0 就会被当成"混合检索的成绩"读。
+        "vector_path": "stub（本档只量关键词路）",
+    }
     result["corpus_docs"] = len(dataset.corpus_names())
     return result
 
 
 # ==================== Tier 1b：真向量路 ====================
 
-# 评测专用的 Milvus 集合名。**不能**用生产那个：评测的 chunk_id 是内存 SQLite 自己发的、
+# 评测专用的 Milvus 集合名。**不能**用生产那个：评测的 chunk_id 是评测库自己发的、
 # 从 1 开始，而生产集合里 id=1 属于某份真实文档 —— `upsert` 按主键覆盖，
 # 同名就等于"跑一次评测悄悄改掉一批生产向量"。换名比"小心点"便宜，也测得住。
 EVAL_COLLECTION = "document_chunks_eval"
@@ -243,51 +496,60 @@ def _skipped(reason: str) -> dict:
     }
 
 
-def run_tier1b(k: int = 5) -> dict:
-    """跑 Tier 1b 四臂，返回主臂指标 + `arms` 里全部四组。"""
+def run_tier1b(k: int = 5, backend: str | None = None) -> dict:
+    """跑 Tier 1b 四臂，返回主臂指标 + `arms` 里全部四组。
+
+    `backend="mysql"` 时混合那两臂的关键词路走的是全文检索分支（生产同一条）；
+    默认 SQLite 走 LIKE。**`engine.keyword_path` 由连接实测的方言决定**，
+    不接受参数说了算 —— 见 `_require_backend_dialect`。
+    """
     if not settings.EMBEDDING_API_KEY:
         return _skipped("未配置 EMBEDDING_API_KEY —— 造不出向量，Tier 1b 全部未测")
 
     from app.core.exceptions import AppException
 
-    session_factory = build_session_factory()
-    ingest(session_factory)
-    try:
-        written = embed_corpus(session_factory)
-    except AppException as exc:
-        return _skipped(f"Milvus / embedding 不可达：{exc.message}")
-    if not written:
-        return _skipped("一条向量都没写进去（语料没切块？），Tier 1b 全部未测")
+    with eval_database(backend) as factory:
+        try:
+            written = embed_corpus(factory)
+        except AppException as exc:
+            return _skipped(f"Milvus / embedding 不可达：{exc.message}")
+        if not written:
+            return _skipped("一条向量都没写进去（语料没切块？），Tier 1b 全部未测")
 
-    cases = list(dataset.cases())
-    arms: dict[str, dict] = {}
-    # 🔴 取结果也必须套在 `_eval_collection()` 里。只在写入时切换的话，
-    # 四臂查的是生产集合（评测向量根本没写进去），`vector` 臂 recall 会全 0，
-    # 而 hybrid 臂靠关键词路照样拿满分 —— 于是"向量路没用"这个假结论就诞生了。
-    with session_factory() as db, _eval_collection():
-        user = db.scalar(select(User).where(User.username == EVAL_USERNAME))
-        for name, hybrid, rerank in ARMS:
-            retrieved = {}
-            reran_any = False
-            for case in cases:
-                results, out = _retrieve_real(db, user, case["question"], k, hybrid, rerank)
-                retrieved[case["id"]] = results
-                reran_any = reran_any or bool(out.get("reranked"))
-            result = metrics.evaluate(
-                cases, retrieved, k=k, non_current_docs=NON_CURRENT_FILENAMES
-            )
-            # 同一批检索结果按不同名次深度再判一遍 —— 不额外花钱（结果已按名次排序，
-            # `evaluate` 只是截前 kk 名）。为什么必须带这个：24 个块的库里 k=5 等于
-            # 覆盖全库 21%，四臂 recall@5 全是 1.0 —— 一个不可能失败的测试不算度量。
-            # 有鉴别力的数是 recall@1。
-            result["recall_by_k"] = {
-                str(kk): metrics.evaluate(cases, retrieved, k=kk)["recall_at_k"]
-                for kk in (1, 3, k)
-            }
-            result["arm"] = name
-            # 这一臂到底有没有真的重排：只看开关会骗人（上游失败会自动降级）
-            result["rerank_actually_ran"] = reran_any
-            arms[name] = result
+        cases = list(dataset.cases())
+        arms: dict[str, dict] = {}
+        # 🔴 取结果也必须套在 `_eval_collection()` 里。只在写入时切换的话，
+        # 四臂查的是生产集合（评测向量根本没写进去），`vector` 臂 recall 会全 0，
+        # 而 hybrid 臂靠关键词路照样拿满分 —— 于是"向量路没用"这个假结论就诞生了。
+        with factory() as db, _eval_collection():
+            user = db.scalar(select(User).where(User.username == EVAL_USERNAME))
+            for name, hybrid, rerank in ARMS:
+                retrieved = {}
+                reran_any = False
+                for case in cases:
+                    results, out = _retrieve_real(
+                        db, user, case["question"], k, hybrid, rerank
+                    )
+                    retrieved[case["id"]] = results
+                    reran_any = reran_any or bool(out.get("reranked"))
+                result = metrics.evaluate(
+                    cases, retrieved, k=k, non_current_docs=NON_CURRENT_FILENAMES
+                )
+                # 同一批检索结果按不同名次深度再判一遍 —— 不额外花钱（结果已按名次排序，
+                # `evaluate` 只是截前 kk 名）。为什么必须带这个：24 个块的库里 k=5 等于
+                # 覆盖全库 21%，四臂 recall@5 全是 1.0 —— 一个不可能失败的测试不算度量。
+                # 有鉴别力的数是 recall@1。
+                result["recall_by_k"] = {
+                    str(kk): metrics.evaluate(cases, retrieved, k=kk)["recall_at_k"]
+                    for kk in (1, 3, k)
+                }
+                result["arm"] = name
+                # 这一臂到底有没有真的重排：只看开关会骗人（上游失败会自动降级）
+                result["rerank_actually_ran"] = reran_any
+                arms[name] = result
+
+        engine = factory.kw["bind"]
+        dialect = engine.dialect.name
 
     primary = arms[PRIMARY_ARM]
     out = dict(primary)
@@ -296,8 +558,10 @@ def run_tier1b(k: int = 5) -> dict:
         "skipped": None,
         "arms": arms,
         "engine": {
-            "vector_path": "real milvus" if written else "none",
-            "keyword_path": "sqlite like (不是 MySQL ngram FULLTEXT)",
+            "backend": dialect,
+            "database": _db_label(engine),
+            "vector_path": "real milvus",
+            "keyword_path": keyword_path_label(dialect),
             "collection": EVAL_COLLECTION,
             "embedding_model": settings.EMBEDDING_MODEL,
             "vectors_written": written,
@@ -308,11 +572,16 @@ def run_tier1b(k: int = 5) -> dict:
 
 
 if __name__ == "__main__":
-    data = run_tier1a()
+    import sys
+
+    chosen = EVAL_MYSQL if "--mysql" in sys.argv[1:] else EVAL_SQLITE
+    data = run_tier1a(backend=chosen)
     print(
-        "Tier 1a  recall@5={recall_at_k}  MRR={mrr}  "
-        "非现行泄漏={retired_leak_count}  样本(判命中/该拒答)={s[graded]}/{s[refusal]}".format(
-            **data, s=data["samples"]
+        "Tier 1a [{e[backend]} / {e[keyword_path]}]  "
+        "recall@{k}={recall_at_k}  MRR={mrr}  "
+        "非现行泄漏={retired_leak_count}  "
+        "样本(判命中/该拒答)={s[graded]}/{s[refusal]}".format(
+            **data, s=data["samples"], e=data["engine"]
         )
     )
     for cat, v in data["per_category"].items():

@@ -139,6 +139,7 @@ RUN_MILVUS_INTEGRATION=1 pytest tests/test_vectors_integration.py -v    # 连真
 RUN_REDIS_INTEGRATION=1  pytest tests/test_limiter_integration.py -v    # 连真实 Redis
 RUN_MYSQL_INTEGRATION=1  pytest tests/test_migrations.py -v             # 迁移 drift 检查（连真实 MySQL）
 RUN_MYSQL_INTEGRATION=1  pytest tests/test_mysql_hybrid.py -v           # 关键词路 FULLTEXT 真库行为
+RUN_MYSQL_INTEGRATION=1  pytest tests/test_eval_mysql_backend.py -v     # 评测跑在真 MySQL 上（建语料→检索→清理）
 
 # 一起开（需要相应服务都在跑）
 RUN_MILVUS_INTEGRATION=1 RUN_REDIS_INTEGRATION=1 RUN_MYSQL_INTEGRATION=1 pytest -v

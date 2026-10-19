@@ -52,6 +52,12 @@ class Settings(BaseSettings):
     MYSQL_USER: str = "root"
     MYSQL_PASSWORD: str = ""
     MYSQL_DATABASE: str = "enterprise_kb"
+    # 评测（`evaluation/`）专用的 schema，与上面那个**必须不同**。
+    # 为什么单开一个而不是"用环境变量临时换掉 MYSQL_DATABASE"：评测会灌二十几份假制度
+    # 文档、跑完再按评测账号删掉自己名下的行。名字一旦和业务库相同，那批删除就作用在
+    # 真实数据所在的 schema 上 —— 靠"记得设环境变量"来保证隔离，迟早有一次忘记。
+    # 这个库需要先 `alembic upgrade head` 建结构（见 evaluation/README.md）。
+    EVAL_MYSQL_DATABASE: str = "enterprise_kb_eval"
 
     # 连接池 / SQL 日志（独立开关，不跟 DEBUG 绑，避免调试页和刷屏绑在一起）
     DB_POOL_SIZE: int = 5
@@ -357,9 +363,20 @@ class Settings(BaseSettings):
         密码里只要出现 @ : / # ? 之一，不编码就会把连接串解析错位
         （例如密码 p@ss/w#rd 会让 host 变成 "ss"）。
         """
+        return self._mysql_url(self.MYSQL_DATABASE)
+
+    @property
+    def eval_mysql_url(self) -> str:
+        """评测专用 schema 的连接串 —— 除库名外与 `mysql_url` **逐字相同**。
+
+        故意不另写一遍拼接：编码那件容易漏的事只留一份实现。
+        """
+        return self._mysql_url(self.EVAL_MYSQL_DATABASE)
+
+    def _mysql_url(self, database: str) -> str:
         return (
             f"mysql+pymysql://{quote_plus(self.MYSQL_USER)}:{quote_plus(self.MYSQL_PASSWORD)}"
-            f"@{self.MYSQL_HOST}:{self.MYSQL_PORT}/{quote_plus(self.MYSQL_DATABASE)}"
+            f"@{self.MYSQL_HOST}:{self.MYSQL_PORT}/{quote_plus(database)}"
             f"?charset=utf8mb4"
         )
 

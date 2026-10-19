@@ -28,18 +28,51 @@ DOCS_DIR = ROOT.parent / "docs"
 # 一条用例的抖动就是 5 个百分点 —— 语料扩到百条级别后应该把它收紧到 1 个点。
 TOLERANCE = 0.02
 
+# 基线里存的**档**。`results` 里还有 `backend`、`tier1b_skipped` 这类运行说明，
+# 它们是字符串，不是指标 —— 按这个名单收，比按"isinstance 一下"收更不容易漏。
+METRIC_TIERS = ("tier1a", "tier1b", "tier2")
 
-def run_all(k: int = 5) -> dict:
+
+def _slim_metrics(data) -> dict | None:
+    """从一档的完整结果里挑出要进基线的几个数。没跑成（None）就还是 None。"""
+    if not isinstance(data, dict):
+        return None
+    return {
+        "recall_at_k": data["recall_at_k"], "mrr": data["mrr"],
+        "recall_at_1": (data.get("recall_by_k") or {}).get("1"),
+        "retired_leak_count": data["retired_leak_count"],
+        "samples": data["samples"],
+    }
+
+
+def backend_from_argv(argv: list[str]) -> str:
+    """`--mysql` 选真 MySQL 后端，默认 SQLite。
+
+    默认必须是 SQLite：Tier 1a 的意义是"没装任何外部服务也能跑出数字"。
+    `--mysql` 连的是 `EVAL_MYSQL_DATABASE` 那个独立 schema（不是业务库），
+    前置条件见 `evaluation/README.md`。
+    """
+    return harness.EVAL_MYSQL if "--mysql" in argv else harness.EVAL_SQLITE
+
+
+def run_all(k: int = 5, backend: str | None = None) -> dict:
     """跑所有**当前能跑的**档，返回 `{tier: 指标}`。
 
     跑不了的档写 None 而不是 0 —— 报告与门禁都要能区分"没测"和"测了但全错"。
     Tier 1b 直接调 `harness.run_tier1b`：它自己会在缺 key / 缺 Milvus 时返回 `skipped`，
     所以这里不需要再判一遍环境（两处各判一次，迟早一处说能跑一处说不能）。
-    Tier 2 仍不在此处跑：它要花钱调模型，必须显式 `--tier2` 才执行。
+    Tier 2 **不在这里**：它每一条用例都要打一次模型（44 条 = 44 次），不该被一次
+    "跑个报告"顺手触发。目前没有把它接进本文件，要数字请直接调
+    `evaluation.tier2.run_tier2(defense="on"/"off")`。
+
+    🔴 `backend` 要传给**每一档**。只换一半的话，两档的数字会并排出现在同一张表上，
+    而它们量的不是同一条关键词路 —— 读报告的人不会知道。
     """
-    t1b = harness.run_tier1b(k=k)
+    chosen = backend or harness.EVAL_SQLITE
+    t1b = harness.run_tier1b(k=k, backend=chosen)
     return {
-        "tier1a": harness.run_tier1a(k=k),
+        "backend": chosen,
+        "tier1a": harness.run_tier1a(k=k, backend=chosen),
         "tier1b": None if t1b.get("skipped") else t1b,
         "tier1b_skipped": t1b.get("skipped"),
         "tier2": None,
@@ -50,12 +83,22 @@ def _fmt(value) -> str:
     return "n/a" if value is None else f"{value:.4f}"
 
 
+def _engine_lines(engine) -> list[str]:
+    """把 harness 自报的 `engine` 块逐条渲染 —— 报告的**限定语只能由它生成**。
+
+    为什么不让报告自己写：这两句以前是硬编码的（"SQLite，零外部依赖"）。一上
+    `--mysql`，它就当场变成假话，而且正好出现在最显眼的标题上。现在报告里没有
+    一句关于"量的是哪条路"的话是自己写的。
+    """
+    if not isinstance(engine, dict):
+        return []
+    return [f"- {key}：{engine[key]}" for key in engine]
+
+
 def _tier1b_lines(t1b: dict) -> list[str]:
     """四臂并排 —— 重点是把"重排开/关"的差直接算出来给人看。"""
     lines = [
-        f"- 语料：{t1b['engine']['vectors_written']} 个向量块，"
-        f"嵌入模型 {t1b['engine']['embedding_model']}",
-        f"- 关键词路分支：{t1b['engine']['keyword_path']}",
+        *_engine_lines(t1b.get("engine")),
         "",
         "| 臂 | recall@1 | recall@3 | recall@5 | MRR | 非现行泄漏 | 重排实跑 |",
         "| --- | --- | --- | --- | --- | --- | --- |",
@@ -91,8 +134,10 @@ def render_markdown(results: dict, compared: list[str]) -> str:
         )
     untested.append(
         "- **Tier 2**（引用正确率、数字可溯源率、拒答准确率、注入劫持率）："
-        "判分器与 A/B 已实现，但**没有可报告的数字** —— 首次实测两臂劫持率均为 0%，"
-        "基线就没有下探空间（天花板效应），详见 `evaluation/README.md`。"
+        "**不在本报告里** —— 每条用例都要打一次模型，`run_all` 不该顺手替人花钱"
+        "（要数字请调 `evaluation.tier2.run_tier2`）。已单独跑过的那一次：两臂劫持率都是 "
+        "**0%**，基线没有下探空间，所以「防御让劫持率从 X 降到 Y」这句话目前不成立；"
+        "其余四项与原因见 `evaluation/README.md` 的状态表。"
     )
     lines = [
         f"# 评测报告 {date.today().isoformat()}",
@@ -101,7 +146,7 @@ def render_markdown(results: dict, compared: list[str]) -> str:
         "",
         *untested,
         "",
-        "## Tier 1a —— 关键词路（SQLite，零外部依赖）",
+        "## Tier 1a —— 关键词路",
         "",
     ]
     t1 = results.get("tier1a")
@@ -110,13 +155,16 @@ def render_markdown(results: dict, compared: list[str]) -> str:
         return "\n".join(lines) + "\n"
 
     lines += [
+        *_engine_lines(t1.get("engine")),
+        "",
         f"- 样本：判命中 {t1['samples']['graded']} 条 / 该拒答 {t1['samples']['refusal']} 条",
         f"- `recall@{t1['k']}` = **{_fmt(t1['recall_at_k'])}**",
         f"- `MRR` = **{_fmt(t1['mrr'])}**",
         f"- 🔴 非现行文档被召回 = **{t1['retired_leak_count']}**（门禁要求恒为 0）",
         "",
-        "> **这个 1.0 不代表检索强。** Tier 1a 只跑关键词路（子串匹配），"
-        "而标注的证据文本本来就是从语料里抄出来的独特句子，这一档接近满分是预期的。"
+        "> **这个 1.0 不代表检索强。** Tier 1a 只跑关键词路（具体哪一条分支看上面那行",
+        "> `keyword_path`），而标注的证据文本本来就是从语料里抄出来的独特句子，"
+        "这一档接近满分是预期的。"
         "有意义的数是 MRR 小于 1（排序不完美）和泄漏为 0（门禁真的在挡东西）。",
         "",
         "| 类别 | recall@5 | 样本数 |",
@@ -148,7 +196,8 @@ def compare_with_baseline(results: dict, baseline: dict | None) -> list[str]:
     problems: list[str] = []
     for tier, current in results.items():
         base = baseline.get(tier)
-        if current is None or base is None:
+        # `backend` 是一个字符串（"sqlite"/"mysql"），不是指标字典 —— 不能进来比
+        if current is None or base is None or not isinstance(current, dict):
             continue
         for key in ("recall_at_k", "recall_at_1", "mrr"):
             # recall_at_1 只有 Tier 1b 有：`recall@5` 四臂全满分，能退步的只有 @1。
@@ -170,8 +219,9 @@ def compare_with_baseline(results: dict, baseline: dict | None) -> list[str]:
 
 def main(argv: list[str]) -> int:
     update_baseline = "--update-baseline" in argv
+    backend = backend_from_argv(argv)
 
-    results = run_all()
+    results = run_all(backend=backend)
     t1 = results["tier1a"]
 
     baseline = None
@@ -190,24 +240,20 @@ def main(argv: list[str]) -> int:
     )
 
     if update_baseline:
-        # 只收"值是指标字典"的档：`tier1b_skipped` 是一个字符串说明，
+        # 只收**档**，不收 `backend` / `tier1b_skipped` 这类运行说明：它们是字符串，
         # 混进来会让下面的 `data["recall_at_k"]` 直接 TypeError
         # （实测：`--update-baseline` 一跑就崩，而崩在写基线这一步 = 基线被清空）。
-        slim = {
-            tier: (None if not isinstance(data, dict) else {
-                "recall_at_k": data["recall_at_k"], "mrr": data["mrr"],
-                "recall_at_1": (data.get("recall_by_k") or {}).get("1"),
-                "retired_leak_count": data["retired_leak_count"],
-                "samples": data["samples"],
-            })
-            for tier, data in results.items()
-        }
+        slim = {tier: _slim_metrics(results.get(tier)) for tier in METRIC_TIERS}
         BASELINE_FILE.write_text(
             json.dumps(slim, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         print(f"基线已更新 -> {BASELINE_FILE}")
 
     print(f"报告已写出：docs/eval-{stamp}.md")
+    # 把"这次量的是哪条关键词路"回显一遍：命令行上打了 --mysql 的人
+    # 最需要的就是这一行确认它真的生效了（而不是静默用了默认后端）。
+    for line in _engine_lines(t1.get("engine")):
+        print("  ", line.lstrip("- "))
     for line in problems:
         print("  !", line)
 
