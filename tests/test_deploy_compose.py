@@ -213,8 +213,8 @@ def test_mysql_root_password_interpolates_only_the_variable():
         MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:?}.env 里必须有 MYSQL_PASSWORD
 
     本意"没填就报错"，实际得到一个 root 密码
-    `123456.env 里必须有 MYSQL_PASSWORD`（容器里量到长度 38），
-    而 api 用的是干净的 `123456` → 永远 `Access denied`。
+    `${MYSQL_PASSWORD}.env 里必须有 MYSQL_PASSWORD`（容器里量到长度 38），
+    而 api 用的是干净的 `${MYSQL_PASSWORD}` → 永远 `Access denied`。
     报错文案要生效必须写在**花括号里面**。
     """
     import re

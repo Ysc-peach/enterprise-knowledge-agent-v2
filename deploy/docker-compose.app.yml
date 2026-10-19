@@ -24,8 +24,8 @@ services:
       #
       # ⚠️ 报错文案必须写在 `${...:?}` 的花括号**里面**，不能写在外面。
       # 写成 `${VAR:?}.env 里必须有 X` 的话，那句说明文字会被 YAML 当成值拼上去 ——
-      # 于是 root 密码变成 "123456.env 里必须有 MYSQL_PASSWORD"（实测 38 个字符），
-      # 而 api 用的是干净的 123456，永远连不上。
+      # 于是 root 密码变成 "<MYSQL_PASSWORD>.env 里必须有 MYSQL_PASSWORD"（实测 38 个字符），
+      # 而 api 用的是干净的 ${MYSQL_PASSWORD}，永远连不上。
       MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD 必须在 .env 里设置}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-enterprise_kb}
     volumes:
