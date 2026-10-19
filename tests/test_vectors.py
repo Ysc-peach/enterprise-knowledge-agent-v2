@@ -504,6 +504,18 @@ def test_vector_health_reports_state_without_leaking_host(
     monkeypatch.setattr(vector_store, "count", lambda kb_ids=None: 7)
     monkeypatch.setattr(vector_store, "list_kb_ids", lambda: [1, 999999])
 
+    # 关键：响应体里不能出现主机/端口。
+    # ⚠️ 断言的靶子必须**在本测试里钉死**，不能拿 `settings.MILVUS_HOST/PORT` 的现值去比：
+    # 换台机器（CI 上没有 .env、或谁把端口设成 1）断言的含义就变了。实测
+    # MILVUS_PORT=1 时 `str(port) not in text` 必然失败 —— JSON 里到处是字符 "1"，
+    # 报出来的却是"泄露主机端口"。一个正确性守卫就这样变成了随机红。
+    import json
+
+    host_sentinel = "milvus-prod.internal.example"
+    port_sentinel = "19531"
+    monkeypatch.setattr(settings, "MILVUS_HOST", host_sentinel)
+    monkeypatch.setattr(settings, "MILVUS_PORT", int(port_sentinel))
+
     r = client.get("/api/vector/health", headers=admin["headers"])
     body = r.json()
     assert body["code"] == 0, body
@@ -513,12 +525,13 @@ def test_vector_health_reports_state_without_leaking_host(
     assert data["vector_count"] == 7
     # 不存在的 kb_id 要被识别成孤儿
     assert 999999 in data["orphan_kb_ids"]
-    # 关键：响应体里不能出现主机/端口
-    import json
 
     text = json.dumps(body, ensure_ascii=False)
-    assert settings.MILVUS_HOST not in text
-    assert str(settings.MILVUS_PORT) not in text
+    assert host_sentinel not in text
+    assert port_sentinel not in text
+    # 真正的泄露形状是 URI，不是光秃秃的端口号
+    assert f"{host_sentinel}:{port_sentinel}" not in text
+    assert f"//{host_sentinel}" not in text
 
 
 def test_vector_health_reports_unavailable_instead_of_500(
