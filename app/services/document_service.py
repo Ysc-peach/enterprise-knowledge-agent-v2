@@ -79,9 +79,20 @@ async def upload_document(
 # ==================== 处理（后台任务）====================
 
 
-def _mark_failed(db: Session, doc: Document, message: str) -> None:
-    """把文档标记为失败。先 rollback，保证半截事务不会把状态一起回滚掉。"""
+def _mark_failed(db: Session, document_id: int, message: str) -> None:
+    """把文档标记为失败。
+
+    ⚠️ 入参是 **id 而不是 ORM 对象**，而且第一件事是 `rollback()` 再按 id 重查。
+    理由不是风格：走到这里的典型路径是"flush 失败"，那时 session 处于
+    pending-rollback、对象属性又被更早的 commit 全部过期 —— 只要碰一下 `doc.id`，
+    SQLAlchemy 就去惰性重查并抛 `PendingRollbackError`，于是"记录失败"这件事自己失败，
+    文档永久停在 processing（2026-10-19 真 MySQL 并发灌库时 4 份死 3 份就是这个形状）。
+    """
     db.rollback()
+    doc = document_repository.get_by_id(db, document_id)
+    if doc is None:
+        # 文档已被删除（撤权/清理），没什么可标记的
+        return
     doc.status = STATUS_FAILED
     doc.error_msg = message
     doc.chunk_count = 0
@@ -134,6 +145,23 @@ def process_document(document_id: int) -> None:
             # 真漏掉的向量在下次向量化时会按 document_id 兜底清掉（双层防御）。
             _purge_vectors(doc.id)
             document_chunk_repository.delete_by_document(db, doc.id)
+            # ⚠️ **删和插分属两个事务**，中间这次 commit 不是风格问题，是消掉死锁环的开关。
+            #
+            # InnoDB 在 REPEATABLE READ 下，`DELETE ... WHERE document_id = :id` 即使
+            # 一行都没删到，也要给"这个 document_id 的区间里没有行"上**间隙锁**，
+            # 且锁活到事务结束。新文档的 id 只会往右长，所以每一份文档的 chunk
+            # 都插在同一段间隙（supremum）里。于是并发灌库时：
+            #   A 持间隙锁 → B 的间隙锁（彼此相容）→ A 要插入被 B 的间隙锁挡住
+            #   → B 要插入被 A 的间隙锁挡住 → 环 → 1213 死锁。
+            # 提前 commit 让 A 的间隙锁在插入之前就已经释放，两个事务都只剩
+            # insert intention 锁，而它们彼此相容 —— 环不成立。
+            # 2026-10-19 真 MySQL 并发灌 4 份实测死 3 份；SQLite 没有间隙锁，
+            # 所以这条只由 tests/test_ingest_concurrency_mysql.py 守着。
+            #
+            # 顺带的一致性收益：向量在上面的 _purge_vectors 就已经删了，若插入失败
+            # 时把 DELETE 一起回滚，会留下"正文还在、向量没了"的半截状态；
+            # 现在正文和向量一起走，失败的那份由 status=failed 说明。
+            db.commit()
             document_chunk_repository.bulk_create(db, doc.id, chunks)
 
             doc.chunk_count = len(chunks)
@@ -147,12 +175,13 @@ def process_document(document_id: int) -> None:
             )
         except AppException as e:
             # 业务异常：message 是写给用户看的，原样落库
-            logger.warning("文档处理失败 doc_id=%s code=%s msg=%s", doc.id, e.code, e.message)
-            _mark_failed(db, doc, e.message)
+            logger.warning("文档处理失败 doc_id=%s code=%s msg=%s", document_id, e.code, e.message)
+            _mark_failed(db, document_id, e.message)
         except Exception:
             # 未预期异常：完整堆栈只进日志，不落库（避免把绝对路径/SQL 细节返回给客户端）
-            logger.exception("文档处理出现未预期异常 doc_id=%s", doc.id)
-            _mark_failed(db, doc, "文档处理失败，请查看服务端日志")
+            # ⚠️ 这里只能用 `document_id` 这个普通 int，不能写 `doc.id` —— 见 `_mark_failed`。
+            logger.exception("文档处理出现未预期异常 doc_id=%s", document_id)
+            _mark_failed(db, document_id, "文档处理失败，请查看服务端日志")
 
 
 # ==================== 查询 ====================

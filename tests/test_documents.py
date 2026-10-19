@@ -204,6 +204,47 @@ def test_broken_pdf_is_marked_failed(client, make_user, doc_env):
     assert detail["error_msg"]
 
 
+def test_flush_time_failure_still_marks_document_failed(client, make_user, doc_env, monkeypatch):
+    """**在 flush 阶段**才爆的失败，也要把文档落到 failed —— 不能停在 processing。
+
+    这条测的不是"能不能失败"，而是"记录失败的那段代码自己会不会崩"：
+    `process_document` 在 try 之前先 commit 过一次（把状态推成 processing），
+    commit 会让 ORM 对象的所有属性过期；随后 flush 失败又把 session 推进
+    pending-rollback。此时 except 分支里只要碰一下 `doc.id`，SQLAlchemy 就会去
+    惰性重查并抛 `PendingRollbackError` —— handler 自己先死，`_mark_failed`
+    一行都执行不到。
+
+    这不是假想的形状：2026-10-19 在真 MySQL 上并发灌 4 份文档，3 份因 1213 死锁
+    走进这条路径，结果全部永久停在 `processing`、`error_msg` 还是 NULL，异常还漏出
+    了后台任务。用户看到的是"一直在处理"，实际上早就死了。
+    """
+    admin = make_user("admin")
+    kb_id = _make_kb(client, admin["headers"])
+    r = _upload(client, admin["headers"], kb_id, "dup.md", _txt("# 标题\n\n正文一。\n"))
+    assert r.json()["code"] == 0, r.json()
+    doc_id = r.json()["data"]["id"]
+
+    # 两条同序号的块：先删后删不掉什么，序号 0 插两次 → 撞 uq_doc_chunk_index，
+    # 而唯一约束是 flush 阶段才报的 —— 正好把 session 弄成 pending-rollback。
+    monkeypatch.setattr(
+        splitter, "split_pages", lambda *a, **k: [(0, None, "甲"), (0, None, "乙")]
+    )
+
+    leaked = None
+    try:
+        document_service.process_document(doc_id)
+    except BaseException as exc:  # noqa: BLE001 - 后台任务本不该把异常抛出来
+        leaked = exc
+    assert leaked is None, (
+        f"异常漏出后台任务：{type(leaked).__name__}: {leaked} —— "
+        f"这说明 except 分支自己崩了，_mark_failed 没机会执行"
+    )
+
+    detail = client.get(f"/api/documents/{doc_id}", headers=admin["headers"]).json()["data"]
+    assert detail["status"] == "failed", f"实际停在 {detail['status']!r}，用户会以为还在处理"
+    assert detail["error_msg"], "failed 却没写原因，等于没有"
+
+
 # ==================== 权限边界 ====================
 
 
