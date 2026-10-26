@@ -121,8 +121,11 @@ def process_document(document_id: int) -> None:
         db.commit()
 
         try:
-            pages = loader.load(Path(doc.file_path), doc.file_type)
-            cleaned = cleaner.clean_pages(pages)
+            loaded = loader.load(Path(doc.file_path), doc.file_type)
+            # 转录来源要一路带到 chunk 上：引用展示得能说出"这段是模型读的，不是原文"。
+            chunk_meta = ({"extracted_by": "vision_model", "model": loaded.model}
+                          if loaded.transcribed else None)
+            cleaned = cleaner.clean_pages(loaded.pages)
             if not cleaned:
                 raise AppException(ErrorCode.FILE_ERROR, "文档清洗后没有剩余内容")
 
@@ -162,7 +165,7 @@ def process_document(document_id: int) -> None:
             # 时把 DELETE 一起回滚，会留下"正文还在、向量没了"的半截状态；
             # 现在正文和向量一起走，失败的那份由 status=failed 说明。
             db.commit()
-            document_chunk_repository.bulk_create(db, doc.id, chunks)
+            document_chunk_repository.bulk_create(db, doc.id, chunks, meta=chunk_meta)
 
             doc.chunk_count = len(chunks)
             doc.char_count = sum(len(text) for _, _, text in chunks)

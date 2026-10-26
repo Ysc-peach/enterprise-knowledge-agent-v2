@@ -19,6 +19,21 @@ pypdf==6.19.0
 # python-docx: .docx paragraph + table extraction (Phase 16, Word support).
 python-docx==1.2.0
 
+# scanned-PDF transcription (opt-in, see OCR_ENABLED in app/config.py)
+# pypdfium2: PDFium bindings, used to rasterize a page to an image so a vision
+#   model can transcribe it. Chosen over PyMuPDF on purpose: PyMuPDF is AGPL-3.0,
+#   which would rewrite the licence story of the whole repository. pypdfium2 is
+#   under a permissive (PDFium / BSD+Apache) licence.
+# NOTE both packages below are RUNTIME deps: app/rag/ocr.py imports them inside
+#   render_page_png(). Putting them in requirements-dev.txt would mean OCR works
+#   on a dev machine and reports "not installed" in production - the worst kind
+#   of failure, because the config flag says the feature is on.
+pypdfium2==5.14.0
+# Pillow: only used to *encode* the rendered bitmap as PNG (Image.save).
+#   pypdfium2 offers to_pil() / to_numpy() and nothing else, so one of
+#   Pillow / numpy is unavoidable; Pillow is the smaller and more direct one.
+Pillow==13.0.0
+
 # hybrid retrieval keyword path (Phase 16)
 # jieba: Chinese word segmentation for keyword extraction; tokens are matched
 #   against document chunks with plain LIKE (see app/rag/keyword.py).

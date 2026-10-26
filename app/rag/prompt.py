@@ -322,6 +322,10 @@ def build_sources(adopted: list[dict], snippet_chars: int | None = None) -> list
             # 取不到就是 None。前端据此把"仅关键词"的覆盖率分显示为「关键词匹配」。
             "retrieval_path": item.get("retrieval_path"),
             "snippet": _snippet(item.get("content") or "", snippet_chars),
+            # True = 这段文字是视觉模型读出来的，不是文档自带的文本层。
+            # 缺省 False：绝大多数文档走文本抽取，不该为了少数扫描件让所有引用
+            # 都背一个"来源不明"的标签。
+            "transcribed": bool(item.get("transcribed", False)),
         }
         for index, item in enumerate(adopted, start=1)
     ]

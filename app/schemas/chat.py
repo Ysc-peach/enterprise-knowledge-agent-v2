@@ -53,6 +53,13 @@ class SourceItem(BaseModel):
     )
     snippet: str = Field(description="正文摘要，便于前端展示引用")
 
+    transcribed: bool = Field(
+        default=False,
+        description="true 表示这段文字由视觉模型从扫描页转录而来，不是文档自带的文本层 —— "
+                    "它可能读错数字或丢掉表格列归属。前端据此在引用上标注「转录」，"
+                    "因为「可溯源」对转录块的含义比对文本层弱一层。",
+    )
+
 
 class ChatUsage(BaseModel):
     input_tokens: int | None = None

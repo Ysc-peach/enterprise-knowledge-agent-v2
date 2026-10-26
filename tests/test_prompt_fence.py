@@ -227,3 +227,29 @@ def test_fence_is_absent_when_no_results():
     """空资料不该凭空冒出围栏（拼出来的是空串，调用方据此跳过生成）。"""
     text, adopted = prompt.build_context([], max_chars=2000)
     assert text == "" and adopted == []
+
+
+def test_citation_says_when_the_text_was_transcribed_by_a_model():
+    """转录块进引用列表时，必须带着"这段是模型读的"这个事实。
+
+    为什么这条值得单独断言：系统立身于"答案里的数字能溯源到原文"，
+    而转录块的"原文"其实是**另一份模型的输出**。用户在界面上点开 [1] 看到的
+    "完整原文"，如果来自转录，就不是原文。不标出来，等于用可验证的外观
+    掩盖一层没被验证过的误差。
+    """
+    from app.rag import prompt
+
+    results = [
+        {"chunk_id": 1, "document_id": 1, "document_name": "扫描件.pdf",
+         "knowledge_base_id": 1, "page_number": 2, "content": "上限 4,800 元",
+         "score": 0.8, "retrieval_path": "vector", "transcribed": True},
+        {"chunk_id": 2, "document_id": 1, "document_name": "普通.pdf",
+         "knowledge_base_id": 1, "page_number": 1, "content": "上限 320 元",
+         "score": 0.7, "retrieval_path": "vector", "transcribed": False},
+    ]
+
+    sources = prompt.build_sources(results, snippet_chars=120)
+
+    assert [s["transcribed"] for s in sources] == [True, False], (
+        "引用没有区分「文档自带文本层」与「模型转录」"
+    )

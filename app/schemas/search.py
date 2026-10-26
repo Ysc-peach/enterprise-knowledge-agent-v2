@@ -38,6 +38,11 @@ class SearchResultItem(BaseModel):
                     "留着它是为了能直接看出「重排把谁提到了前面」",
     )
     content: str
+    transcribed: bool = Field(
+        default=False,
+        description="true 表示正文是视觉模型从扫描页转录来的，不是文档自带的文本层"
+                    "（与引用列表里的同名字段一个意思）",
+    )
 
 
 class SearchResponse(BaseModel):

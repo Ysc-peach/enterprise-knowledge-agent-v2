@@ -13,6 +13,7 @@
 """
 
 import logging
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from docx import Document as DocxDocument
@@ -20,8 +21,13 @@ from docx.oxml.ns import qn
 
 from pypdf import PdfReader
 
+from app.config import settings
 from app.core.exceptions import AppException
 from app.core.response import ErrorCode
+# 顶层导入而不是函数内 import：`_load_pdf` 里用 `ocr.transcribe_pdf(...)`，
+# 测试要换掉的就是 `loader.ocr` 这个名字。函数内 import 会让 patch 静默失效 ——
+# 那种测试"永远绿，但从未测过转录"。
+from app.rag import ocr
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +40,24 @@ TEXT_ENCODINGS = ("utf-8-sig", "utf-8", "gb18030", "big5")
 PageText = tuple[int | None, str]
 
 
-def _load_pdf(path: Path) -> list[PageText]:
+@dataclass(frozen=True)
+class Loaded:
+    """解析结果：页面文本 + **这批文本是怎么来的**。
+
+    为什么来源必须是返回值的一部分，而不是一个模块级标记或日志：
+      · 下游（切块、引用展示）要读得到它才用得上；
+      · 全局状态在并发处理时会串台 —— 一份扫描件和一份正常文档同时处理，
+        后者会被标成"转录内容"，而它看起来完全正常。
+    `transcribed=True` 意味着这些文本来自视觉模型，**不是文档自带的文字层**：
+    它可能读错数字、也可能丢掉表格的列归属。引用链必须能把这个区别说给使用者听。
+    """
+
+    pages: list[PageText]
+    transcribed: bool = False
+    model: str | None = None
+
+
+def _load_pdf(path: Path) -> Loaded:
     try:
         reader = PdfReader(str(path))
     except Exception as e:  # noqa: BLE001 — pypdf 的异常类型不稳定，统一转成文件异常
@@ -53,16 +76,25 @@ def _load_pdf(path: Path) -> list[PageText]:
             text = ""
         pages.append((index, text))
 
-    # 全部页面都没抽到文字 → 基本是扫描件（图片型 PDF），需要 OCR
+    # 全部页面都没抽到文字 → 基本是扫描件（图片型 PDF）。
+    # 两条路，且默认走第二条：
+    #   开 OCR_ENABLED → 交给版面模型转录（每页一次付费调用，且引入转录误差这一新层）
+    #   关（默认）     → 判失败并说清原因。宁可让用户自己上传可复制文本的版本，
+    #                   也不要系统悄悄拿一份可能把 4,800 读成 48,00 的文本去答题。
     if not any(t.strip() for _, t in pages):
-        raise AppException(
-            ErrorCode.FILE_ERROR,
-            "该 PDF 未解析出任何文本，可能是扫描件或图片型 PDF（本项目暂不支持 OCR）",
-        )
-    return pages
+        if not settings.OCR_ENABLED:
+            raise AppException(
+                ErrorCode.FILE_ERROR,
+                "该 PDF 未解析出任何文本，可能是扫描件或图片型 PDF；"
+                "扫描件转录未启用（OCR_ENABLED=false）",
+            )
+        logger.info("PDF 无文本层，转入扫描件转录 pages=%s path=%s", len(pages), path)
+        return Loaded(pages=ocr.transcribe_pdf(path, len(pages)),
+                      transcribed=True, model=settings.OCR_MODEL)
+    return Loaded(pages=pages)
 
 
-def _load_docx(path: Path) -> list[PageText]:
+def _load_docx(path: Path) -> Loaded:
     """解析 .docx（Word）。
 
     **按文档流的原始顺序**取段落与表格 —— python-docx 的 `doc.paragraphs` /
@@ -108,13 +140,13 @@ def _load_docx(path: Path) -> list[PageText]:
             "该 Word 文档未解析出任何文本（可能是空文档，或内容全在图片里）",
         )
     # 整篇一个字符串：docx 没有可靠的"页"概念，page_number 用 None（同 TXT/MD）
-    return [(None, content)]
+    return Loaded(pages=[(None, content)])
 
 
-def _load_text(path: Path) -> list[PageText]:
+def _load_text(path: Path) -> Loaded:
     for encoding in TEXT_ENCODINGS:
         try:
-            return [(None, path.read_text(encoding=encoding))]
+            return Loaded(pages=[(None, path.read_text(encoding=encoding))])
         except UnicodeDecodeError:
             continue
         except OSError as e:
@@ -127,8 +159,11 @@ def _load_text(path: Path) -> list[PageText]:
     )
 
 
-def load(path: Path, file_type: str) -> list[PageText]:
-    """按 file_type 解析文件。解析不出来一律抛 AppException(50001)。"""
+def load(path: Path, file_type: str) -> Loaded:
+    """按 file_type 解析文件。解析不出来一律抛 AppException(50001)。
+
+    返回 `Loaded` 而不是裸列表 —— 见该类的说明：文本"从哪来"必须能传到引用层。
+    """
     file_type = (file_type or "").lower().lstrip(".")
     if file_type not in SUPPORTED_TYPES:
         raise AppException(ErrorCode.FILE_ERROR, f"不支持的文件类型：{file_type}")

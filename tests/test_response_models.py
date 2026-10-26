@@ -35,6 +35,9 @@ _RICH_SOURCE = {
     "score": 0.87,
     "retrieval_path": "both",
     "snippet": "入职满一年可享受带薪年假 5 天。",
+    # 扫描件的引用要能说出"这段是模型转录的，不是文档自带文本层"。
+    # 放在这份"字段越全越好"的样本里：删掉它、或改名，这条用例立刻红。
+    "transcribed": True,
 }
 _RICH_META = {
     "answer_mode": "grounded",

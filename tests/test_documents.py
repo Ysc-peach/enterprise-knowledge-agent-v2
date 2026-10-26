@@ -487,7 +487,7 @@ def test_loader_reads_gb18030_text(tmp_path):
     """中文 Windows 记事本默认编码是 GBK，必须能读，否则用户上传直接失败。"""
     path = tmp_path / "gbk.txt"
     path.write_bytes("公司年假制度".encode("gb18030"))
-    pages = loader.load(path, "txt")
+    pages = loader.load(path, "txt").pages
     assert pages == [(None, "公司年假制度")]
 
 
@@ -522,7 +522,7 @@ def test_loader_reads_docx_in_document_order(tmp_path):
     path = tmp_path / "制度.docx"
     d.save(str(path))
 
-    pages = loader.load(path, "docx")
+    pages = loader.load(path, "docx").pages
 
     assert len(pages) == 1
     page_number, text = pages[0]

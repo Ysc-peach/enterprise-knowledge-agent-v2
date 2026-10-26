@@ -279,6 +279,10 @@ def _hydrate(
                 "page_number": chunk.page_number,
                 "score": hit.score,
                 "content": chunk.content,
+                # 转录来源存在 chunk.meta（见 document_service 的 chunk_meta）。
+                # 这里读、不猜：没有 meta 键就是 False，让"是否转录"始终有一个确定值，
+                # 而不是让下游各自处理 None。
+                "transcribed": bool((chunk.meta or {}).get("extracted_by")),
                 # 凭证字段：答案要能写出"依据《X》2024修订 · 生效 2024-03-01"
                 "effective_date": doc.effective_date,
                 "version_tag": doc.version_tag,

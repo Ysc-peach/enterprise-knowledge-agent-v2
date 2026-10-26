@@ -189,6 +189,7 @@ def bulk_create(
     db: Session,
     document_id: int,
     items: list[tuple[int, int | None, str]],
+    meta: dict | None = None,
 ) -> int:
     """批量插入 chunk。items = [(chunk_index, page_number, content), ...]
 
@@ -205,6 +206,10 @@ def bulk_create(
                 page_number=page_number,
                 content=content,
                 char_count=len(content),
+                # 整批同一个 meta：目前唯一的用法是"这份文档的文本来自转录"，
+                # 而触发转录的条件本来就是"整份 PDF 都没有文本层"，所以按批打
+                # 与按块打在当前语义下等价。将来若出现混合来源，改这里。
+                meta=meta,
             )
             for index, page_number, content in items
         ]
