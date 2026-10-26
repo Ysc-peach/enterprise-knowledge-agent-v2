@@ -49,6 +49,25 @@ MIN_JWT_SECRET_CHARS = 32
 # 允许的环境取值。拼错的值必须当场拒绝，见 `_check_deployment_safety`。
 VALID_APP_ENVS = ("dev", "test", "prod")
 
+# 打印 Settings 时必须脱敏的字段。判据不是"看起来敏感"，是**值的性质**：
+# 只要它一旦出现在日志里就等于凭据外泄（traceback、pytest 的失败信息、
+# 以及任何 `logger.debug("%s", settings)` 都会调 repr）。
+SECRET_FIELD_NAMES = frozenset({
+    "MYSQL_PASSWORD", "REDIS_PASSWORD", "JWT_SECRET",
+    "LLM_API_KEY", "EMBEDDING_API_KEY", "ADMIN_PASSWORD",
+})
+
+
+class UnsafeProductionConfig(RuntimeError):
+    """prod 配置不安全，拒绝启动。
+
+    ⚠️ **故意不继承 `ValueError`**。model_validator 里抛 `ValueError` 会被 pydantic
+    包成 `ValidationError`，而它的消息会附上整个 `input_value` 字典 —— 字典短时
+    （构造时只传了几个显式参数）密钥就原文出现在异常里，长时靠截断碰运气。
+    于是"防止带默认密钥启动"这个安全守卫，自己成了把全部凭据写进容器日志的那一行。
+    抛非 ValueError 的异常，pydantic 原样放行，消息就只有我们写的这一句。
+    """
+
 
 class Settings(BaseSettings):
     """全部配置集中在这里，从 .env 读取，代码里任何地方都用 settings.xxx。"""
@@ -283,6 +302,15 @@ class Settings(BaseSettings):
     # 30 秒 = 实测批量延迟的十几倍余量，正常情况永远撞不到。
     EMBEDDING_TIMEOUT: float = 30.0
 
+    # ==================== 扫描件转录（版面模型）====================
+    # 默认关。开着它 = 每份"零文本层"的 PDF 会额外产生 N 次付费视觉模型调用（N=页数），
+    # 而转录本身是**有错误率的一层**（P3 就是去量它的），所以默认路径必须仍然是
+    # "判 failed 并告诉用户为什么"，而不是悄悄用一份可能读错数字的转录去答题。
+    OCR_ENABLED: bool = False
+    OCR_MODEL: str = "PaddlePaddle/PaddleOCR-VL-1.5"
+    OCR_TIMEOUT: float = 60.0
+    OCR_MAX_PAGES: int = 50
+
     @model_validator(mode="after")
     def _check_document_settings(self) -> "Settings":
         """切分与上传参数在启动时就校验，不留到处理文档时才炸。
@@ -409,13 +437,13 @@ class Settings(BaseSettings):
         校验器自己可以被绕过，比没有校验器更糟。
         """
         if self.APP_ENV not in VALID_APP_ENVS:
-            raise ValueError(
+            raise UnsafeProductionConfig(
                 f"APP_ENV 只能是 {'/'.join(VALID_APP_ENVS)} 之一，当前 {self.APP_ENV!r} —— "
                 "拼错的环境名会被当成非 prod，下面的密钥校验就整个被跳过了"
             )
         if self.APP_ENV == "prod":
             if self.JWT_SECRET == DEFAULT_JWT_SECRET or not self.JWT_SECRET:
-                raise ValueError(
+                raise UnsafeProductionConfig(
                     "APP_ENV=prod 时 JWT_SECRET 不能是默认值或空值：那是仓库里公开的字符串，"
                     "任何人都能自己签一个管理员 token。"
                     "生成一个：python -c \"import secrets;print(secrets.token_urlsafe(48))\""
@@ -427,23 +455,38 @@ class Settings(BaseSettings):
             # 读过仓库的人公开，而系统照常运行、接口照常能用。
             example = example_env_values()
             if not example.get("JWT_SECRET"):
-                raise ValueError(
+                raise UnsafeProductionConfig(
                     "APP_ENV=prod 时无法核对 JWT_SECRET：没读到 .env.example，或它没有 "
                     "JWT_SECRET 行。这条校验宁可拒绝启动也不静默跳过 —— "
                     "看不见数据源的校验比没有校验更危险。"
                 )
             if self.JWT_SECRET in (DEFAULT_JWT_SECRET, example["JWT_SECRET"]):
-                raise ValueError(
+                raise UnsafeProductionConfig(
                     "APP_ENV=prod 时 JWT_SECRET 不能是代码默认值或 .env.example 里那句占位符："
                     "它们都在仓库里公开，任何人都能自己签一个管理员 token。"
                     "生成一个：python -c \"import secrets;print(secrets.token_urlsafe(48))\""
                 )
             if len(self.JWT_SECRET) < MIN_JWT_SECRET_CHARS:
-                raise ValueError(
+                raise UnsafeProductionConfig(
                     f"APP_ENV=prod 时 JWT_SECRET 至少 {MIN_JWT_SECRET_CHARS} 字符"
                     "（HS256 的密钥短于哈希输出长度时，暴力空间由密钥决定）"
                 )
         return self
+
+    def __repr_args__(self):
+        """脱敏的 repr。
+
+        为什么值得为它写一个方法：`repr(settings)` 出现在**所有**这些地方 ——
+        未捕获异常的 traceback、pytest 里 `monkeypatch.setattr` 的失败信息、
+        任何一句 `logger.debug("%s", settings)`。实测一次校验失败就把 MySQL/Redis
+        口令、JWT 密钥和两个付费 API key 原文打进了输出。
+        字段值照常可读，只有敏感项变成 `<masked>` —— 排障要的是"配了没配、多长"，
+        不是原文。
+        """
+        return [
+            (key, "<masked>" if key in SECRET_FIELD_NAMES else value)
+            for key, value in self.model_dump().items()
+        ]
 
     @property
     def mysql_url(self) -> str:

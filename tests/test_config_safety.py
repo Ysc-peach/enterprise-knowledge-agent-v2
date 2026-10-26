@@ -9,9 +9,12 @@
 """
 
 import pytest
-from pydantic import ValidationError
-
-from app.config import DEFAULT_JWT_SECRET, MIN_JWT_SECRET_CHARS, Settings
+from app.config import (
+    DEFAULT_JWT_SECRET,
+    MIN_JWT_SECRET_CHARS,
+    Settings,
+    UnsafeProductionConfig,
+)
 
 STRONG = "x" * MIN_JWT_SECRET_CHARS
 
@@ -22,7 +25,7 @@ def test_prod_refuses_the_default_jwt_secret():
     默认值 `change-me` 是仓库里公开的字符串。带着它上 prod 等于没有鉴权，
     而"没有鉴权"这件事在运行时表现得和正常一模一样。
     """
-    with pytest.raises(ValidationError, match="JWT_SECRET"):
+    with pytest.raises(UnsafeProductionConfig, match="JWT_SECRET"):
         Settings(APP_ENV="prod", JWT_SECRET=DEFAULT_JWT_SECRET)
 
 
@@ -32,12 +35,12 @@ def test_prod_refuses_a_too_short_jwt_secret():
     下限按 HS256 的惯例取（≥32 字节 = 256 位），而不是取一个更好看的数字：
     密钥短于哈希输出长度时，暴力空间的下限由密钥决定，不由算法决定。
     """
-    with pytest.raises(ValidationError, match=f"{MIN_JWT_SECRET_CHARS}"):
+    with pytest.raises(UnsafeProductionConfig, match=f"{MIN_JWT_SECRET_CHARS}"):
         Settings(APP_ENV="prod", JWT_SECRET="abc123")
 
 
 def test_prod_refuses_an_empty_jwt_secret():
-    with pytest.raises(ValidationError, match="JWT_SECRET"):
+    with pytest.raises(UnsafeProductionConfig, match="JWT_SECRET"):
         Settings(APP_ENV="prod", JWT_SECRET="")
 
 
@@ -57,7 +60,7 @@ def test_prod_refuses_the_template_placeholder_secret():
     assert len(placeholder) >= MIN_JWT_SECRET_CHARS, (
         "这条用例的前提是占位符能骗过长度检查；模板改了的话，请连同这条判断一起重新想"
     )
-    with pytest.raises(ValidationError, match="占位符"):
+    with pytest.raises(UnsafeProductionConfig, match="占位符"):
         Settings(APP_ENV="prod", JWT_SECRET=placeholder)
 
 
@@ -72,7 +75,7 @@ def test_prod_refuses_when_the_template_is_unreadable():
     monkey_cache = cfg.example_env_values
     cfg.example_env_values = lambda: {}
     try:
-        with pytest.raises(ValidationError, match="无法核对"):
+        with pytest.raises(UnsafeProductionConfig, match="无法核对"):
             cfg.Settings(APP_ENV="prod", JWT_SECRET=STRONG)
     finally:
         cfg.example_env_values = monkey_cache
@@ -118,5 +121,43 @@ def test_unknown_app_env_is_rejected():
     一次都不执行 —— 而日志里看起来一切正常。这类"校验被绕过但不报错"的失败模式
     比校验本身失效更难发现。
     """
-    with pytest.raises(ValidationError, match="APP_ENV"):
+    with pytest.raises(UnsafeProductionConfig, match="APP_ENV"):
         Settings(APP_ENV="production", JWT_SECRET=STRONG)
+
+
+# ==================== 凭据不进异常与 repr ====================
+
+
+def test_settings_repr_does_not_contain_secret_values():
+    """`repr(settings)` 不许带出密钥原文。
+
+    这不是洁癖：pytest 的 monkeypatch 失败信息、任何未捕获异常的 traceback、
+    以及 `logger.debug("%s", settings)` 都会调它。实测一次校验失败就把
+    MySQL/Redis 口令、JWT 密钥和两个付费 API key 全打进了输出。
+    """
+    s = Settings(APP_ENV="dev", JWT_SECRET=STRONG, MYSQL_PASSWORD="mysql-pw-ZQ7",
+                 REDIS_PASSWORD="redis-pw-KD4", LLM_API_KEY="sk-llm-ZQ7x",
+                 EMBEDDING_API_KEY="sk-emb-KD4y")
+    text = repr(s)
+    for secret in ("mysql-pw-ZQ7", "redis-pw-KD4", STRONG, "sk-llm-ZQ7x", "sk-emb-KD4y"):
+        assert secret not in text, f"repr 泄露了 {secret[:6]}… 的原文"
+
+
+def test_startup_guard_failure_does_not_dump_the_environment():
+    """启动校验拒绝时，异常文本里不许有其它配置项的值。
+
+    pydantic 会把 model_validator 抛的 ValueError 包成 ValidationError，
+    并在消息里附上**整个 input_value 字典** —— 于是"拒绝带默认密钥启动"这个
+    安全守卫，自己成了把全部凭据写进日志的那一行。守卫不能比它防的漏洞更糟。
+    """
+    exc = None
+    try:
+        Settings(APP_ENV="prod", JWT_SECRET=DEFAULT_JWT_SECRET,
+                 MYSQL_PASSWORD="mysql-pw-ZQ7", LLM_API_KEY="sk-llm-ZQ7x")
+    except BaseException as e:  # noqa: BLE001 - 这里要看的正是异常本身
+        exc = e
+    assert exc is not None, "prod + 默认密钥应当被拒"
+    text = str(exc) + repr(exc)
+    assert "mysql-pw-ZQ7" not in text, f"异常里带出了 MySQL 口令：{text[:200]}"
+    assert "sk-llm-ZQ7x" not in text, f"异常里带出了 API key：{text[:200]}"
+    assert "JWT_SECRET" in text, "但必须仍然说清楚是哪个字段出的问题"
