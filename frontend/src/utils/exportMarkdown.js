@@ -71,8 +71,10 @@ export function buildConversationMarkdown({ title, mode, messages, hasOlder, sta
       out.push('**引用来源：**', '')
       for (const s of sources) {
         const page = s.page_number != null ? `第 ${s.page_number} 页` : '无页码'
+        const origin = sourceOriginLabel(s)
         out.push(
-          `- [${s.index}] 《${s.document_name}》${page}，${sourceScoreText(s.score, s.retrieval_path)}`
+          `- [${s.index}] 《${s.document_name}》${page}，${sourceScoreText(s.score, s.retrieval_path)}` +
+          `${origin ? `，${origin}` : ''}`
         )
         if (s.snippet) out.push(`  > ${s.snippet}`)
       }
@@ -105,4 +107,19 @@ export function sourceScoreText(score, retrievalPath) {
   if (score == null) return '整篇文档'
   if (retrievalPath === 'keyword') return '关键词匹配'
   return `相似度 ${scorePercent(score)}%`
+}
+
+/**
+ * 引用正文的**来源**标注：只有视觉模型转录来的块才出标签。
+ *
+ * 为什么单独一个函数而不是在模板里写 `s.transcribed ? '转录内容' : ''`：
+ * 界面和导出件是两个消费方，而导出件是会被拿去给别人看的东西 ——
+ * 那里不标注，等于把弱一层的证据伪装成同等强度的引用。
+ * 两处各写一遍，迟早只改一处。
+ *
+ * 缺字段一律当"未转录"：老数据没有这个键，把它标成转录会误导用户，
+ * 而"没标"最多是少一条提示 —— 两种错法里选轻的那个。
+ */
+export function sourceOriginLabel(source) {
+  return source && source.transcribed ? '转录内容' : ''
 }

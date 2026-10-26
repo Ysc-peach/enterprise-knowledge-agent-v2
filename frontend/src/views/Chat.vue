@@ -8,7 +8,7 @@ import MemoryPanel from '../components/MemoryPanel.vue'
 // 三处**纯逻辑**搬进 utils/，这样它们能被 `node --test` 直接跑（`npm test`）——
 // 今天栽过的跟头（answer_mode 漏接线、导出缺分页提示、开关翻错值）全长在这三块里。
 import { answerModeTag } from '../utils/answerMode'
-import { buildConversationMarkdown, formatStamp, sourceScoreText } from '../utils/exportMarkdown'
+import { buildConversationMarkdown, formatStamp, sourceOriginLabel, sourceScoreText } from '../utils/exportMarkdown'
 import { buildChatPayload, conversationTitle as conversationTitleOf, toChatMessage } from '../utils/chatView'
 
 const kbList = ref([])
@@ -953,6 +953,16 @@ onBeforeUnmount(() => abortStream())
                             <span class="doc-name">{{ s.document_name }}</span>
                             <span v-if="s.page_number != null" class="page">第 {{ s.page_number }} 页</span>
                             <span class="score">{{ sourceScoreText(s.score, s.retrieval_path) }}</span>
+                            <!-- 转录块：这段文字是视觉模型读出来的，不是文档自带的文本层。
+                                 必须在这里说出来 —— 点开 [n] 看到的"完整原文"对转录块
+                                 并不成立，不标注就是拿可验证的外观掩盖一层没验证过的误差。 -->
+                            <el-tag
+                              v-if="sourceOriginLabel(s)"
+                              size="small"
+                              type="warning"
+                              class="origin-tag"
+                              title="该段文字由视觉模型从扫描页转录，可能存在识别错误"
+                            >{{ sourceOriginLabel(s) }}</el-tag>
                           </div>
                           <div class="snippet">{{ s.snippet }}</div>
                         </div>

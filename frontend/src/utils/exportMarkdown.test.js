@@ -9,7 +9,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { buildConversationMarkdown, formatStamp, scorePercent, sourceScoreText } from './exportMarkdown.js'
+import { buildConversationMarkdown, formatStamp, scorePercent, sourceOriginLabel, sourceScoreText } from './exportMarkdown.js'
 
 const STAMP = '2026-10-13 23:39'
 
@@ -173,4 +173,35 @@ test('导出件：仅关键词召回写「关键词匹配」，不写相似度',
     },
   ])
   assert.ok(md.includes('- [1] 《安全规范.md》无页码，关键词匹配'))
+})
+
+test('导出件：转录来的引用要写明「转录内容」', () => {
+  // 系统立身于"答案里的数字能溯源到原文"，而转录块的"原文"其实是另一个模型的输出。
+  // 导出件是会被拿去给别人看的东西 —— 那里不标注，就等于把弱一层的证据
+  // 伪装成同等强度的引用。
+  const md = build([
+    {
+      id: 3,
+      role: 'assistant',
+      data: {
+        answer: '上限 4,800 元',
+        sources: [
+          { index: 1, document_name: '扫描件.md', page_number: 2, score: 0.8,
+            retrieval_path: 'vector', transcribed: true, snippet: '深圳 4,800' },
+          { index: 2, document_name: '普通制度.md', page_number: 1, score: 0.7,
+            retrieval_path: 'vector', transcribed: false, snippet: '上限 320' },
+        ],
+      },
+    },
+  ])
+  assert.ok(/《扫描件\.md》第 2 页[^\n]*转录内容/.test(md), '转录的引用没标注来源')
+  assert.ok(!/《普通制度\.md》[^\n]*转录/.test(md), '普通文本层的引用不该被标成转录')
+})
+
+test('sourceOriginLabel：只有 transcribed 为真才出标签', () => {
+  assert.equal(sourceOriginLabel({ transcribed: true }), '转录内容')
+  assert.equal(sourceOriginLabel({ transcribed: false }), '')
+  // 缺字段（后端旧版本 / 老数据）必须落到"不标注"，而不是崩或标错
+  assert.equal(sourceOriginLabel({}), '')
+  assert.equal(sourceOriginLabel(null), '')
 })
