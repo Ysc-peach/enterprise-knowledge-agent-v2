@@ -224,6 +224,9 @@ def get_document(
                 # 前端对 None 的显示是"整篇文档"；编 1.0 会显示成"相似度 100%"，是假精度。
                 "score": None,
                 "content": content,
+                # 转录来源：整篇取文档时同样要说出来 —— 这条路上漏标，
+                # 模型读出来的内容就会冒充文档自带文本层（与 _hydrate 同一口径）。
+                "transcribed": any((c.meta or {}).get("extracted_by") for c in chunks),
                 # 时效：点名的旧版照样给，但必须带标记（渲染见 rag/prompt.build_context）
                 "is_current": is_current(doc),
                 "superseded_by_name": superseded_by_name,

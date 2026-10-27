@@ -4,6 +4,7 @@
 「上下文怎么拼、超长怎么截」直接决定答案质量和 token 成本，值得有测试盯着。
 """
 
+from app.rag.types import RetrievedChunk
 import logging
 
 logger = logging.getLogger(__name__)
@@ -298,7 +299,7 @@ def _snippet(text: str, limit: int) -> str:
     return flat if len(flat) <= limit else flat[:limit] + "…"
 
 
-def build_sources(adopted: list[dict], snippet_chars: int | None = None) -> list[dict]:
+def build_sources(adopted: list[RetrievedChunk], snippet_chars: int | None = None) -> list[dict]:
     """把「实际采用的资料」转成对外的引用列表。
 
     **必须传 adopted，不能传原始 results** —— 编号是按下标生成的（[1]、[2]…），
@@ -332,7 +333,7 @@ def build_sources(adopted: list[dict], snippet_chars: int | None = None) -> list
 
 
 def build_prompt_and_sources(
-    results: list[dict], max_chars: int, snippet_chars: int | None = None
+    results: list[RetrievedChunk], max_chars: int, snippet_chars: int | None = None
 ) -> tuple[str, list[dict], list[dict]]:
     """拼上下文 + 生成引用列表 —— **全项目只此一份**。
 

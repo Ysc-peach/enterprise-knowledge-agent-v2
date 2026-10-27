@@ -409,7 +409,7 @@ def test_parse_analyze_formats():
 # ==================== get_document 工具本身（真表） ====================
 
 
-def _seed_doc(session_factory, owner_id, filename, contents):
+def _seed_doc(session_factory, owner_id, filename, contents, metas=None):
     """造「知识库 → 文档 → 多块」。返回 (kb_id, doc_id, [chunk_id...])。"""
     with session_factory() as db:
         kb = KnowledgeBase(
@@ -434,7 +434,8 @@ def _seed_doc(session_factory, owner_id, filename, contents):
         chunk_ids = []
         for i, text in enumerate(contents):
             ch = DocumentChunk(
-                document_id=doc.id, chunk_index=i, content=text, char_count=len(text)
+                document_id=doc.id, chunk_index=i, content=text, char_count=len(text),
+                meta=(metas[i] if metas else None),
             )
             db.add(ch)
             db.flush()
@@ -587,3 +588,38 @@ def test_suffix_stripping_loops_until_match(make_user, session_factory):
         user = db.get(User, admin["id"])
         r = tools_mod.get_document(db, user, "考勤管理制度", kb_ids=None)
         assert r["matched"] == 1, "只剥一层尾缀，'考勤管理制度' 匹配不到《员工考勤与休假管理制度》"
+
+
+def test_get_document_marks_transcribed_content(make_user, session_factory):
+    """整篇取文档时，转录块也必须标出「这是模型读出来的」。
+
+    这条是补一个真实缺陷：`_hydrate`（检索路）带了 `transcribed`，而
+    `get_document`（文档任务路）**没带** —— 两个生产者对同一个引用结构各自组装，
+    键集漂移了，而没有任何东西会因此变红。后果不是崩溃，是**静默降级**：
+    Agent 取一份扫描件的全文来回答时，引用看起来和普通文本层同等强度。
+
+    系统立身于「答案里的数字能溯源到原文」，而转录块的"原文"是另一个模型的输出。
+    漏标一次，这句话就在那条路上不成立。
+    """
+    admin = make_user("admin")
+    _kb, _doc, _chunks = _seed_doc(
+        session_factory, admin["id"], "差旅标准-扫描件.pdf",
+        ["深圳 4,800 含早餐", "佛山 1,260 需审批"],
+        metas=[{"extracted_by": "vision_model", "model": "PaddlePaddle/PaddleOCR-VL-1.5"},
+               {"extracted_by": "vision_model", "model": "PaddlePaddle/PaddleOCR-VL-1.5"}],
+    )
+    with session_factory() as db:
+        r = tools_mod.get_document(db, db.get(User, admin["id"]), "差旅标准", kb_ids=None)
+    src = r["results"][0]
+    assert src.get("transcribed") is True, (
+        f"文档任务没标转录来源，键集与检索路漂移了：{sorted(src)}"
+    )
+
+
+def test_get_document_does_not_mark_native_text_as_transcribed(make_user, session_factory):
+    """反向对照：没有 meta 的普通文档不许被标成转录。"""
+    admin = make_user("admin")
+    _seed_doc(session_factory, admin["id"], "考勤制度.md", ["年假 5 天。"])
+    with session_factory() as db:
+        r = tools_mod.get_document(db, db.get(User, admin["id"]), "考勤", kb_ids=None)
+    assert r["results"][0].get("transcribed") is False

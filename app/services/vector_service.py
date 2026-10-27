@@ -27,6 +27,7 @@ from app.models.document_chunk import DocumentChunk
 from app.models.user import User
 from app.rag import embedding, keyword, reranker, vector_store
 from app.rag.fusion import rrf_merge
+from app.rag.types import RetrievedChunk
 from app.repositories import (
     document_chunk_repository,
     document_repository,
@@ -212,7 +213,7 @@ def _keyword_recall(
 
 def _hydrate(
     db: Session, hits: list[vector_store.SearchHit]
-) -> tuple[list[dict], int, int]:
+) -> tuple[list[RetrievedChunk], int, int]:
     """用 Milvus 命中的 chunk_id 回 MySQL 取正文，并**以 MySQL 为权威复核**。
 
     返回 `(结果列表, 孤儿数, 非现行数)`。
@@ -345,6 +346,13 @@ def search(
     `RAG_HYBRID_ENABLED`（默认开）时另走**关键词路**：jieba 提词做 MySQL 字面匹配，
     两路候选按名次 RRF 融合 —— 补纯向量对编号/专有名词不敏感的短板；
     关掉即退回纯向量（对照排查用）。关键词路空跑不拖累检索（融合对空路透明）。
+
+    ⚠️ **任何新增的检索出口都必须经过 `_hydrate`，不要自己拼 Milvus 命中结果。**
+    `_hydrate` 是"以 MySQL 为权威复核"那一层，它同时负责剔除孤儿向量、**剔除被取代
+    与已废止的文档**、复核 kb 归属。绕过它的后果不是报错，是**废止文档重新进入引用**
+    —— 用户会拿到一份已经作废的制度，而且看起来完全正常。
+    这条要求由 `tests/test_retrieval_types.py::test_every_producer_applies_the_freshness_rule`
+    守着：新增生产者（往 PRODUCERS 名单里加的那种函数）没过 `is_current` 就会红。
     """
     scope = _resolve_search_scope(db, user, kb_ids)
 
