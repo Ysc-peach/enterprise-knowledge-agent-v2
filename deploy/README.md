@@ -204,6 +204,30 @@ compose 建的 `enterprise_kb` 是**应用**的库；评测走 `EVAL_MYSQL_DATAB
 `COPY .env.example ./` 会直接构建失败（`"/.env.example": not found`），必须再补一条
 `!.env.example`，而且顺序要在排除项**之后**。
 
+### 2026-10-27 复跑：又炸出一条更难看见的
+
+宿主机 MySQL 服务停启之后，`document_chunks` 的 **FULLTEXT 辅助索引与基表失配** ——
+`MATCH ... AGAINST` 对**任何**中文词都返回 0 行（natural / boolean 两种模式都是，
+连只命中一行的词也是），而 `SELECT 1` 通、向量路照常出结果、接口照常 200。
+也就是说「混合检索」静默退化成「向量单路」，`/health` 与评测都不会报。
+
+- **判据**：同一个探针词在两条召回路上各跑一次，**字面路有行而 FULLTEXT 路空** 才叫故障
+  （不看 MATCH 的绝对条数 —— 0 行也可能只是这个词库里真没有）。
+- **处置**：`OPTIMIZE TABLE document_chunks`（InnoDB 走 recreate+analyze），
+  **与重新向量化无关**，这条写进自检结论里就是为了拦住点错按钮的人。
+- **落成了自检项** `keyword_path ∈ {ok, not_usable, empty, unknown, probe_failed}`，
+  「系统状态」与「知识库」两张卡都显示。顺手证伪了一个假设：InnoDB 自然语言模式那句
+  「词频 >50% 当停用词」对 ngram 的 2-gram **不生效**（实测 60% 频次的词照常召回）。
+- 在演示栈上**真删了一次索引**去验这条自检：MySQL 报的是 1191 而不是返回空，
+  所以「探测失败」必须和「本方言没有第二条召回路」分成两个值 —— 混成一个时界面写的是
+  「本环境没有第二条召回路」，听起来像开发环境的正常限制，而事实是线上关键词路挂了。
+  验完按迁移原样 DDL 装回（`CREATE FULLTEXT INDEX ... WITH PARSER ngram`），复测 `ok`。
+- 测量口径也错过一次：用 `iter_bytes(65536)` 量 SSE，8.4KB 的流被攒成 1 个块，
+  看起来像 nginx 在缓冲；换成网络层分块后是 128 块跨 1.94s 到达。**先怀疑量具再怀疑被测物。**
+
+今日门控与端到端：MySQL 组 36+5、Redis 组 2、Milvus 组 6 全绿；重建两个镜像后经 nginx 的
+e2e 15 项通过（含 `retrieval_path=both`、引用带 `transcribed` 且同文档不同块分别真假）。
+
 拉基础镜像的命令（这台机器 Docker Hub 直连不通；`quay.io` 可用，etcd 那个不用绕）：
 
 ```bash

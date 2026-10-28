@@ -185,6 +185,29 @@ def _search_by_keywords_mysql(
     return [(row[0], int(row[1] or 0)) for row in rows if int(row[1] or 0) > 0]
 
 
+def keyword_recall_divergence(
+    db: Session, keywords: list[str], limit: int = 20
+) -> tuple[int, int] | None:
+    """同一批词在**两条召回路**上各回多少行，返回 `(字面路行数, FULLTEXT 路行数)`。
+
+    只给自检用，不进请求链路 —— 它做的是「同一条查询跑两遍」，正常检索不该这么花。
+
+    为什么要有这个函数：2026-10-27 实测 MySQL 服务停启后，`document_chunks` 的
+    FULLTEXT 辅助索引与基表失配，`MATCH ... AGAINST` 对任何中文词一律返回 0 行，
+    而 `SELECT 1` 通、向量路正常 —— 连通性检查与评测都看不见这条退化。
+    判据因此不看 MATCH 的绝对条数（0 条可能只是这个词库里真没有），
+    而看**两条路对同一批词的分歧**：字面路有、FULLTEXT 路空，才叫索引坏了。
+
+    返回 None 表示「本方言没有 FULLTEXT 路，无从比较」。**不是 (0, 0)** ——
+    把不适用说成没数据，管理员就会认为索引是好的，那是另一种假数据。
+    """
+    if db.bind.dialect.name != "mysql":
+        return None
+    like_rows = _search_by_keywords_like(db, keywords, None, limit)
+    fulltext_rows = _search_by_keywords_mysql(db, keywords, None, limit)
+    return len(like_rows), len(fulltext_rows)
+
+
 def bulk_create(
     db: Session,
     document_id: int,

@@ -12,7 +12,7 @@ import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import { auditApi, systemApi, vectorApi } from '../api'
-import { metricOrDash, visibilityView } from '../utils/vectorHealth'
+import { keywordPathView, metricOrDash, visibilityView } from '../utils/vectorHealth'
 
 const healthLoading = ref(false)
 const health = ref(null)
@@ -245,6 +245,13 @@ onMounted(loadAll)
               {{ visibilityView(vectorHealth.visibility).label }}
             </el-tag>
             <span v-if="vectorHealth.visibility_hint">{{ vectorHealth.visibility_hint }}</span>
+          </div>
+          <!-- 第二条召回路单独报：Milvus 正常不代表关键词路正常（两张卡共用一个判断）。 -->
+          <div class="vector-verdict">
+            <el-tag :type="keywordPathView(vectorHealth.keyword_path).type" size="small">
+              {{ keywordPathView(vectorHealth.keyword_path).label }}
+            </el-tag>
+            <span v-if="vectorHealth.keyword_path_hint">{{ vectorHealth.keyword_path_hint }}</span>
           </div>
           <div class="vector-grid">
             <div class="vector-item">

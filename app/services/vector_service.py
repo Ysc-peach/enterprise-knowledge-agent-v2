@@ -17,12 +17,18 @@
 
 import logging
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.core.exceptions import AppException
 from app.core.response import ErrorCode
-from app.models.document import STATUS_COMPLETED, is_current
+from app.models.document import (
+    STATUS_COMPLETED,
+    Document,
+    current_document_condition,
+    is_current,
+)
 from app.models.document_chunk import DocumentChunk
 from app.models.user import User
 from app.rag import embedding, keyword, reranker, vector_store
@@ -508,6 +514,7 @@ def self_check(db: Session) -> dict:
     missing = _documents_without_vectors(db, indexed_ids)
     expected = _expected_chunk_count(db)
     visibility, hint = _visibility_verdict(visible, stored, expected, read_errors)
+    kw_verdict, kw_hint, kw_terms = _keyword_path_check(db)
 
     return {
         "available": True,
@@ -528,6 +535,13 @@ def self_check(db: Session) -> dict:
         "expected_chunks": expected,
         "visibility": visibility,
         "visibility_hint": hint,
+        # ---- 关键词路（MySQL FULLTEXT）可用性 ----
+        # 向量路与关键词路是两个独立的存储，任何一条静默失效都会把混合检索变成单路，
+        # 而 `/health` 只证明"连得上"，证明不了"索引查得出来"。
+        "keyword_path": kw_verdict,
+        "keyword_path_hint": kw_hint,
+        # 探过的词必须一起给：管理员要能自己复跑一遍这条查询来复核结论
+        "keyword_path_probe_terms": kw_terms,
         "read_errors": read_errors or None,
         # 同一个 Milvus 里结构不属于本应用的集合（永远不会被检索用到，但容易看成"有数据"）
         "foreign_collections": _read("foreign_collections", vector_store.foreign_collections, None),
@@ -575,6 +589,106 @@ def _visibility_verdict(
             "检索可见 %s 条，按切块数应有 %s 条 —— 差额通常是文档重跑后留下的旧块" % (visible, expected)
         )
     return "ok", "向量条数与切块数一致，检索可读"
+
+
+# ==================== 关键词路（MySQL FULLTEXT）可用性 ====================
+
+
+PROBE_TERM_LIMIT = 3
+
+
+def _probe_keyword_terms(db: Session) -> list[str]:
+    """从**已完成且现行**的块里选出一批探针词，供两条召回路对账。
+
+    探针词取自库里真实存在的正文，而不是写死一个词 —— 写死的词可能根本不在客户的
+    文档里，那时字面路也是 0 行，自检就永远只能报 empty（等于没有这项检查）。
+
+    取正文最长的那一块：提词器会滤掉单字与停用词（`keyword.extract_keywords`），
+    短块常常一个合规词都提不出来。
+
+    ⚠️ 口径必须和检索路一致（completed + 现行）：`search_by_keywords` 只认这两条，
+    探针若用处理中的块，两条路都会回 0 行 —— 索引坏没坏都报成 empty，检查就瞎了。
+    """
+    chunk = db.execute(
+        select(DocumentChunk)
+        .join(Document, Document.id == DocumentChunk.document_id)
+        .where(Document.status == STATUS_COMPLETED)
+        .where(current_document_condition())
+        .order_by(DocumentChunk.char_count.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if chunk is None:
+        return []
+    return keyword.extract_keywords(chunk.content, limit=PROBE_TERM_LIMIT)
+
+
+def _compare_keyword_paths(db: Session, terms: list[str]) -> tuple[int, int] | None:
+    """两条召回路各回多少行。返回 None = 当前方言没有 FULLTEXT 路，无从比较。"""
+    if not terms:
+        return None
+    return document_chunk_repository.keyword_recall_divergence(db, terms)
+
+
+def _keyword_verdict(
+    term_count: int | None, like_rows: int, fulltext_rows: int
+) -> tuple[str, str]:
+    """把对账结果合成一句结论。返回 `(keyword_path, keyword_path_hint)`。
+
+    keyword_path ∈ {ok, not_usable, empty, unknown}
+    （`probe_failed` 由 `_keyword_path_check` 直接给出 —— 它不是对账结果，是压根没对上。）
+
+    只看「字面路有、FULLTEXT 路空」这一种分歧 —— 反过来（FULLTEXT 多召回）不是故障，
+    那正是 ngram 会带回 2-gram 噪声块、所以要靠命中词数过滤的已知行为。
+    """
+    if term_count is None:
+        return "unknown", (
+            "没有可比的第二条召回路：当前数据库方言不是 MySQL，没有 FULLTEXT 索引，"
+            "本项自检不适用（不代表线上也如此）"
+        )
+    if like_rows == 0:
+        return "empty", (
+            f"探针词 {term_count} 个在字面路上也召回 0 行，因此**不能证明** FULLTEXT 索引可用 —— "
+            "库里可能没有已解析完成的文档"
+        )
+    if fulltext_rows == 0:
+        # 这一条就是 2026-10-27 事故的名字。处置写清楚，别让人去重灌向量：
+        # 向量路与这条故障无关，重灌只会浪费时间。
+        return "not_usable", (
+            f"字面路用 {term_count} 个探针词召回 {like_rows} 行，FULLTEXT 路一条都不回 —— "
+            "索引与基表失配（多见于 MySQL 服务停启之后）。此时混合检索已静默退化成向量单路。"
+            "重建索引即可恢复：OPTIMIZE TABLE document_chunks"
+        )
+    return "ok", (
+        f"探针词 {term_count} 个：字面路 {like_rows} 行 / FULLTEXT 路 {fulltext_rows} 行，"
+        "关键词路可用"
+    )
+
+
+def _keyword_path_check(db: Session) -> tuple[str, str, list[str]]:
+    """跑一次关键词路探测，返回 `(verdict, hint, 探过的词)`。
+
+    🔴 这里**自己吞异常**：FULLTEXT 索引不存在时 MySQL 直接报错（1191）而不是返回空，
+    而这张卡还要报向量路的数字 —— 一个读数失败不该把整张卡打死（与 `_read` 同一个约定）。
+    原始错误进 hint 而不是被我换成一句猜测：「索引没建」和「索引失配」的处置完全不同
+    （补迁移 vs OPTIMIZE），错误原文本身就是最好的线索。
+    """
+    try:
+        terms = _probe_keyword_terms(db)
+        counts = _compare_keyword_paths(db, terms)
+    except Exception as e:  # noqa: BLE001 — 自检的一个读数，失败也要出结论
+        # 只取错误摘要：SQLAlchemy 的消息是「异常类型 + 错误码 + [SQL: 原文] + 文档链接」，
+        # 后两段对管理员没有诊断价值，却把查询原文送进了接口响应。
+        detail = " ".join(str(e).split(" [SQL:", 1)[0].split("\n", 1)[0].split())[:200]
+        logger.warning("关键词路自检失败: %s", detail)
+        return "probe_failed", f"关键词路自检没能跑完：{detail}", []
+
+    if counts is None:
+        # 提不出探针词（库里没有已完成的块）与「方言没有 FULLTEXT 路」是两件事，
+        # 前者报 empty、后者报 unknown —— 混成一个值就分不出「没数据」和「没法测」。
+        if terms:
+            return (*_keyword_verdict(None, 0, 0), terms)
+        return (*_keyword_verdict(0, 0, 0), terms)
+    return (*_keyword_verdict(len(terms), counts[0], counts[1]), terms)
 
 
 def _documents_without_vectors(db: Session, indexed_ids: list[int] | None) -> list[dict] | None:

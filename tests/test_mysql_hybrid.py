@@ -171,3 +171,43 @@ def test_fulltext_filters_two_gram_noise(mysql_db):
     assert all(n > 0 for _, n in rows), "召回了 hit_count=0 的行"
     # 本库范围内没有任何块含 ISO27001 完整词 → 修复后应为空（全被过滤）
     assert rows == [], f"不含完整词时应召回空，实际 {contents}"
+
+
+def test_self_check_says_ok_on_a_live_index(mysql_db):
+    """🔴 关键词路自检在**真索引**上必须报 ok —— 这条是那条事故的现行犯捕捉器。
+
+    为什么放在这个文件：SQLite 那边只能拿桩值验证「判据会不会判断（tests/
+    test_keyword_path_health.py）」，而 2026-10-27 的故障是「MATCH 对任何词都回 0 行」
+    —— 只有真 MySQL + 真 ngram 索引才存在这种状态。判据用的是两条召回路的分歧，
+    所以索引失配时字面路照回 5 行、FULLTEXT 路回 0 行，它一定转成 not_usable。
+
+    ⚠️ 它同时守住了另一头：探针词不能选到一个两条路都召回 0 的词（那会报 empty，
+    等于自检失明）。
+    """
+    from app.services import vector_service
+
+    verdict, hint, terms = vector_service._keyword_path_check(mysql_db)
+    assert verdict == "ok", (verdict, hint)
+    assert terms, "探针词为空 —— 自检在这个库上根本没测到东西"
+
+
+def test_self_check_really_queries_the_fulltext_branch(mysql_db, monkeypatch):
+    """🔴 假绿捕捉器：证明自检取的数是 FULLTEXT 分支给的，不是字面路自己跟自己比。
+
+    少了这条，`keyword_recall_divergence` 里写成「两条都叫字面路」也照样全绿 ——
+    而那等于一个永远说 ok 的守卫，比没有守卫更糟（它会让人以为有人守着）。
+    做法：先把真索引上的结论测出来（必须是 ok），再把 MySQL 分支钉成召回空，
+    模拟 2026-10-27 的失配状态，结论必须当场翻成 not_usable 并给出重建索引的处置。
+    """
+    from app.repositories import document_chunk_repository
+    from app.services import vector_service
+
+    verdict, hint, _ = vector_service._keyword_path_check(mysql_db)
+    assert verdict == "ok", (verdict, hint)
+
+    monkeypatch.setattr(document_chunk_repository, "_search_by_keywords_mysql", lambda *a, **k: [])
+    verdict2, hint2, _ = vector_service._keyword_path_check(mysql_db)
+    assert verdict2 == "not_usable", (verdict2, hint2)
+    assert "OPTIMIZE TABLE document_chunks" in hint2, hint2
+
+

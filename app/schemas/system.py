@@ -78,6 +78,23 @@ class VectorHealthOut(BaseModel):
                     "这种情况**不要重灌数据**，要在 Milvus 侧 load + flush",
     )
     visibility_hint: str | None = Field(default=None, description="给管理员看的一句话结论")
+    keyword_path: Literal["ok", "not_usable", "empty", "unknown", "probe_failed"] | None = Field(
+        default=None,
+        description="关键词路（MySQL FULLTEXT 索引）可用性。判据是同批探针词在两条召回路上的**分歧**："
+                    "字面路有行、FULLTEXT 路 0 行 = 索引与基表失配（not_usable），"
+                    "此时混合检索已静默退化成向量单路，处置是 OPTIMIZE TABLE document_chunks，"
+                    "**不是**重新向量化。empty = 库里没有可比对的已完成正文；"
+                    "unknown = 当前方言没有第二条召回路（开发环境常见，不代表线上）；"
+                    "probe_failed = 探测本身报错，多半是索引压根没建（要看 hint 里的数据库原始报错）",
+    )
+    keyword_path_hint: str | None = Field(
+        default=None, description="关键词路结论 + 处置（探测失败时带数据库原始报错）"
+    )
+    keyword_path_probe_terms: list[str] | None = Field(
+        default=None,
+        description="本次自检实际拿去对账的关键词（取自库里最长的一段已完成正文，用线上同一个提词器抽出）。"
+                    "给管理员复跑同一条 MATCH 查询复核用",
+    )
     read_errors: dict[str, str] | None = Field(
         default=None, description="哪些读数取失败及原因；非空则本卡片其余数字不可信"
     )

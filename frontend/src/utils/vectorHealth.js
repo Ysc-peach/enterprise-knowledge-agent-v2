@@ -37,3 +37,26 @@ export function visibilityView(visibility) {
 export function isVectorDown(health) {
   return Boolean(health) && health.available === false
 }
+
+const KEYWORD_PATH = {
+  ok: { type: 'success', label: '关键词路可用' },
+  // 🔴 与向量路的处置相反：这个不是"重灌向量"能治的，要重建 MySQL 的 FULLTEXT 索引。
+  // 2026-10-27 实测过一次 —— 索引失配时接口照常 200、向量路照常出结果，
+  // 混合检索静默退化成单路，界面上唯一的痕迹就是这个 tag。
+  not_usable: { type: 'danger', label: 'FULLTEXT 索引查不出结果（重建：OPTIMIZE TABLE document_chunks）' },
+  empty: { type: 'info', label: '没有可比对的正文，未证明可用' },
+  unknown: { type: 'info', label: '本环境没有第二条召回路' },
+  // 🔴 与 unknown 分开：2026-10-27 真删过一次索引，当时界面把「探测报错」显示成
+  // 「本环境没有第二条召回路」—— 那句听起来像开发环境的正常限制，而实际是线上故障。
+  probe_failed: { type: 'warning', label: '关键词路探测失败（看下方数据库报错）' },
+}
+
+/**
+ * 把后端的 `keyword_path` 翻成 tag。口径同 `visibilityView`：
+ * 认不出的值降级成 info + 原值，宁可说得保守，也不能把整块渲染打挂。
+ */
+export function keywordPathView(keywordPath) {
+  if (!keywordPath) return { type: 'info', label: '未自检' }
+  const hit = KEYWORD_PATH[keywordPath]
+  return hit ? { ...hit } : { type: 'info', label: String(keywordPath) }
+}
