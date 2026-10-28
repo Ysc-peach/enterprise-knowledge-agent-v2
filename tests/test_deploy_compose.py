@@ -301,3 +301,40 @@ def test_web_dockerfile_copies_the_npm_registry_pin():
         f"依赖层没带上 .npmrc，容器里会退回官方 registry：{deps_copy}"
     )
     assert "npm ci" in text and ci_line, "构建步骤被改动，这条守卫的靶子没了"
+
+
+def test_every_service_survives_a_docker_daemon_restart():
+    """🔴 四个服务都必须带 `restart: unless-stopped`。
+
+    2026-10-29 实测：Docker Desktop 的引擎重启了一次，四个容器全部变成
+    `Exited (255)` 躺在那里 —— 镜像在、数据卷在、命令照抄 README 也起得来，
+    但 8080 上什么都没有，而**这是你要拿去演示的那一刻**。
+    更难受的是它长得像"我昨天明明跑起来了"：容器列表里名字还在，只是状态是 Exited。
+
+    为什么是 `unless-stopped` 而不是 `always`：这套栈是真会被手动 `down`/`stop` 的
+    （换 .env、清库重灌），`always` 会在下次引擎启动时把它强行拉回来，
+    于是"我故意停掉的"变成"它自己活了"，那种时候人只会怀疑自己按错了按钮。
+    """
+    services = _compose()["services"]
+    assert set(services) == {"mysql", "redis", "api", "web"}, sorted(services)
+    for name, svc in services.items():
+        assert svc.get("restart") == "unless-stopped", (
+            f"{name} 没有 restart 策略：引擎一重启它就留在 Exited 状态，演示现场会直接空掉"
+        )
+
+
+def test_published_host_ports_are_overridable():
+    """宿主端口必须能覆盖（默认值保持 8080 / 8000，别让人改习惯）。
+
+    2026-10-29 实测：这台机器上另有 node 与 python 开发服务占了 8080 / 8000，
+    而 Windows 上"更精确的监听"（127.0.0.1:8000）会抢走同端口 0.0.0.0:8000 的连接 ——
+    结果 `docker port` 显示绑定成功、容器全 healthy、`curl` 拿到的却是**别的应用**的
+    404（响应头里 X-Powered-By: Express 与 Server: WSGIServer，一眼就不是 FastAPI）。
+    写死端口时这条故障只有一个修法：去关别人的进程。换成可覆盖，演示栈就能避让，
+    而默认值不动 —— README 里那串 8080 还是对的。
+    """
+    services = _compose()["services"]
+    web_ports = services["web"]["ports"]
+    api_ports = services["api"]["ports"]
+    assert any("${WEB_PORT:-8080}:80" in str(p) for p in web_ports), web_ports
+    assert any("${API_PORT:-8000}:8000" in str(p) for p in api_ports), api_ports

@@ -143,6 +143,23 @@ curl http://127.0.0.1:8000/api/health            # 前端：http://127.0.0.1:808
 再映射一次只是多一个"两个 3306 谁是谁"的坑，而在公司电脑上把数据库端口暴露到内网
 是一条真实的攻击面。
 
+端口被本机其它开发服务占用时可以挪开，默认值不变：
+
+```bash
+WEB_PORT=18080 API_PORT=18000 docker compose --env-file .env -f deploy/docker-compose.app.yml up -d
+```
+
+这条不是假想的坑（2026-10-29 实测）：本机另有 node 与 python 服务占了 8080 / 8000，
+而 Windows 上更精确的监听（`127.0.0.1:8000`）会抢走同端口 `0.0.0.0:8000` 的连接。
+最阴的地方在于**所有健康信号都是绿的**：`docker port` 显示绑定成功、四个容器全
+healthy、compose 退出码 0，只有 `curl` 拿回来的 404 里露出 `X-Powered-By: Express`
+和 `Server: WSGIServer` —— 那一眼就不是 FastAPI。看到这种响应先怀疑端口，不要怀疑应用。
+
+顺带一条量具上的坑：这台机器有系统 HTTP 代理，`httpx` 会读 `HTTP_PROXY` 把
+`127.0.0.1` 的请求也送进代理（于是自检验证脚本拿到空响应，而 `curl` 是好的）。
+验证本机服务时要用 `httpx.Client(trust_env=False)`，或者直接用 curl。
+上游那几次 embedding / 重排的读超时走的也是这层代理。
+
 ### 用 prod 环境跑之前必须做的一件事
 
 compose 里 api 的 `APP_ENV=prod`。而 prod 时应用**拒绝带着公开的 JWT_SECRET 启动**。

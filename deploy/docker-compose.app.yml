@@ -13,6 +13,12 @@ name: enterprise-kb-app
 services:
   mysql:
     image: mysql:8.0.36
+    # 🔴 四个服务都要带这条（守卫：test_every_service_survives_a_docker_daemon_restart）。
+    # 2026-10-29 实测：Docker 引擎重启后这四个全部躺在 `Exited (255)`，镜像和数据卷都没丢，
+    # 8080 却什么都没有 —— 而容器列表里名字还在，看起来就像"我昨天明明跑起来了"。
+    # 选 `unless-stopped` 不选 `always`：这套栈会被有意 `stop`/`down`（换 .env、清库重灌），
+    # `always` 会在下次引擎启动时把它强拉回来，"我故意停的"就变成"它自己活的"。
+    restart: unless-stopped
     # 容器化 MySQL 不带本机的 ngram 配置也不影响：`WITH PARSER ngram` 是建索引时指定的，
     # ngram_token_size 默认就是 2，与提词侧"单字全滤"的口径一致。
     command:
@@ -44,6 +50,7 @@ services:
 
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
     volumes:
       - redis-data:/data
     healthcheck:
@@ -57,6 +64,7 @@ services:
       context: ..                       # 上下文是仓库根，见 deploy/Dockerfile 顶部
       dockerfile: deploy/Dockerfile
     image: enterprise-kb-api:dev
+    restart: unless-stopped
     # 秘密只在这一步进来，且**不进镜像层**（.dockerignore 已把 .env 挡在构建上下文外）。
     env_file:
       - ../.env
@@ -81,7 +89,9 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "8000:8000"
+      # 宿主端口可覆盖，默认值就是原来的 8000（见 tests/test_deploy_compose.py 的说明：
+      # 端口被本机其它开发服务占用时，容器照样 healthy、curl 拿到的却是别人的 404）。
+      - "${API_PORT:-8000}:8000"
     healthcheck:
       # 🔴 判 `code == 0`，不是判 HTTP 200：项目约定 /api/health 恒返回 200，
       # MySQL/Milvus/Redis 挂了也在 body 的 code 里报错（见 app/api/health.py）。
@@ -101,8 +111,9 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.web
     image: enterprise-kb-web:dev
+    restart: unless-stopped
     ports:
-      - "8080:80"
+      - "${WEB_PORT:-8080}:80"
     depends_on:
       - api
 
