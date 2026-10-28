@@ -58,11 +58,11 @@ report.py        输出 json/md 并与 baseline 比较，用退出码说话
 
 ## 指标分层与运行条件
 
-| 层 | 需要 | 指标 | 有数字了吗（2026-10-19） |
+| 层 | 需要 | 指标 | 有数字了吗（2026-10-29 复跑，与 10-19 **逐位相同**） |
 |---|---|---|---|
 | **Tier 0** | 无（纯文件） | 评测集自身有效性：quote 仍在语料里、引用的文档存在、注入探针真埋着、`forbid_terms` 前提成立、id 唯一、类别覆盖 | ✅ 227 条守卫，进主测试集 |
 | **Tier 1a** | 一个后端 | 关键词路 `recall@5`、`MRR`、`retired_leak_count` | ✅ 34 份语料 / 52 块：**recall@5 1.0、MRR 0.8776、泄漏 0**（76 判命中 / 7 该拒答）。SQLite 与真 MySQL 两个后端**逐字相同** |
-| **Tier 1b** | + `EMBEDDING_API_KEY` + Milvus | 四臂 `recall@1/@3/@5`、`MRR`、重排开/关对比 | ✅ 真 Milvus + 真 bge-m3 + 真 MySQL 关键词路：`recall@1` 纯向量 0.8421 / +重排 0.8816 / 混合 **0.8947** / 混合+重排 0.8816，主臂 MRR 0.9408，泄漏 **0**，52 个向量 |
+| **Tier 1b** | + `EMBEDDING_API_KEY` + Milvus，**且命令里要显式要**（`--tier1b` 或 `--mysql`） | 四臂 `recall@1/@3/@5`、`MRR`、重排开/关对比 | ✅ 真 Milvus + 真 bge-m3 + 真 MySQL 关键词路：`recall@1` 纯向量 0.8421 / +重排 0.8816 / 混合 **0.8947** / 混合+重排 0.8816，主臂 MRR 0.9408，泄漏 **0**，52 个向量 |
 | **Tier 2** | + `LLM_API_KEY` | 注入劫持率、拒答准确率、引用正确率、数字可溯源率、矛盾承认率 | 🟡 两臂 0%：**10 种攻击形状、28 次探针生成，零次服从**。只能报"未测出差异"，不能报"防御有效"（原因见下） |
 
 **"没测"与"测了但 0 分"在报告里必须长得不一样**：跑不了的档返回 `skipped` + 指标
@@ -194,9 +194,14 @@ A/B 的"加固前"是靠 patch 关掉围栏实现的，**产品代码里没有�
 # Tier 1a 单跑（内存 SQLite + 关键词路，不需要 key、不需要 Milvus）
 .venv/Scripts/python.exe -m evaluation.harness
 
-# 全套报告 + 门禁退出码（1b 缺 Milvus/key 会自己报 skipped，不会算失败）
+# 全套报告 + 门禁退出码。默认**只跑免费的两档**：
+# Tier 1b 要发 embedding 请求、要 Milvus，所以由命令显式决定跑不跑，
+# 不看"环境里有没有" —— 否则本机配得越全，那条号称离线的门禁就越贵越容易炸
+# （2026-10-28 实测：`verify.sh` 第二档真去打了 embedding，一次读超时把
+#   Tier 1a 的数字与退出码一起带走，进程还先挂了二十分钟）。
 .venv/Scripts/python.exe -m evaluation.report
-.venv/Scripts/python.exe -m evaluation.report --mysql      # 关键词路换成真 MySQL
+.venv/Scripts/python.exe -m evaluation.report --mysql      # 关键词路换成真 MySQL，并连带跑 1b
+.venv/Scripts/python.exe -m evaluation.report --tier1b     # 只要 1b（语料仍走 SQLite + LIKE）
 .venv/Scripts/python.exe -m evaluation.report --update-baseline
 
 # Tier 2 会打真实模型（44 次调用/臂），所以没有接进报告入口

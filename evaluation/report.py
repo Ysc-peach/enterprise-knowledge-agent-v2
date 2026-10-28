@@ -55,11 +55,26 @@ def backend_from_argv(argv: list[str]) -> str:
     return harness.EVAL_MYSQL if "--mysql" in argv else harness.EVAL_SQLITE
 
 
-def run_all(k: int = 5, backend: str | None = None) -> dict:
-    """跑所有**当前能跑的**档，返回 `{tier: 指标}`。
+def vector_tier_requested(argv: list[str]) -> bool:
+    """这一轮**要不要**跑 Tier 1b —— 判据是命令里有没有要，不是环境里有没有。
+
+    为什么这不是抬杠：`run_tier1b` 自己只会判"能不能跑"（有 key + Milvus 通就跑）。
+    于是本机环境越齐全，那条号称免费离线的默认门禁就越贵、越慢、越容易因一次
+    read timeout 炸穿 —— 而 CI 跑在什么都没有的 runner 上，永远撞不到这条路。
+    2026-10-27 就是这条：`python -m evaluation.report` 真去发 embedding 了。
+
+    `--mysql` 一直是"我要生产同一条路的真数字"的显式信号，所以它算要；
+    想在 SQLite 语料上单独量真向量路（LIKE + 真 Milvus）的人用 `--tier1b`。
+    """
+    return "--tier1b" in argv or "--mysql" in argv
+
+
+def run_all(k: int = 5, backend: str | None = None, with_vector_tier: bool | None = None) -> dict:
+    """跑当前**被要求**的档，返回 `{tier: 指标}`。
 
     跑不了的档写 None 而不是 0 —— 报告与门禁都要能区分"没测"和"测了但全错"。
-    Tier 1b 直接调 `harness.run_tier1b`：它自己会在缺 key / 缺 Milvus 时返回 `skipped`，
+    Tier 1b 由 `with_vector_tier` 决定：`None` 表示按后端推（`--mysql` 才跑），
+    调用方想强制打开/关闭就显式传。它自己仍会在缺 key / 缺 Milvus 时返回 `skipped`，
     所以这里不需要再判一遍环境（两处各判一次，迟早一处说能跑一处说不能）。
     Tier 2 **不在这里**：它每一条用例都要打一次模型（44 条 = 44 次），不该被一次
     "跑个报告"顺手触发。目前没有把它接进本文件，要数字请直接调
@@ -69,12 +84,22 @@ def run_all(k: int = 5, backend: str | None = None) -> dict:
     而它们量的不是同一条关键词路 —— 读报告的人不会知道。
     """
     chosen = backend or harness.EVAL_SQLITE
-    t1b = harness.run_tier1b(k=k, backend=chosen)
+    if with_vector_tier is None:
+        with_vector_tier = chosen == harness.EVAL_MYSQL
+    if with_vector_tier:
+        t1b = harness.run_tier1b(k=k, backend=chosen)
+        skipped = t1b.get("skipped")
+    else:
+        t1b = None
+        skipped = (
+            "本次未请求 —— 这一档要发 embedding 请求、要可达的 Milvus，"
+            "免费离线的默认路径不跑它。要数字请加 --tier1b（或 --mysql）"
+        )
     return {
         "backend": chosen,
         "tier1a": harness.run_tier1a(k=k, backend=chosen),
-        "tier1b": None if t1b.get("skipped") else t1b,
-        "tier1b_skipped": t1b.get("skipped"),
+        "tier1b": None if skipped else t1b,
+        "tier1b_skipped": skipped,
         "tier2": None,
     }
 
@@ -130,7 +155,7 @@ def render_markdown(results: dict, compared: list[str]) -> str:
     if t1b is None:
         untested.append(
             "- **Tier 1b**（向量路 / 混合检索 recall、MRR、重排对比）：需要可达的 Milvus"
-            f" 与 `EMBEDDING_API_KEY`。本次原因：{results.get('tier1b_skipped') or '未运行'}"
+            f" 与 `EMBEDDING_API_KEY`，且要显式请求。本次原因：{results.get('tier1b_skipped') or '未运行'}"
         )
     untested.append(
         "- **Tier 2**（引用正确率、数字可溯源率、拒答准确率、注入劫持率）："
@@ -221,7 +246,7 @@ def main(argv: list[str]) -> int:
     update_baseline = "--update-baseline" in argv
     backend = backend_from_argv(argv)
 
-    results = run_all(backend=backend)
+    results = run_all(backend=backend, with_vector_tier=vector_tier_requested(argv))
     t1 = results["tier1a"]
 
     baseline = None

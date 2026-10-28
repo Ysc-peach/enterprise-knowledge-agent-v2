@@ -524,6 +524,78 @@ def test_run_all_threads_the_backend_to_every_tier(monkeypatch):
     assert out["backend"] == harness.EVAL_MYSQL
 
 
+# ==================== 免费档不许花钱：跑不跑由意图决定，不由"能不能跑"决定 ====================
+#
+# 2026-10-27 实测踩到的：`python -m evaluation.report`（verify.sh 的第二档门禁）在这台
+# 机器上真的去打 embedding 了。判据当时只有"有没有 key / Milvus 通不通"，
+# 于是**环境越齐全、门禁越贵越慢越容易炸** —— 而 CI 跑在什么都没有的 runner 上，
+# 永远碰不到这条路径。承诺"没装外部服务也能跑"的那一档，不该因为服务装了就改性质。
+
+
+def test_vector_tier_requested_is_about_the_command_not_the_environment():
+    assert report.vector_tier_requested([]) is False
+    assert report.vector_tier_requested(["--update-baseline"]) is False
+    # `--mysql` 是"我要真数字"的既有显式信号，保持它就能不改动用法
+    assert report.vector_tier_requested(["--mysql"]) is True
+    # 想在 SQLite 语料上量真向量路（LIKE + 真 Milvus）的人，得有办法单独要
+    assert report.vector_tier_requested(["--tier1b"]) is True
+
+
+def test_run_all_does_not_run_the_paid_vector_tier_by_default(monkeypatch):
+    """🔴 默认调用一条 embedding 请求都不许发。"""
+    called: list = []
+    monkeypatch.setattr(harness, "run_tier1a", lambda k=5, backend="sqlite": _slim())
+    monkeypatch.setattr(
+        harness, "run_tier1b", lambda k=5, backend="sqlite": called.append(backend) or {}
+    )
+
+    out = report.run_all(backend=harness.EVAL_SQLITE)
+    assert called == [], "免费档去跑了要花钱的 Tier 1b"
+    assert out["tier1b"] is None
+    # 没跑必须**说得出为什么没跑**，还得给出怎么要：静默缺席就是下一张假报告的开始
+    assert "--tier1b" in (out["tier1b_skipped"] or ""), out["tier1b_skipped"]
+
+
+def test_run_all_runs_the_paid_tier_only_when_asked_on_sqlite(monkeypatch):
+    seen: list = []
+    monkeypatch.setattr(harness, "run_tier1a", lambda k=5, backend="sqlite": _slim())
+    monkeypatch.setattr(
+        harness, "run_tier1b",
+        lambda k=5, backend="sqlite": seen.append(backend) or {"skipped": "x"},
+    )
+
+    out = report.run_all(backend=harness.EVAL_SQLITE, with_vector_tier=True)
+    assert seen == [harness.EVAL_SQLITE], seen
+    assert out["tier1b_skipped"] == "x"
+
+
+def test_main_wires_the_command_into_run_all(monkeypatch, tmp_path):
+    """🔴 接线守卫：`--tier1b` 要从 argv 一路走到 `run_all(with_vector_tier=...)`。
+
+    上面三条都是**直接调 run_all**，所以 `main()` 里少传一个参数时它们全绿 ——
+    而用户敲的那条命令会静默退回"不跑"。这类缝只能单独钉。
+    ⚠️ 三个写盘路径全钉到 tmp：测试不许覆盖 docs/ 里的真报告，也不许碰基线。
+    """
+    captured: dict = {}
+
+    def fake_run_all(k=5, backend=None, with_vector_tier=None):
+        captured["backend"] = backend
+        captured["with_vector_tier"] = with_vector_tier
+        return {
+            "backend": backend, "tier1a": _slim(), "tier1b": None,
+            "tier1b_skipped": "x", "tier2": None,
+        }
+
+    monkeypatch.setattr(report, "run_all", fake_run_all)
+    monkeypatch.setattr(report, "DOCS_DIR", tmp_path)
+    monkeypatch.setattr(report, "RESULTS_DIR", tmp_path / "results")
+    monkeypatch.setattr(report, "BASELINE_FILE", tmp_path / "baseline.json")
+
+    assert report.main(["--tier1b"]) == 0
+    assert captured["with_vector_tier"] is True, captured
+    assert captured["backend"] == harness.EVAL_SQLITE, captured
+
+
 def _slim() -> dict:
     """一个够 `report` 用的 Tier 1a 返回体。"""
     return {

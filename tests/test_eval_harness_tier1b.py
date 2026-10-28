@@ -146,6 +146,35 @@ def test_run_tier1b_skips_when_milvus_is_unreachable(monkeypatch):
     assert "Milvus" in out["skipped"] or "向量" in out["skipped"]
 
 
+def test_run_tier1b_skips_when_the_upstream_fails_mid_measurement(monkeypatch):
+    """🔴 上游在**写完向量之后**失败，也必须是 skipped，而不是把异常抛穿整份报告。
+
+    2026-10-27 实测：这台机器 key 在、Milvus 通，于是 `python -m evaluation.report`
+    （本该是免费、离线、不花钱的那一档门禁）真的去跑了 Tier 1b；跑到一半 embedding
+    读超时，异常从测量循环里直接抛穿 —— Tier 1a 的数字、报告文件、门禁退出码
+    全被它一起带走，而进程在这之前已经白挂了二十分钟。
+
+    两件事各自成立才叫门禁：跑不跑由**意图**决定（见 report 的用例），
+    跑砸了由**本档**承担 —— 一个外部依赖抖动不该让另一档的结论也变成没有结论。
+    """
+    from app.core.exceptions import AppException
+    from app.core.response import ErrorCode
+
+    def _timeout(*args, **kwargs):
+        raise AppException(ErrorCode.EMBEDDING_ERROR, "向量服务请求超时，请稍后重试")
+
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    # 写入这一步假装成功：本用例要测的是"测量中途"炸，不是准备阶段炸
+    # （准备阶段炸的那条上面已经守着）。
+    monkeypatch.setattr(harness, "embed_corpus", lambda factory: 24)
+    monkeypatch.setattr(harness, "_retrieve_real", _timeout)
+
+    out = harness.run_tier1b(backend=harness.EVAL_SQLITE)
+    assert out["skipped"], out
+    assert "超时" in out["skipped"] or "失败" in out["skipped"], out["skipped"]
+    assert out["recall_at_k"] is None and out["arms"] == {}, out
+
+
 def test_retrieval_also_runs_against_the_eval_collection(monkeypatch):
     """🔴 隔离必须覆盖**读路径**，不只是写。
 

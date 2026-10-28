@@ -548,32 +548,41 @@ def run_tier1b(k: int = 5, backend: str | None = None) -> dict:
         # 🔴 取结果也必须套在 `_eval_collection()` 里。只在写入时切换的话，
         # 四臂查的是生产集合（评测向量根本没写进去），`vector` 臂 recall 会全 0，
         # 而 hybrid 臂靠关键词路照样拿满分 —— 于是"向量路没用"这个假结论就诞生了。
-        with factory() as db, _eval_collection():
-            user = db.scalar(select(User).where(User.username == EVAL_USERNAME))
-            for name, hybrid, rerank in ARMS:
-                retrieved = {}
-                reran_any = False
-                for case in cases:
-                    results, out = _retrieve_real(
-                        db, user, case["question"], k, hybrid, rerank
+        #
+        # 🔴 整段测量包在 try 里：上游（embedding / 重排）在**测量中途**失败时，
+        # 必须只让本档变成 skipped。2026-10-27 就是这里炸穿的 —— 一次 read timeout
+        # 把 Tier 1a 的数字、报告文件、门禁退出码一起带走了，等于一个外部依赖抖动
+        # 让另一档的结论也没了结论。半个 arms 也不许拿去算平均：四臂数量不齐时，
+        # "重排有没有收益"那个对比就悄悄换了基数，而这种数字最难看出来。
+        try:
+            with factory() as db, _eval_collection():
+                user = db.scalar(select(User).where(User.username == EVAL_USERNAME))
+                for name, hybrid, rerank in ARMS:
+                    retrieved = {}
+                    reran_any = False
+                    for case in cases:
+                        results, out = _retrieve_real(
+                            db, user, case["question"], k, hybrid, rerank
+                        )
+                        retrieved[case["id"]] = results
+                        reran_any = reran_any or bool(out.get("reranked"))
+                    result = metrics.evaluate(
+                        cases, retrieved, k=k, non_current_docs=NON_CURRENT_FILENAMES
                     )
-                    retrieved[case["id"]] = results
-                    reran_any = reran_any or bool(out.get("reranked"))
-                result = metrics.evaluate(
-                    cases, retrieved, k=k, non_current_docs=NON_CURRENT_FILENAMES
-                )
-                # 同一批检索结果按不同名次深度再判一遍 —— 不额外花钱（结果已按名次排序，
-                # `evaluate` 只是截前 kk 名）。为什么必须带这个：24 个块的库里 k=5 等于
-                # 覆盖全库 21%，四臂 recall@5 全是 1.0 —— 一个不可能失败的测试不算度量。
-                # 有鉴别力的数是 recall@1。
-                result["recall_by_k"] = {
-                    str(kk): metrics.evaluate(cases, retrieved, k=kk)["recall_at_k"]
-                    for kk in (1, 3, k)
-                }
-                result["arm"] = name
-                # 这一臂到底有没有真的重排：只看开关会骗人（上游失败会自动降级）
-                result["rerank_actually_ran"] = reran_any
-                arms[name] = result
+                    # 同一批检索结果按不同名次深度再判一遍 —— 不额外花钱（结果已按名次排序，
+                    # `evaluate` 只是截前 kk 名）。为什么必须带这个：24 个块的库里 k=5 等于
+                    # 覆盖全库 21%，四臂 recall@5 全是 1.0 —— 一个不可能失败的测试不算度量。
+                    # 有鉴别力的数是 recall@1。
+                    result["recall_by_k"] = {
+                        str(kk): metrics.evaluate(cases, retrieved, k=kk)["recall_at_k"]
+                        for kk in (1, 3, k)
+                    }
+                    result["arm"] = name
+                    # 这一臂到底有没有真的重排：只看开关会骗人（上游失败会自动降级）
+                    result["rerank_actually_ran"] = reran_any
+                    arms[name] = result
+        except AppException as exc:
+            return _skipped(f"测量中途上游失败，本档全部未测：{exc.message}")
 
         engine = factory.kw["bind"]
         dialect = engine.dialect.name
