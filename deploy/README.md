@@ -239,6 +239,12 @@ compose 建的 `enterprise_kb` 是**应用**的库；评测走 `EVAL_MYSQL_DATAB
   所以「探测失败」必须和「本方言没有第二条召回路」分成两个值 —— 混成一个时界面写的是
   「本环境没有第二条召回路」，听起来像开发环境的正常限制，而事实是线上关键词路挂了。
   验完按迁移原样 DDL 装回（`CREATE FULLTEXT INDEX ... WITH PARSER ngram`），复测 `ok`。
+- **几个小时后复发了一次，这次是自检先叫的**：门控用例直接给出
+  `not_usable —— 3 个探针词召回 2 行，FULLTEXT 路一条都不回 … OPTIMIZE TABLE document_chunks`，
+  照这句做完 42 条门控全绿。触发顺序还没锁定（第一个嫌疑是 alembic 往返，
+  已用实验排除：单独跑完 `test_migrations` 的 downgrade/upgrade，索引照样召回）。
+  "会复发"和"复发时被守卫发现、且它给的处置是对的"这两件事同时成立，
+  比一条从没用上的检查值钱。
 - 测量口径也错过一次：用 `iter_bytes(65536)` 量 SSE，8.4KB 的流被攒成 1 个块，
   看起来像 nginx 在缓冲；换成网络层分块后是 128 块跨 1.94s 到达。**先怀疑量具再怀疑被测物。**
 
