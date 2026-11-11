@@ -344,7 +344,7 @@ def test_compare_prefixes_the_suite_name(sample_results_two_suites, sample_basel
     """不带套件名的退步文案在多套件下无法定位 —— "tier1a.recall@1 退步"
     是哪一个套件的？没人知道。"""
     problems = report.compare_with_baseline(
-        sample_results_two_suites(recall=0.80),
+        report.slim_results(sample_results_two_suites(recall=0.80)),
         sample_baseline(recall=0.90),
     )
     assert any(p.startswith("policy.tier1a.") for p in problems)
@@ -354,7 +354,7 @@ def test_compare_prefixes_the_suite_name(sample_results_two_suites, sample_basel
 def test_none_tier_never_counts_as_regression(sample_results_two_suites, sample_baseline):
     """未测 ≠ 测了但全错。沿用现有 None 口径，只是多套一层。"""
     problems = report.compare_with_baseline(
-        sample_results_two_suites(tier1b=None), sample_baseline(),
+        report.slim_results(sample_results_two_suites(tier1b=None)), sample_baseline(),
     )
     assert not any("tier1b" in p for p in problems)
 
@@ -363,7 +363,63 @@ def test_default_sample_results_are_not_a_regression(sample_results_two_suites, 
     """夹具的默认值必须能"默认对默认比不出问题"。
     这条是给上面两条用例的地基：如果两份夹具的数字漂了，"没退步"这句话就再也
     不构成证据 —— 而它正是门禁 0 号退出码的那个形状。"""
-    assert report.compare_with_baseline(sample_results_two_suites(), sample_baseline()) == []
+    assert report.compare_with_baseline(
+        report.slim_results(sample_results_two_suites()), sample_baseline()
+    ) == []
+
+
+def test_metrics_evaluate_emits_no_recall_at_1():
+    """🔴 生产者事实：`metrics.evaluate` **不发** `recall_at_1` 这个键。
+
+    为什么要把一句"不存在"写成用例：Task 5 的退步循环里那句
+    `for key in (…, "recall_at_1", …)` 能不能工作，全看比较的两侧拿没拿到这个键。
+    生产侧只有 `recall_by_k`（`harness.run_tier1b` 逐 k 调 `evaluate` 之后挂上去的），
+    `recall_at_1` 是 `slim_results` 从 `recall_by_k["1"]` **造**出来的。
+    这个事实一旦反过来（哪天 metrics 自己发 @1 了），本条会红，
+    而它红的时候正是"比较两侧形状要重新对齐"的时候 —— 那才是它守的东西。
+    """
+    from evaluation import metrics
+
+    assert "recall_at_1" not in metrics.evaluate([], {}, k=5)
+
+
+def test_recall_at_1_only_reaches_the_baseline_through_slim_results(
+    sample_results_two_suites
+):
+    """`recall_at_1` 的**唯一**生产者就是 `slim_results`，值来自 `recall_by_k["1"]`。
+
+    这条把上面那条事实和它下面的取数路径接起来：如果 slim 不做了这件事，
+    退步循环里那个键就两侧都是 None，整个 @1 维度当场失效（而没人会红 ——
+    除非有人像下面 `test_main_catches_a_rerank_recall_at_1_regression` 那样
+    从 CLI 那头打一遍）。
+    """
+    results = sample_results_two_suites()
+    slim = report.slim_results(results)
+    arm = results["suites"]["policy"]["tier1b"]["arms"]["hybrid+rerank"]
+    assert slim["suites"]["policy"]["tier1b"]["recall_at_1"] == arm["recall_by_k"]["1"]
+    # 未瘦身的形状里**没有**这个键 —— 这正是"拿 results 去比"会死掉的原因
+    assert "recall_at_1" not in results["suites"]["policy"]["tier1b"]
+
+
+def test_main_catches_a_rerank_recall_at_1_regression(
+    monkeypatch, tmp_path, sample_results_two_suites, sample_baseline, capsys
+):
+    """🔴 "重排把第一名弄丢了"必须让 CLI 退到 2 —— 而不是零信号。
+
+    为什么形状要改 `recall_by_k` 而不是改某个顶层数：`hybrid+rerank` 臂的 @1 是
+    `recall_by_k["1"]`，`recall@5` 与 MRR 都不动。也就是说**只有** @1 这一维有鉴别力
+    （`harness.py` 在 `recall_by_k` 上方那段注释写的就是这件事），
+    一旦比较读的是没被 slim 过的结果，这个维度就是死的，而整条退步门禁看上去仍然在工作。
+    实测：改之前 `main` 传的是未 slim 的 `results`，本条 rc=0、差异清单为空。
+    """
+    results = sample_results_two_suites()
+    for tiers in results["suites"].values():
+        tiers["tier1b"]["arms"]["hybrid+rerank"]["recall_by_k"]["1"] = 0.55
+
+    stub_main_run(monkeypatch, tmp_path, results, sample_baseline())
+    assert report.main(["--tier1b"]) == 2, capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert "policy.tier1b.recall_at_1 退步" in printed, printed
 
 
 def test_a_suite_missing_from_the_baseline_is_named_not_silently_ignored(
@@ -373,7 +429,9 @@ def test_a_suite_missing_from_the_baseline_is_named_not_silently_ignored(
     静默跳过 = "报告里没有这一行"，而读者会把它当成"这一套没问题"。"""
     baseline = sample_baseline()
     del baseline["suites"]["manufacturing"]
-    problems = report.compare_with_baseline(sample_results_two_suites(), baseline)
+    problems = report.compare_with_baseline(
+        report.slim_results(sample_results_two_suites()), baseline
+    )
     assert any("manufacturing" in p for p in problems)
     # 而它不能同时被算成退步：没有基线就没有"退步"这个判断的根据
     assert not any("退步" in p for p in problems)
@@ -389,6 +447,19 @@ def test_baseline_round_trips_through_the_file(sample_results_two_suites, tmp_pa
     assert report.load_baseline(p) == slim
 
 
+def test_the_baseline_fixture_is_the_shape_the_producer_writes(
+    sample_results_two_suites, sample_baseline
+):
+    """`sample_baseline()` 必须逐字等于 `slim_results(同形状结果)`。
+
+    为什么单独一条：`evaluation/baseline.json` 是 `slim_results` 写的，
+    而退步用例吃的是夹具写的。两份各写各的，"比不出退步"量的就只是夹具自己的
+    一致性 —— 夹具多写一个键、少写一个键，比较两侧都会跟着错，而且错得很好看。
+    """
+    assert report.slim_results(sample_results_two_suites())["suites"] == \
+        sample_baseline()["suites"]
+
+
 # ==================== 逐套件门禁与 --suite（Task 6） ====================
 #
 # 门禁段被抽成 `report.evaluate_gate(results, problems)`，这里的用例**直接调它**：
@@ -397,8 +468,37 @@ def test_baseline_round_trips_through_the_file(sample_results_two_suites, tmp_pa
 
 
 def gate_exit(results: dict, baseline=None) -> int:
-    """按给定的结果（和可选基线）算一次退出码。"""
-    return report.evaluate_gate(results, report.compare_with_baseline(results, baseline))
+    """按给定的结果（和可选基线）算一次退出码。
+
+    ⚠️ 比较的是 `slim_results(results)` 而不是 `results` —— 这不是风格选择：
+    `main()` 递给 `compare_with_baseline` 的就是瘦身后的那份（生产者只在
+    `recall_by_k` 里给 @1/@3/@5，`recall_at_1` 这个键由 `slim_results` 造出来）。
+    这里跟着生产走同一个形状，否则本文件的门禁用例量的是一条 CLI 上不存在的路径
+    —— Task 5 的退步循环就是这样在生产里死掉而 1540 条用例全绿的。
+    """
+    return report.evaluate_gate(
+        results, report.compare_with_baseline(report.slim_results(results), baseline)
+    )
+
+
+def stub_main_run(monkeypatch, tmp_path, results: dict, baseline: dict | None):
+    """把 `main()` 接上假结果与 tmp 路径，返回基线文件路径。
+
+    为什么要跑 `main()` 而不只调门禁函数：`main` 是**唯一**把"结果形状"和
+    "基线形状"接到一起的地方。只调 `compare_with_baseline` 的用例可以各自挑一份
+    对得上的假数据，于是"CLI 上传错了对象"这一类错没有观测点 —— 实测就是这一条。
+    ⚠️ 三个写盘路径全钉到 tmp：不许覆盖 docs/、results/、evaluation/baseline.json。
+    """
+    monkeypatch.setattr(report, "run_all", lambda **kw: results)
+    monkeypatch.setattr(report, "DOCS_DIR", tmp_path / "docs")
+    monkeypatch.setattr(report, "RESULTS_DIR", tmp_path / "results")
+    baseline_file = tmp_path / "baseline.json"
+    if baseline is not None:
+        baseline_file.write_text(
+            json.dumps(baseline, ensure_ascii=False), encoding="utf-8"
+        )
+    monkeypatch.setattr(report, "BASELINE_FILE", baseline_file)
+    return baseline_file
 
 
 def test_gate_fails_when_only_the_second_suite_leaks(sample_results_two_suites):
@@ -509,3 +609,43 @@ def test_suites_from_argv_treats_a_missing_value_as_unknown_suite():
     1 在本工具里专指"废止文档被召回"，一次拼写错误不该冒充硬门禁失败。"""
     with pytest.raises(report.UnknownSuite, match="可用套件"):
         report.suites_from_argv(["--suite"])
+
+
+def test_suites_from_argv_dedupes_repeated_names_and_keeps_the_order(monkeypatch):
+    """🔴 重复的名字只留一个，且留的是**第一次**出现的位置。
+
+    去重为什么归这一层管而不是 `run_all`：`--mysql` 下每个套件都是
+    "建库 + 灌语料 + 四臂真 embedding"，`--suite policy --suite policy` 在去重之前
+    是**两倍的 embedding 花费**，而 `run_all` 写的是按名字键控的 dict，
+    跑两遍只留一份结果 —— 于是 `requested_suites=["policy","policy"]` 与
+    `suites` 的一个键对不上，正是 `test_requested_suites_records_what_was_actually_run`
+    声称守着的那个不变量（它迄今只被喂过一个名字）。
+    """
+    monkeypatch.setitem(dataset.SUITES, "manufacturing", _stub_suite("manufacturing"))
+    assert report.suites_from_argv(["--suite", "policy", "--suite", "policy"]) == ("policy",)
+    assert report.suites_from_argv(
+        ["--suite", "manufacturing", "--suite", "policy", "--suite", "manufacturing"]
+    ) == ("manufacturing", "policy")
+
+
+def test_suites_from_argv_supports_the_equals_form(monkeypatch):
+    """`--suite=policy` 必须**要么被支持、要么被响亮地拒绝**，不许被忽略。
+
+    改之前它是被忽略的那种：`argv[i] == "--suite"` 认不出带等号的那一种写法，
+    循环直接跳过，返回 `None` —— 而 `None` 的含义是"跑全部注册套件"。
+    也就是说一个只想跑 policy 的人，因为写法的缘故跑了全部套件；
+    在 `--mysql` 下这是成倍的 embedding 花费，而且没有任何一句话提示过。
+    """
+    monkeypatch.setitem(dataset.SUITES, "manufacturing", _stub_suite("manufacturing"))
+    assert report.suites_from_argv(["--suite=policy"]) == ("policy",)
+    assert report.suites_from_argv(
+        ["--suite=policy", "--suite=manufacturing"]
+    ) == ("policy", "manufacturing")
+
+
+def test_the_equals_form_still_validates_and_still_rejects_an_empty_value(monkeypatch):
+    """带等号的写法共用同一套校验：空值与错名字都要当场报错（并列出可用套件）。"""
+    with pytest.raises(report.UnknownSuite, match="可用套件"):
+        report.suites_from_argv(["--suite="])
+    with pytest.raises(report.UnknownSuite, match="policy"):
+        report.suites_from_argv(["--suite=nope"])

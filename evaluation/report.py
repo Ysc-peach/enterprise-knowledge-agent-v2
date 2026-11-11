@@ -125,7 +125,7 @@ def backend_from_argv(argv: list[str]) -> str:
 
 
 def suites_from_argv(argv: list[str]) -> tuple[str, ...] | None:
-    """`--suite <name>` 可以重复；**没给就是 None = 全部注册套件**。
+    """`--suite <name>` / `--suite=<name>` 可以重复；**没给就是 None = 全部注册套件**。
 
     🔴 默认值的方向是这个任务的中心：默认 policy 会让 Task 9 注册进来的新套件
     在 CI 里一条用例都不跑、而且没有任何一条用例会红 —— 那正是整份计划要防的错。
@@ -133,21 +133,39 @@ def suites_from_argv(argv: list[str]) -> tuple[str, ...] | None:
 
     名字当场对着注册表校验：拼错在这里就是一句"可用套件有哪些"，
     而不是等第一套语料灌完、进到第二套时才抛异常（那时报告已经花掉了钱和时间）。
+
+    两件事必须在这里做掉，因为它们都是**花钱**的错：
+
+    * **等号写法**（`--suite=policy`）。改之前它被当成不相关的参数跳过，返回 `None`
+      —— 而 `None` 的含义是"跑全部"。一个只想跑一套的人因为写法而跑了所有套件，
+      在 `--mysql` 下就是成倍的 embedding 花费，且悄无声息。要么支持、要么响亮地拒绝，
+      不许忽略，这是本文件对"一个信号只有一个意思"的同一套纪律。
+    * **去重**（`--suite policy --suite policy`）。套件名重复会真的跑重复的：
+      `run_all` 的循环按名字逐个建库灌语料发请求，而结果写进按名字键控的 dict，
+      第二次把第一次盖掉 —— 付两次钱、拿一份数，还会让 `requested_suites`
+      与 `suites` 的键各说各话。保序去重（第一次出现的位置）。
     """
     names: list[str] = []
     i = 0
     while i < len(argv):
-        if argv[i] == "--suite":
-            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
-                # 报成 UnknownSuite 而不是 ValueError：未捕获的 ValueError 让进程
-                # 以 1 退出，而 1 在本工具里专指"废止文档被召回"。
-                raise UnknownSuite(
-                    f"--suite 后面要跟一个套件名；可用套件：{sorted(dataset.SUITES)}"
-                )
-            names.append(argv[i + 1])
-            i += 2
+        arg = argv[i]
+        if arg == "--suite":
+            following = "" if i + 1 >= len(argv) or argv[i + 1].startswith("--") else argv[i + 1]
+            value, i = following, i + 2
+        elif arg.startswith("--suite="):
+            value = arg[len("--suite="):]
+            i += 1
+        else:
+            i += 1
             continue
-        i += 1
+        if not value:
+            # 报成 UnknownSuite 而不是 ValueError：未捕获的 ValueError 让进程
+            # 以 1 退出，而 1 在本工具里专指"废止文档被召回"。
+            raise UnknownSuite(
+                f"--suite 后面要跟一个套件名；可用套件：{sorted(dataset.SUITES)}"
+            )
+        if value not in names:
+            names.append(value)
     if not names:
         return None
     for name in names:
@@ -200,6 +218,10 @@ def run_all(
     🔴 `backend` 要传给**每一档、每一套件**。只换一半的话，两档的数字会并排出现在
     同一张表上，而它们量的不是同一条关键词路 —— 读报告的人不会知道。
 
+    🔴 `suites` 里重复的名字**保序去重**后再跑：本函数同时产出 `requested_suites`
+    和 `suites` 两份清单，它们必须说的是同一批套件；而循环体每跑一次就是一次
+    建库 + 灌语料 + 四臂请求，重复一次就是重复一次花费（`--mysql` 下是真钱）。
+
     🔴 逐套件循环体里调的是 `harness.eval_database(backend, s)` 的**完整生命周期**
     （入口 + finally 各清一次残留），这就是套件间隔离：A 的语料不会进 B 的关键词路。
     把 `eval_database` 提到循环外面"省一次建库"会让 B 的 recall 因为多召回了 A 的
@@ -210,7 +232,13 @@ def run_all(
     chosen = backend or harness.EVAL_SQLITE
     if with_vector_tier is None:
         with_vector_tier = chosen == harness.EVAL_MYSQL
-    names = tuple(suites) if suites is not None else tuple(dataset.SUITES)
+    requested = tuple(suites) if suites is not None else tuple(dataset.SUITES)
+    # 🔴 保序去重，而且是在这里去、不是在 CLI 层去：`requested_suites` 与 `suites`
+    # 两个键都由本函数产出，"这两份清单说的是同一批套件"这条不变量必须在产出的
+    # 那一刻就成立。留着重复等于让 `requested_suites=["policy","policy"]`
+    # 对上一个键的 dict —— 而下面那个循环是**按名字逐个建库灌语料**的，
+    # 重复一次就是实打实多花一次 embedding 的钱。
+    names = tuple(dict.fromkeys(requested))
 
     per_suite: dict[str, dict] = {}
     for name in names:
@@ -570,6 +598,15 @@ def render_markdown(results: dict, compared: list[str]) -> str:
 def compare_with_baseline(results: dict, baseline: dict | None) -> list[str]:
     """返回差异说明列表；非空且含退步时由 main() 决定退出码。
 
+    🔴 调用方传进来的是 **`slim_results(results)`，不是 `results`**。
+    这不是一句提醒，是这段代码能不能失败的分界线：`metrics.evaluate` 不发
+    `recall_at_1`，那个键是 `slim_results` 从 `arms[主臂].recall_by_k["1"]` 提炼出来的。
+    拿未瘦身的事实结果来比，下面那个 `for key in (…, "recall_at_1", …)` 的每一轮都会
+    在 `current.get(key) is None` 上 continue —— 于是"重排把第一名弄丢了"这种回归
+    在这条唯一的自动化路径上是隐形的（实测 rc=0、差异清单为空，而 1540 条用例全绿，
+    因为夹具当时凭空给 tier1b 加了一个生产者根本不发的 `recall_at_1`）。
+    两侧形状必须同源：**基线是 slim 出来的，比较的也得是 slim 出来的。**
+
     文案一律以 `"<套件名>.<档>.<指标>"` 开头：不带套件名的"tier1a.recall@1 退步"
     在多套件下无法定位是哪一个套件的，而"哪个套件退步了"正是这句话唯一有用的部分。
 
@@ -594,7 +631,8 @@ def compare_with_baseline(results: dict, baseline: dict | None) -> list[str]:
             if current is None or base is None:
                 continue
             for key in ("recall_at_k", "recall_at_1", "mrr"):
-                # recall_at_1 只有 Tier 1b 有：`recall@5` 四臂全满分，能退步的只有 @1。
+                # recall_at_1 只有 Tier 1b 有（tier1a 那一格 slim 出来就是 None）：
+                # `recall@5` 四臂全满分，能退步的只有 @1。
                 # 少了它，"重排把第一名弄丢了"这种回归在门禁里是隐形的。
                 if current.get(key) is None or base.get(key) is None:
                     continue
@@ -705,7 +743,9 @@ def main(argv: list[str]) -> int:
         # 3 才是这里的真话：退步判定**没有结论**，别把它当成过了。
         print(f"  [X] {exc}")
         return 3
-    problems = compare_with_baseline(results, baseline)
+    # 🔴 与基线比的是**瘦身后的**结果，见 `compare_with_baseline` 的 docstring：
+    # 基线是 `slim_results` 写的，比较的另一侧必须是同一个形状，否则 @1 那一维恒为 None。
+    problems = compare_with_baseline(slim_results(results), baseline)
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     stamp = date.today().isoformat()

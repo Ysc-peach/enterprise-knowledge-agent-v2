@@ -297,6 +297,16 @@ def _sample_tier1a(name: str, recall: float, *, groups: bool = False) -> dict:
 
 
 def _sample_tier1b(name: str, recall: float, leak: int) -> dict:
+    """🔴 逐字照 `harness.run_tier1b` 的返回形状，**一个键都不许多**。
+
+    以前这里凭空多了一行 `"recall_at_1": …`。生产者不发这个键
+    （`metrics.evaluate` 的返回里没有它，`run_tier1b` 的 `out = dict(primary)`
+    因而只有 `recall_by_k`），它是 `report.slim_results` 从
+    `arms[主臂].recall_by_k["1"]` 提炼出来的**基线侧**产物。
+    放进"结果"夹具里，等于让 `compare_with_baseline` 那个 @1 循环在测试里走得通、
+    在生产里全是空转 —— 症状是"重排把第一名弄丢了"退到 0.55 而门禁仍返回 0，
+    且 1540 条用例全绿。夹具的唯一职责是**说实话**，包括"哪些键不存在"。
+    """
     arms = {}
     for i, arm in enumerate(("vector", "vector+rerank", "hybrid", "hybrid+rerank")):
         arms[arm] = {
@@ -310,7 +320,6 @@ def _sample_tier1b(name: str, recall: float, leak: int) -> dict:
     return {
         **arms["hybrid+rerank"],
         "suite": name, "skipped": None, "arms": arms,
-        "recall_at_1": arms["hybrid+rerank"]["recall_by_k"]["1"],
         "engine": {
             "backend": "mysql", "database": "enterprise_kb_eval",
             "vector_path": "real milvus", "keyword_path": "MySQL FULLTEXT ngram",
@@ -362,6 +371,10 @@ def sample_baseline():
     而那种红会被误读成实现坏了。
     slim 的键形状（只有 5 个指标键）是**故意**比结果窄的：
     `backend` / `tier1b_skipped` 这类运行说明不进基线。
+    ⚠️ `recall_at_1` 从 `recall_by_k["1"]` 取，不是从结果的顶层取 ——
+    结果的顶层**没有**那个键（见 `_sample_tier1b` 的说明），基线侧才有，
+    而"基线侧才有"正是 `report.slim_results` 的职责。它写错了由
+    `test_the_baseline_fixture_is_the_shape_the_producer_writes` 当场红。
     """
 
     def _make(*, recall: float = 0.9, tier1b=True, tier1b_leak: int = 0) -> dict:
@@ -377,7 +390,7 @@ def sample_baseline():
                 },
                 "tier1b": None if t1b is None else {
                     "recall_at_k": t1b["recall_at_k"], "mrr": t1b["mrr"],
-                    "recall_at_1": t1b["recall_at_1"],
+                    "recall_at_1": (t1b["arms"]["hybrid+rerank"]["recall_by_k"] or {}).get("1"),
                     "retired_leak_count": t1b["retired_leak_count"],
                     "samples": t1b["samples"],
                 },

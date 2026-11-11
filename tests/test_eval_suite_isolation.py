@@ -52,20 +52,92 @@ def monkeypatch_all_tiers(monkeypatch):
 # ==================== 1. 贯穿 ====================
 
 
-def test_run_all_defaults_to_every_registered_suite(monkeypatch_all_tiers):
+def _synthetic_second_suite(name: str = "synthetic_second") -> dataset.Suite:
+    """一份只挂进注册表**一个用例作用域**的第二套件。
+
+    为什么必须有它：注册表今天只有 `policy` 一个条目，于是
+    `set(seen) == set(dataset.SUITES)` 实际上是 `{"policy"} == {"policy"}` ——
+    一句对**任何**"跑了 policy"的实现都成立的断言。把 `names = suites or ("policy",)`
+    装回去（整份计划要防的那次回归）它照样绿。
+    这是本文件此前最贵的一处失效，修法是让断言有一个**非 policy 的对象**可指。
+
+    用 `monkeypatch.setitem` 而不是往 `dataset.SUITES` 里写死：遍历注册表的长期守卫
+    （集合名互不相同、时效文档真的在语料里…）不该被一个测试套件污染。
+    与 `tests/test_eval_suites.py::_stub_suite` 同形而**故意不 import 它**：
+    跨测试模块 import 会让那个文件被收集第二遍（`tests.test_eval_suites` 与
+    `test_eval_suites` 是两个模块对象），全量测试的计数就再也不是"跑了多少条"了。
+    """
+    return dataset.Suite(
+        name=name, corpus_dir=dataset.ROOT / "corpus",
+        cases_file=dataset.ROOT / "cases.jsonl",
+        milvus_collection=f"document_chunks_eval_{name}",
+        superseded_by={}, retired={}, required_categories=frozenset(),
+    )
+
+
+def test_run_all_defaults_to_every_registered_suite(monkeypatch, monkeypatch_all_tiers):
     """不给 --suite 就跑全部。默认值必须是"全部"而不是"policy" ——
-    后者会让新套件在 CI 里静默不跑，而这正是本计划要防的那类错。"""
+    后者会让新套件在 CI 里静默不跑，而这正是本计划要防的那类错。
+
+    🔴 本条今天才**第一次**有可能失败：注册表里只有一个套件时，
+    "跑了全部"与"只跑了 policy"是同一句话，所以这里显式挂进第二套件再判。
+    """
+    second = _synthetic_second_suite()
+    monkeypatch.setitem(dataset.SUITES, second.name, second)
+    # 前提条件自己也要断言：夹具失效（第二套件没挂上）时报错要说是夹具，不是实现
+    assert set(dataset.SUITES) - {"policy"}, "夹具没挂上第二套件，本条无从鉴别"
+
     seen = []
     monkeypatch_all_tiers(seen)
     report.run_all(backend=report.harness.EVAL_SQLITE)
     assert set(seen) == set(dataset.SUITES)
+    assert second.name in seen, "默认只跑了 policy —— 新套件在 CI 里一条用例都不会跑"
 
 
-def test_run_all_honours_explicit_suite_selection(monkeypatch_all_tiers):
+def test_run_all_honours_explicit_suite_selection(monkeypatch, monkeypatch_all_tiers):
+    """显式 `--suite policy` 就**只**跑 policy；同一条用例必须能区分"跑了被点名的"
+    与"跑了注册表第一个"，所以照样挂一份第二套件进来：注册表只有一套时，
+    `seen == ["policy"]` 对 `names = suites or ("policy",)` 这类坏实现同样成立。"""
+    second = _synthetic_second_suite()
+    monkeypatch.setitem(dataset.SUITES, second.name, second)
+
     seen = []
     monkeypatch_all_tiers(seen)
-    report.run_all(suites=("policy",), backend=report.harness.EVAL_SQLITE)
+    out = report.run_all(suites=("policy",), backend=report.harness.EVAL_SQLITE)
     assert seen == ["policy"]
+    assert second.name not in out["suites"], "被显式排除的套件还是跑了"
+    assert out["requested_suites"] == ["policy"]
+
+
+def test_a_suite_named_twice_runs_once(monkeypatch, monkeypatch_all_tiers):
+    """🔴 `--suite policy --suite policy` 只许跑一遍。
+
+    两遍在 SQLite 上只是慢一点，在 `--mysql` 下是**两倍的 embedding 花费**
+    （建库、灌语料、四臂各发一遍请求），而结果按名字键控，第二遍把第一遍盖掉 ——
+    付两次钱、拿一份数，报告上什么都看不出来。
+    `requested_suites` 与 `suites` 的键还必须同步（那条不变量此前只被喂过一个名字）。
+    """
+    seen = []
+    monkeypatch_all_tiers(seen)
+    argv_suites = report.suites_from_argv(["--suite", "policy", "--suite", "policy"])
+    out = report.run_all(suites=argv_suites, backend=report.harness.EVAL_SQLITE)
+    assert seen == ["policy"], f"同一套件跑了 {len(seen)} 次（花钱也是这么多次）"
+    assert out["requested_suites"] == list(out["suites"]) == ["policy"]
+
+
+def test_run_all_dedupes_a_directly_repeated_suite(monkeypatch, monkeypatch_all_tiers):
+    """绕过 CLI 直接调 `run_all(suites=("policy", "policy"))` 也不许跑两遍。
+
+    去重不能只做在 `suites_from_argv`：`run_all` 是 `requested_suites` 与 `suites`
+    **两份清单的共同生产者**，不变量要在产出那一刻就成立，而不是指望调用方先洗过参数。
+    """
+    seen = []
+    monkeypatch_all_tiers(seen)
+    out = report.run_all(
+        suites=("policy", "policy"), backend=report.harness.EVAL_SQLITE
+    )
+    assert seen == ["policy"], seen
+    assert out["requested_suites"] == list(out["suites"]) == ["policy"]
 
 
 def test_results_shape_has_suites_key(monkeypatch_all_tiers):
