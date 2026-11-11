@@ -406,10 +406,11 @@ def run_tier1a(s: dataset.Suite, k: int = 5, backend: str | None = None) -> dict
 
 # ==================== Tier 1b：真向量路 ====================
 
-# 评测专用的 Milvus 集合名。**不能**用生产那个：评测的 chunk_id 是评测库自己发的、
-# 从 1 开始，而生产集合里 id=1 属于某份真实文档 —— `upsert` 按主键覆盖，
-# 同名就等于"跑一次评测悄悄改掉一批生产向量"。换名比"小心点"便宜，也测得住。
-EVAL_COLLECTION = "document_chunks_eval"
+# 集合名不再有本模块的常量（Task 3 删掉了 `EVAL_COLLECTION`）：唯一来源是注册表里
+# 每个套件的 `Suite.milvus_collection`，由调用方逐套件传进来。**不能**和生产集合同名
+# 的理由跟着名字一起住在注册表上方（评测 chunk_id 从评测库自己发、从 1 开始，
+# 生产集合里 id=1 属于某份真实文档 —— `upsert` 按主键覆盖，同名等于"跑一次评测
+# 悄悄改掉一批生产向量"）。
 
 # 四臂：走没走关键词路 × 重排开没开。
 # 少了任何一臂，"混合检索"和"精排"这两条主张就各有一半没人量过。
@@ -423,14 +424,19 @@ PRIMARY_ARM = "hybrid+rerank"      # 生产配置：报告与门禁都盯这一�
 
 
 @contextmanager
-def _eval_collection():
-    """临时把 Milvus 集合名换成评测专用的那个（vector_store 全部函数都读这个配置）。"""
-    with patch.object(settings, "MILVUS_COLLECTION", EVAL_COLLECTION):
+def _eval_collection(collection: str):
+    """临时把 Milvus 集合名换成参数里那个评测集合（vector_store 全部函数都读这个配置）。
+
+    名字由调用方从注册表取（`Suite.milvus_collection`）传进来：这层 patch 只影响
+    "这台机器上这次运行"，出了 `with` 就还原，配置的本来值（生产集合）从头到尾
+    没被当成评测目标读过。参数不许有默认值，更不许在这里回落到 `settings.MILVUS_COLLECTION`。
+    """
+    with patch.object(settings, "MILVUS_COLLECTION", collection):
         yield
 
 
-def reset_eval_collection() -> int:
-    """把评测集合**清空**（按主键删行，不删集合），返回删除统计里的条数。
+def reset_eval_collection(collection: str) -> int:
+    """把套件对应的评测集合**清空**（按主键删行，不删集合），返回删除统计里的条数。
 
     为什么不是 `delete_by_kb(本轮 kb)`（2026-10-19 真事故）：第一次跑 `--mysql` 时
     日志刷了一片"检索命中孤儿向量"。集合里留的是**上一轮**的向量，而那一轮的 `kb_id`
@@ -446,16 +452,20 @@ def reset_eval_collection() -> int:
     照报 24 条，按名字查回来是 0 条。删集合改的是"名字 → id"的映射，清空只改行，
     后者没这个坑。
 
-    名字一律用 `EVAL_COLLECTION` 常量、**不读配置**：读配置的话，一次"把常量换成
-    `settings.MILVUS_COLLECTION`"的"重构"就会清空生产向量。那条风险有专门用例守着。
+    名字一律用参数、**不读配置**：参数由调用方从注册表取（`Suite.milvus_collection`，
+    注册表里写死的字面量），读配置的话，一次"把参数换成 `settings.MILVUS_COLLECTION`"
+    的"重构"就会清空生产向量。那条风险有专门用例守着 —— 断的是 `clear_collection`
+    的调用记录，不是返回值。加套件时**必须**同时给集合名：两个套件共用一个集合，
+    上一套件的向量就成了这一套件的孤儿（本函数 docstring 开头那段事故的另一半），
+    `test_collection_names_are_distinct_across_suites` 会拦住重复。
     """
-    with _eval_collection():
+    with _eval_collection(collection):
         vector_store.ensure_collection()      # 存在 + 已 load，幂等
-    return vector_store.clear_collection(EVAL_COLLECTION)
+    return vector_store.clear_collection(collection)
 
 
-def embed_corpus(session_factory) -> int:
-    """用真 bge-m3 把评测 chunk 灌进评测集合，返回写入条数。
+def embed_corpus(session_factory, collection: str) -> int:
+    """用真 bge-m3 把评测 chunk 灌进套件对应的评测集合，返回写入条数。
 
     先清集合再写（理由见 `reset_eval_collection`）：上一轮的向量留在里面，
     就会变成占名额的孤儿，把 recall 拉低成"看起来检索变差了"。
@@ -481,8 +491,8 @@ def embed_corpus(session_factory) -> int:
         )
         for (chunk, kb_id), vec in zip(rows, vectors)
     ]
-    with _eval_collection():
-        reset_eval_collection()
+    with _eval_collection(collection):
+        reset_eval_collection(collection)
         written = vector_store.upsert(to_write)
         vector_store.flush()
     return written
@@ -529,11 +539,13 @@ def run_tier1b(k: int = 5, backend: str | None = None) -> dict:
 
     # ⏳ 套件名写死在这一处调用点，**不是**签名里的默认值：Task 4 把
     # `run_tier1b` 换成 `(s, k, backend)`，那时这里跟着消失。
+    # 集合名同样从注册表取（Task 3 起 Tier 1b 只认 `s.milvus_collection`），
+    # Task 4 之后跟着 `s` 一起逐套件。
     s = dataset.suite("policy")
 
     with eval_database(backend, s) as factory:
         try:
-            written = embed_corpus(factory)
+            written = embed_corpus(factory, s.milvus_collection)
         except AppException as exc:
             return _skipped(f"Milvus / embedding 不可达：{exc.message}")
         if not written:
@@ -541,9 +553,11 @@ def run_tier1b(k: int = 5, backend: str | None = None) -> dict:
 
         cases = list(s.cases())
         arms: dict[str, dict] = {}
-        # 🔴 取结果也必须套在 `_eval_collection()` 里。只在写入时切换的话，
+        # 🔴 取结果也必须套在 `_eval_collection(s.milvus_collection)` 里。只在写入时切换的话，
         # 四臂查的是生产集合（评测向量根本没写进去），`vector` 臂 recall 会全 0，
         # 而 hybrid 臂靠关键词路照样拿满分 —— 于是"向量路没用"这个假结论就诞生了。
+        # 读路径用的必须是**同一个**套件名下的集合：写和读各查各的集合，
+        # 数字会变成"向量臂全 0"，而原因只是两侧名字不一致，不是检索不行。
         #
         # 🔴 整段测量包在 try 里：上游（embedding / 重排）在**测量中途**失败时，
         # 必须只让本档变成 skipped。2026-10-27 就是这里炸穿的 —— 一次 read timeout
@@ -551,7 +565,7 @@ def run_tier1b(k: int = 5, backend: str | None = None) -> dict:
         # 让另一档的结论也没了结论。半个 arms 也不许拿去算平均：四臂数量不齐时，
         # "重排有没有收益"那个对比就悄悄换了基数，而这种数字最难看出来。
         try:
-            with factory() as db, _eval_collection():
+            with factory() as db, _eval_collection(s.milvus_collection):
                 user = db.scalar(select(User).where(User.username == EVAL_USERNAME))
                 for name, hybrid, rerank in ARMS:
                     retrieved = {}
@@ -594,7 +608,7 @@ def run_tier1b(k: int = 5, backend: str | None = None) -> dict:
             "database": _db_label(engine),
             "vector_path": "real milvus",
             "keyword_path": keyword_path_label(dialect),
-            "collection": EVAL_COLLECTION,
+            "collection": s.milvus_collection,
             "embedding_model": settings.EMBEDDING_MODEL,
             "vectors_written": written,
             "rerank_model": settings.RERANK_MODEL,

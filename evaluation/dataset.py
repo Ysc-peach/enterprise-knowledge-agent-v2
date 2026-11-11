@@ -1,11 +1,11 @@
 """评测语料与用例集的读取、文本归一，外加套件注册表。
 
-注册表是**唯一来源**：语料目录、用例文件与时效设定（`superseded_by` / `retired`
-和由它们派生的 `non_current_docs`）都只写在这里，共享模块（`harness.py`）不再持有
-其中任何一份副本 —— 两处各写一次，迟早出现"改了注册表没改 harness"那种只稀释门禁、
-不让任何测试变红的分叉。（`milvus_collection` 这个字段还没有生产读者，真正生效的
-仍是 `harness.EVAL_COLLECTION`，Task 3 收；`required_categories` 的读者在 Tier 0
-守卫那边，Task 15 收。）
+注册表是**唯一来源**：语料目录、用例文件、时效设定（`superseded_by` / `retired`
+和由它们派生的 `non_current_docs`）与 Milvus 集合名（`milvus_collection`）都只写在
+这里，共享模块（`harness.py`）不再持有其中任何一份副本 —— 两处各写一次，迟早出现
+"改了注册表没改 harness"那种只稀释门禁、不让任何测试变红的分叉。（Task 3 起
+`milvus_collection` 有了生产读者，`harness.EVAL_COLLECTION` 常量已删；
+`required_categories` 的读者在 Tier 0 守卫那边，Task 15 收。）
 
 `normalize` 放在这里而不是 metrics 里，是因为 Tier 0 的"标注还在不在语料里"和
 Tier 1 的"召回有没有命中"**必须用同一个归一规则** —— 两边各写一份，迟早出现
@@ -151,6 +151,14 @@ SUITES: dict[str, Suite] = {
         name="policy",
         corpus_dir=ROOT / "corpus",
         cases_file=ROOT / "cases.jsonl",
+        # 评测专用的 Milvus 集合名（Task 3 起这就是集合名的**唯一来源**，
+        # `harness.EVAL_COLLECTION` 已删）。**不能**用生产那个：评测的 chunk_id 是
+        # 评测库自己发的、从 1 开始，而生产集合里 id=1 属于某份真实文档 —— `upsert`
+        # 按主键覆盖，同名就等于"跑一次评测悄悄改掉一批生产向量"。换名比"小心点"便宜，
+        # 也测得住。加套件时必须同时给一个不重复的名字：两个套件共用一个集合，
+        # 上一套件的向量就成了下一套件的孤儿（`harness.reset_eval_collection` 的
+        # docstring 记着这个事故），`test_collection_names_are_distinct_across_suites`
+        # 会让重复直接变红。
         milvus_collection="document_chunks_eval",
         # 语料扩容时下面这两份是**跟着加的**（4 对取代 + 3 份废止），不是抄来的快照。
         # `harness.ingest` 打标记读它们，`Suite.non_current_docs` 由它们算出泄漏门禁的

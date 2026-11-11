@@ -168,22 +168,25 @@ def test_clear_collection_removes_what_delete_by_kb_cannot(milvus):
     `upsert / flush / clear_collection` 换成哑元（防的是"跑一次全量测试删掉真库向量"
     那起事故），在别处写这条测的是哑元。
 
-    全程只碰 `document_chunks_eval`；生产集合的前后条数一并断言 —— 它就是真实数据。
+    全程只碰 policy 套件注册的评测集合（Task 3 起名字的唯一来源是注册表的
+    `Suite.milvus_collection`，`harness.EVAL_COLLECTION` 常量已删）；
+    生产集合的前后条数一并断言 —— 它就是真实数据。
     """
     from unittest.mock import patch
 
-    from evaluation import harness
+    from evaluation import dataset, harness
 
+    eval_collection = dataset.suite("policy").milvus_collection
     stale_kb = 900000880
     cid = _cid()
     prod_before = vector_store.count()          # 生产集合（真实数据所在）
 
-    with patch.object(settings, "MILVUS_COLLECTION", harness.EVAL_COLLECTION):
+    with patch.object(settings, "MILVUS_COLLECTION", eval_collection):
         vector_store.ensure_collection()
         vector_store.upsert([vector_store.ChunkVector(cid, cid, stale_kb, 1, _vec(0.5))])
         assert vector_store.count([stale_kb]) >= 1, "残留没造出来，这条用例等于没跑"
 
-        harness.reset_eval_collection()
+        harness.reset_eval_collection(eval_collection)
 
         after = vector_store.count()
         assert after == 0, f"清空后评测集合还剩 {after} 条"

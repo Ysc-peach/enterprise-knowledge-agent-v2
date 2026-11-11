@@ -14,22 +14,28 @@
    **来源**（= superseded_by ∪ retired，不是第四份手写清单）、**非空转**
    （每个名字都得真的在语料里，spec §6），以及读取方签名里**不许有套件默认值**
    （迁移做完不能退回 `run_tier1a(k=5)` 那种隐式默认）。
-4. 漂移守卫 2 条：还剩两个字段**在别处有老副本、而读取的那一头还是老副本**
-   （集合名走 `harness.EVAL_COLLECTION`；类别下限走 `test_eval_dataset.REQUIRED_CATEGORIES`，
-   `Suite.required_categories` 目前零读者）。在 Task 3/15 把读取方换成注册表之前，
-   往注册表这一侧改这两个字段不会改变任何行为、也不会让任何测试变红。这两条把窗口期
-   堵住：两处内容一漂移就红。每条的**到期任务**写在它自己的 docstring 里，
+4. Milvus 集合名：Task 3 之后 `Suite.milvus_collection` 有了生产读者
+   （`harness` 的清空、灌向量、Tier 1b 读路径都吃它），老副本 `harness.EVAL_COLLECTION`
+   已随读取方迁移一起删掉。两条守卫**遍历注册表**而不是点名某个套件：
+   集合名互不相同（两套件共用一个集合 = 上一套件的向量变成这一套件的孤儿，
+   占 top_k 名额）、没有条目指向生产集合 —— 加套件时最容易忘的就是这两条。
+5. 漂移守卫 1 条（临时，到期即删）：还剩一个字段**在别处有老副本、而读取的那一头
+   还是老副本**（类别下限走 `test_eval_dataset.REQUIRED_CATEGORIES`，
+   `Suite.required_categories` 目前零读者）。在 Task 15 把读取方换成注册表之前，
+   往注册表这一侧改这个字段不会改变任何行为、也不会让任何测试变红。这条把窗口期
+   堵住：两处内容一漂移就红。**到期任务**写在它自己的 docstring 里，
    到期那天把那条函数删掉而不是改它 —— 没写到期日的临时守卫是会活过自己使命的。
-     · `milvus_collection`   → Task 3（Milvus 集合按套件）
-     · `required_categories` → Task 15（Tier 0 守卫逐套件化）
-   `superseded_by` / `retired` 那两条**已在 Task 2 连同老副本一起删掉**：读取方改吃
-   注册表之后，比较对象 `harness.SUPERSEDED_BY` / `RETIRED` 不存在了，留着只会报
-   AttributeError，看起来像测试坏了而不是迁移做完了。接替它们的就是上面第 3 段 ——
+   `milvus_collection` 那条**已在 Task 3 连同老副本 `harness.EVAL_COLLECTION` 一起
+   删掉**（接替它的是上面第 4 段），`superseded_by` / `retired` 那两条**已在 Task 2
+   连同老副本一起删掉**：读取方改吃注册表之后，比较对象 `harness.SUPERSEDED_BY` /
+   `RETIRED` / `EVAL_COLLECTION` 不存在了，留着只会报 AttributeError，
+   看起来像测试坏了而不是迁移做完了。
    只剩一份之后，守卫比的不再是"两份像不像"，而是"这一份对不对"。
-5. 缓存键的目录那一维：两个套件、两个目录、同一个文件名，各自读到自己那份正文。
+6. 缓存键的目录那一维：两个套件、两个目录、同一个文件名，各自读到自己那份正文。
 """
 import pytest
 
+from app.config import settings
 from evaluation import dataset
 
 # 转发壳契约的**完整**清单，不是示例：六条正好是 `Suite` 类体里那六个读方法。
@@ -162,22 +168,25 @@ def test_the_suite_parameter_never_gets_a_default():
         )
 
 
+# ==================== Milvus 集合名：注册表是唯一来源 ====================
+
+
+def test_collection_names_are_distinct_across_suites():
+    """两个套件共用一个集合 = 上一套件的向量变成这一套件的孤儿，
+    占 top_k 名额但回库取不到正文 —— 数字会假好看地被压低。"""
+    names = [s.milvus_collection for s in dataset.SUITES.values()]
+    assert len(names) == len(set(names)), names
+
+
+def test_registry_never_points_at_the_production_collection():
+    """既有守卫的套件化版本。原来查的是 `EVAL_COLLECTION != settings.MILVUS_COLLECTION`，
+    现在查注册表每一个条目 —— 加套件时最容易忘的就是这条。"""
+    for name, s in dataset.SUITES.items():
+        assert s.milvus_collection != settings.MILVUS_COLLECTION, name
+        assert s.milvus_collection.startswith("document_chunks_eval"), name
+
+
 # ==================== 漂移守卫（临时，到期即删） ====================
-
-
-def test_milvus_collection_still_matches_harness():
-    """⏳ 临时守卫 —— **Task 3** 把集合名换成 `Suite.milvus_collection` 后删掉本函数。
-
-    `harness.EVAL_COLLECTION` 仍是 Tier 1b 真正建的集合名。两处写分叉的代价不是
-    "跑不起来"，而是评测悄悄建在另一个集合上：老集合留在实例里没人清，
-    而新集合的数字看起来完全正常。
-    """
-    from evaluation import harness
-
-    assert dataset.suite("policy").milvus_collection == harness.EVAL_COLLECTION, (
-        "注册表的 milvus_collection 与 harness.EVAL_COLLECTION 漂移了："
-        "Task 3 之前两处必须一起改，Task 3 之后删掉本守卫"
-    )
 
 
 def test_required_categories_still_matches_tier0_guard():

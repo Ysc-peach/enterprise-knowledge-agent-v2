@@ -47,31 +47,38 @@ def test_eval_collection_name_is_not_the_production_one():
     同名会怎样：评测的 chunk_id 从 1 开始，生产库里 id=1 的向量属于某份真实文档 ——
     upsert 按主键覆盖，于是"跑一次评测"= 悄悄改掉生产数据。
     """
-    assert harness.EVAL_COLLECTION != settings.MILVUS_COLLECTION
-    assert "eval" in harness.EVAL_COLLECTION
+    coll = dataset.suite("policy").milvus_collection
+    assert coll != settings.MILVUS_COLLECTION
+    assert "eval" in coll
 
 
 def test_embed_corpus_writes_into_the_eval_collection_only(seeded, monkeypatch):
-    """灌向量时读到的 collection 名必须是评测集合，且一个块一条、id 与库内一致。"""
-    seen: dict = {"collection": None, "rows": []}
+    """灌向量时 vector_store **实际看到**的集合名必须来自参数，且一个块一条、id 与库内一致。
 
-    def fake_ensure(collection):
-        seen["collection"] = collection
+    这条断的是调用记录：`seen["collection"]` 是 `ensure_collection` 被真调用那一刻
+    读到的 `settings.MILVUS_COLLECTION`。上一版这里先把 settings 设成评测名再来断言
+    评测名，等于把要证的结论写进前提 —— `_eval_collection` 那层 patch 变异掉也不会红。
+    现在外层钉死生产名：seen 里出现评测名，只能是参数经 patch 流进来了。
+    """
+    eval_collection = dataset.suite("policy").milvus_collection
+    seen: dict = {"collection": None, "cleared": [], "rows": []}
 
-    monkeypatch.setattr(harness.vector_store, "ensure_collection", lambda: fake_ensure(
-        settings.MILVUS_COLLECTION))
+    def fake_ensure():
+        seen["collection"] = settings.MILVUS_COLLECTION
+
     with monkeypatch.context() as m:
-        m.setattr(settings, "MILVUS_COLLECTION", harness.EVAL_COLLECTION)
-        m.setattr(harness.vector_store, "ensure_collection",
-                  lambda: fake_ensure(settings.MILVUS_COLLECTION))
-        m.setattr(harness.vector_store, "clear_collection", lambda name: 0)
+        m.setattr(settings, "MILVUS_COLLECTION", "document_chunks")
+        m.setattr(harness.vector_store, "ensure_collection", fake_ensure)
+        m.setattr(harness.vector_store, "clear_collection",
+                  lambda name: seen["cleared"].append(name) or 0)
         m.setattr(harness.vector_store, "flush", lambda: True)
         m.setattr(harness.embedding, "embed_texts",
                   lambda texts: [[0.1] * settings.EMBEDDING_DIM for _ in texts])
         m.setattr(harness.vector_store, "upsert", lambda rows: seen["rows"].extend(rows) or len(rows))
-        written = harness.embed_corpus(seeded)
+        written = harness.embed_corpus(seeded, eval_collection)
 
-    assert seen["collection"] == harness.EVAL_COLLECTION, "写进了生产集合"
+    assert seen["collection"] == eval_collection, "写进了生产集合"
+    assert seen["cleared"] == [eval_collection], "清错了集合"
     assert written == len(seen["rows"]) > 0
 
     with seeded() as db:
@@ -101,14 +108,16 @@ def test_embed_rows_carry_the_right_kb_doc_and_page(seeded, monkeypatch):
         return len(to_write)
 
     with monkeypatch.context() as m:
-        m.setattr(settings, "MILVUS_COLLECTION", harness.EVAL_COLLECTION)
+        # 这里不再替 settings.MILVUS_COLLECTION 设值：本用例断的是行的字段内容，
+        # vector_store 全部是哑元、不读配置；把配置设成评测名反而会把
+        # "名字从哪来"的口径搅浑（见上面那条用例的 docstring）。
         m.setattr(harness.vector_store, "ensure_collection", lambda: None)
         m.setattr(harness.vector_store, "clear_collection", lambda name: 0)
         m.setattr(harness.vector_store, "flush", lambda: True)
         m.setattr(harness.embedding, "embed_texts",
                   lambda texts: [[0.1] * settings.EMBEDDING_DIM for _ in texts])
         m.setattr(harness.vector_store, "upsert", capture)
-        harness.embed_corpus(seeded)
+        harness.embed_corpus(seeded, dataset.suite("policy").milvus_collection)
 
     assert rows, "一条都没写"
     assert {r.knowledge_base_id for r in rows} == {kb_id}, "评测语料只该有一个库"
@@ -166,7 +175,7 @@ def test_run_tier1b_skips_when_the_upstream_fails_mid_measurement(monkeypatch):
     monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
     # 写入这一步假装成功：本用例要测的是"测量中途"炸，不是准备阶段炸
     # （准备阶段炸的那条上面已经守着）。
-    monkeypatch.setattr(harness, "embed_corpus", lambda factory: 24)
+    monkeypatch.setattr(harness, "embed_corpus", lambda factory, collection: 24)
     monkeypatch.setattr(harness, "_retrieve_real", _timeout)
 
     out = harness.run_tier1b(backend=harness.EVAL_SQLITE)
@@ -178,7 +187,7 @@ def test_run_tier1b_skips_when_the_upstream_fails_mid_measurement(monkeypatch):
 def test_retrieval_also_runs_against_the_eval_collection(monkeypatch):
     """🔴 隔离必须覆盖**读路径**，不只是写。
 
-    这条是被真库跑出来的 bug 逼出来的：`embed_corpus` 在 `_eval_collection()` 里写，
+    这条是被真库跑出来的 bug 逼出来的：`embed_corpus` 套在 `_eval_collection(集合名)` 里写，
     但 `run_tier1b` 取结果时忘了套同一层 —— 于是四臂查的是生产集合（空的），
     `vector` 臂 recall 全 0，而 hybrid 臂靠关键词路拿到 1.0，
     看起来像"向量路没用"，实际是查错了库。单元测试抓不到，因为它把 search 整个替掉了。
@@ -192,13 +201,13 @@ def test_retrieval_also_runs_against_the_eval_collection(monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr(settings, "EMBEDDING_API_KEY", "test-key")
-        m.setattr(harness, "embed_corpus", lambda factory: 42)
+        m.setattr(harness, "embed_corpus", lambda factory, collection: 42)
         m.setattr(harness.vector_service, "search", fake_search)
         out = harness.run_tier1b()
 
     assert out["skipped"] is None
     assert seen, "一次检索都没发生"
-    assert set(seen) == {harness.EVAL_COLLECTION}, (
+    assert set(seen) == {dataset.suite("policy").milvus_collection}, (
         f"有臂查了别的集合：{sorted(set(seen))}"
     )
 
@@ -222,7 +231,7 @@ def test_recall_by_k_is_monotonic_and_reported(monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr(settings, "EMBEDDING_API_KEY", "test-key")
-        m.setattr(harness, "embed_corpus", lambda factory: 42)
+        m.setattr(harness, "embed_corpus", lambda factory, collection: 42)
         m.setattr(harness.vector_service, "search", fake_search)
         out = harness.run_tier1b(k=5)
 
@@ -255,7 +264,7 @@ def test_result_states_which_paths_were_actually_measured(monkeypatch, seeded):
 
     with monkeypatch.context() as m:
         m.setattr(settings, "EMBEDDING_API_KEY", "test-key")
-        m.setattr(harness, "embed_corpus", lambda factory: 42)
+        m.setattr(harness, "embed_corpus", lambda factory, collection: 42)
         m.setattr(harness.vector_store, "ensure_collection", lambda: None)
         m.setattr(harness.vector_store, "delete_by_kb", lambda kb: 0)
         m.setattr(harness.vector_service, "search", fake_search)
@@ -269,7 +278,7 @@ def test_result_states_which_paths_were_actually_measured(monkeypatch, seeded):
     assert "LIKE" in out["engine"]["keyword_path"]
     assert "FULLTEXT" not in out["engine"]["keyword_path"]
     assert out["engine"]["database"]
-    assert out["engine"]["collection"] == harness.EVAL_COLLECTION
+    assert out["engine"]["collection"] == dataset.suite("policy").milvus_collection
     assert {c["rerank"] for c in calls} == {False, True}, "重排开/关两臂必须都跑"
     # samples 是 {"graded":…, "refusal":…}（判命中的条数 / 该拒答的条数），不是一个数
     assert sum(out["samples"].values()) > 0
@@ -280,21 +289,40 @@ def test_result_states_which_paths_were_actually_measured(monkeypatch, seeded):
 
 
 def test_reset_clears_the_eval_collection_and_never_the_production_one(monkeypatch):
-    """清空评测集合时，被清的名字必须**只有评测那一个**。
+    """清空评测集合时，被清的名字必须**只有参数里那个评测集合**。
 
     这条挡的是最贵的一种错：写成 `settings.MILVUS_COLLECTION`、或者忘了套
-    `_eval_collection()` 那层 patch —— 两者都会清掉生产向量。断言拿的是**调用记录**，
-    所以参数怎么拼的都跑不掉。
+    `_eval_collection` 那层 patch —— 两者都会清掉生产向量。断言拿的是**调用记录**，
+    所以参数怎么拼的都跑不掉。名字从注册表取（Task 3 起它是唯一来源），
+    并把未打补丁的配置钉在生产值上：记录里出现生产名 = 实现读错了来源。
     """
     calls: list = []
     monkeypatch.setattr(harness.vector_store, "clear_collection",
                         lambda name: calls.append(name) or 0)
     monkeypatch.setattr(harness.vector_store, "ensure_collection", lambda: None)
+    monkeypatch.setattr(settings, "MILVUS_COLLECTION", "document_chunks")
 
-    harness.reset_eval_collection()
+    harness.reset_eval_collection(dataset.suite("policy").milvus_collection)
 
-    assert calls == [harness.EVAL_COLLECTION], calls
+    assert calls == [dataset.suite("policy").milvus_collection], calls
     assert settings.MILVUS_COLLECTION not in calls, calls
+
+
+def test_reset_clears_the_suite_collection_not_the_configured_one(monkeypatch):
+    """🔴 名字必须来自参数，不能来自 settings.MILVUS_COLLECTION。
+    断言的是调用记录，不是返回值 —— 返回值一致但打错集合是可能的。"""
+    calls = []
+    monkeypatch.setattr(
+        vector_store, "clear_collection",
+        lambda coll: calls.append(coll) or 0,
+    )
+    monkeypatch.setattr(vector_store, "ensure_collection", lambda: None)
+    monkeypatch.setattr(settings, "MILVUS_COLLECTION", "document_chunks")
+
+    harness.reset_eval_collection("document_chunks_eval_mfg")
+
+    assert calls == ["document_chunks_eval_mfg"]
+    assert "document_chunks" not in calls, "清掉了生产集合"
 
 
 def test_clear_collection_has_no_default_collection_name():
@@ -327,7 +355,7 @@ def test_embed_corpus_resets_before_it_writes(monkeypatch, seeded):
     """
     order: list = []
     monkeypatch.setattr(harness, "reset_eval_collection",
-                        lambda: order.append("reset"))
+                        lambda collection: order.append("reset"))
     monkeypatch.setattr(harness.vector_store, "delete_by_kb",
                         lambda kb: order.append("delete_by_kb") or 0)
     monkeypatch.setattr(harness.vector_store, "upsert",
@@ -336,7 +364,7 @@ def test_embed_corpus_resets_before_it_writes(monkeypatch, seeded):
     monkeypatch.setattr(harness.embedding, "embed_texts",
                         lambda texts: [[0.1] * settings.EMBEDDING_DIM for _ in texts])
 
-    harness.embed_corpus(seeded)
+    harness.embed_corpus(seeded, dataset.suite("policy").milvus_collection)
     assert order[0] == "reset", order
     assert "upsert" in order, order
 
@@ -346,7 +374,7 @@ def test_run_tier1b_still_skips_when_milvus_reset_fails(monkeypatch):
     from app.core.exceptions import AppException
     from app.core.response import ErrorCode
 
-    def boom():
+    def boom(collection):
         raise AppException(ErrorCode.MILVUS_ERROR, "向量服务暂时不可用，请稍后重试")
 
     monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")

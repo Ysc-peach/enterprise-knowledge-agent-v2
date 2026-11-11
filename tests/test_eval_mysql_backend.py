@@ -326,7 +326,7 @@ def test_both_tiers_derive_the_label_from_the_connection_dialect(monkeypatch):
                         lambda d: seen.append(d) or real(d))
     with monkeypatch.context() as m:
         m.setattr(settings, "EMBEDDING_API_KEY", "test-key")
-        m.setattr(harness, "embed_corpus", lambda factory: 42)
+        m.setattr(harness, "embed_corpus", lambda factory, collection: 42)
         m.setattr(harness, "purge_eval_rows", lambda factory: {})
         m.setattr(harness.vector_service, "search", lambda *a, **k: {
             "results": [], "reranked": False, "skipped_orphans": 0,
