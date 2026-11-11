@@ -322,8 +322,40 @@ def _count_cell(value) -> str:
     None 是同族形状里的既成事实 —— `harness._skipped` 的 1b 就写着
     `retired_leak_count=None`。同一个键在一种形状里是 int、在另一种里是 None，
     取数的那一层不许只防其中一种。
+
+    ⚠️ 入参一律先过 `_leak_verdict`，不许再有人直接 `.get("retired_leak_count")`：
+    门禁与这一格必须来自同一个判定，否则会出现"表里写 0、退出码 0、其实没查"。
     """
     return UNMEASURED if value is None else str(value)
+
+
+def _leak_verdict(tiers: dict) -> tuple[int | None, str]:
+    """🔴 这一档**真的查过的**泄漏计数，以及"没查"时说的是哪一件事。
+
+    返回 `(计数, 未测原因)`；`计数 is None` 就是"这一档没有 verdict"。
+
+    为什么这件事只能有一个函数：评审点出的不对称 —— 渲染层早就为"未测 ≠ 0"
+    抽出了 `_count_cell`，而 `evaluate_gate` 用的还是裸真值判断
+    （`.get("retired_leak_count")` 后面直接 `if`）。两种形状因此分开失效：
+
+      * `retired_leak_count is None`（`harness._skipped` 就这样）→ 假值 → 门禁 0；
+      * `samples.graded == 0`（用例集空 / `expect` 全坏，Task 9 注册新套件那天就会遇到）
+        → `leaks` 是空列表 → 计数是真的 0 → 门禁 0，表里也写 0。
+
+    两个都是"检查没发生"被交付成"检查通过"。所以只有**真的 int** 才算 verdict，
+    且**真的判过分**（graded 是正整数）才算查过；否则一律未测 → 退出码 3。
+    """
+    data = _tier_of(tiers, "tier1a")
+    if data is None:
+        return None, "整档没跑"
+    count = data.get("retired_leak_count")
+    if count is None or not isinstance(count, int) or isinstance(count, bool):
+        return None, "泄漏计数不是整数（没数出来）"
+    graded = (data.get("samples") or {}).get("graded")
+    if not isinstance(graded, int) or isinstance(graded, bool) or graded <= 0:
+        return None, "0 条用例参与判分（门禁空转）"
+    return count, ""
+
 
 
 def _arm_recall(tiers: dict, arm: str, key: str = "1"):
@@ -400,9 +432,9 @@ def _cross_suite_lines(results: dict) -> list[str]:
             )
         )),
         row("非现行文档泄漏（门禁要求为 0）", per_suite(
-            lambda _, tiers: _count_cell(
-                (_tier_of(tiers, "tier1a") or {}).get("retired_leak_count")
-            )
+            # 🔴 取数走 `_leak_verdict`，与 `evaluate_gate` 同一个判定：
+            # 这一格是整张表里唯一"看起来像通过"的格子，它写 0 就必须是真查过的 0。
+            lambda _, tiers: _count_cell(_leak_verdict(tiers)[0])
         )),
         row("重排 recall@1 收益", per_suite(
             lambda _, tiers: (
@@ -688,7 +720,7 @@ def evaluate_gate(results: dict, problems: list[str]) -> int:
     """退出码。🔴 每一档都是**遍历套件**，不是取 `suites` 的第一个键。
 
       1  任一套件的 Tier 1a 泄漏非 0（硬门禁：给了错依据）
-      3  任一套件该有 Tier 1a 数字却是 None，或这次一个套件都没跑
+      3  任一套件**拿不出泄漏 verdict**，或这次一个套件都没跑
       2  基线比较里有退步
       0  通过
 
@@ -696,13 +728,20 @@ def evaluate_gate(results: dict, problems: list[str]) -> int:
     退步只是"差了一点"。只有一个套件时与扁平时代的顺序逐字等价，
     所以这次改动没有换掉任何一次历史判定的结果。
 
+    🔴 3 的判据是 `_leak_verdict` 而不是"tier1a 是不是 None"。以前只防那一种，
+    而它恰好是 `run_all` 唯一产不出来的那种（`run_tier1a` 永远返回 dict）；
+    真正会发生的是另外两种 —— `retired_leak_count=None`（`harness._skipped` 的写法）
+    和 `samples.graded==0`（新注册一套、用例还没落地）—— 两个都在裸真值判断下
+    以 0 号退出码过关，并且让跨套件表那一格写 `0`：一次没发生的检查被交付成
+    "查过，干净"。判定与渲染现在共用同一个函数，两边不许各说各话。
+
     `not suites` 也算 3：`--suite` 过滤、注册表为空、调用方传了 `()` 都会走到这里，
     而"什么都没测"返回 0 等于给一次空跑发绿牌 —— CI 里最难发现的就是这种绿。
     """
     suites = _tiers_by_suite(results)
-    missing = [name for name, tiers in suites.items() if tiers.get("tier1a") is None]
-    leaked = [name for name, tiers in suites.items()
-              if (tiers.get("tier1a") or {}).get("retired_leak_count")]
+    verdicts = {name: _leak_verdict(tiers) for name, tiers in suites.items()}
+    leaked = [name for name, (count, _) in verdicts.items() if count]
+    unmeasured = [name for name, (count, _) in verdicts.items() if count is None]
 
     if leaked:
         # 刻意用 ASCII：中文 Windows 的控制台是 cp936，emoji 会抛 UnicodeEncodeError ——
@@ -711,9 +750,13 @@ def evaluate_gate(results: dict, problems: list[str]) -> int:
         # 另一套还在漏，而退出码仍然非 0，他会以为自己已经修好了。
         print(f"  [X] 硬门禁失败：非现行文档被召回（套件 {', '.join(leaked)}）")
         return 1
-    if missing or not suites:
-        print("  [X] 别把没测当过了：这些套件没有 Tier 1a 数字 "
-              f"{', '.join(missing) if missing else '（本次一个套件都没跑）'}")
+    if unmeasured or not suites:
+        # 原因逐套件写出来：三种未测（整档没跑 / 计数不是数 / 空转）的修法完全不同，
+        # 只说"没有 Tier 1a 数字"会把人支去查一个本来就跑成了的档。
+        reasons = "、".join(
+            f"{name}（{verdicts[name][1]}）" for name in unmeasured
+        ) or "本次一个套件都没跑"
+        print(f"  [X] 别把没测当过了：这些套件拿不出泄漏 verdict —— {reasons}")
         return 3
     if any("退步" in p for p in problems):
         return 2

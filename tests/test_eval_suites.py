@@ -544,10 +544,53 @@ def test_a_tier_that_did_not_run_is_not_reported_as_clean(sample_results_two_sui
 
 
 def test_gate_returns_three_when_a_suite_has_no_tier1a(sample_results_two_suites):
-    """有套件该有数字却是 None → 3，别把没测当过了（沿用扁平时代的语义，只是逐套件）。"""
+    """有套件该有数字却是 None → 3，别把没测当过了（沿用扁平时代的语义，只是逐套件）。
+
+    ⚠️ 这条吃的形状 `run_all` **产不出来**（`harness.run_tier1a` 永远返回 dict），
+    它是"整档缺失"的下界守卫。真正会发生的未测形状见下面两条 —— 那两条才是
+    Task 9 注册第二套件那天会踩到的。
+    """
     results = sample_results_two_suites()
     results["suites"]["manufacturing"]["tier1a"] = None
     assert gate_exit(results) == 3
+
+
+def test_gate_returns_three_when_the_leak_count_is_not_a_number(sample_results_two_suites):
+    """🔴 `retired_leak_count is None` 是**没数出来**，不是"查过、干净"。
+
+    这个形状是真实存在的：`harness._skipped()` 就写 `retired_leak_count=None`，
+    而 `metrics.ratio` 的口径是"分母为 0 → None"。改之前这里用裸真值判断
+    （`if (tiers.get("tier1a") or {}).get("retired_leak_count")`）—— None 是假值，
+    于是这一档以退出码 0 过关，报告里那一格写 `0`：一次没跑的泄漏检查被交付成
+    "泄漏 0 条"。渲染层当年就是发现了自己这一侧有同一个洞才抽出 `_count_cell`；
+    门禁那一侧的 `or 0` 同族写法一直留到今天。
+    """
+    results = sample_results_two_suites()
+    results["suites"]["manufacturing"]["tier1a"]["retired_leak_count"] = None
+    assert gate_exit(results) == 3, "None 泄漏计数不许算通过"
+
+
+def test_gate_returns_three_when_a_suite_graded_no_cases(sample_results_two_suites):
+    """🔴 一条用例都没判分的套件，"泄漏 0"是同义反复 —— 它什么都没挡。
+
+    Task 9 把 manufacturing 注册进来的那天就会走到这里：语料先落地、用例集后落地，
+    或者用例文件的 `expect` 全被写坏 → `graded == 0` → `recall=None`、`leaks=[]`。
+    报告于是显示这一套"泄漏 0、门禁绿"，而它其实是空转。0 条判分不构成 verdict。
+    """
+    results = sample_results_two_suites()
+    t1a = results["suites"]["manufacturing"]["tier1a"]
+    t1a["samples"]["graded"] = 0
+    t1a["recall_at_k"] = t1a["mrr"] = None      # metrics 的口径：分母 0 → None
+    assert gate_exit(results) == 3
+
+
+def test_gate_still_passes_a_real_zero_leak_count(sample_results_two_suites):
+    """反面对照：真的查过（graded>0）且泄漏为 int 0，才许是 0 号退出码。
+
+    上面三条把"未测"一路抬到 3，这条负责证明没有把它改成"0 也算未测"——
+    否则硬门禁永远给不出结论，等于没有门禁。
+    """
+    assert gate_exit(sample_results_two_suites()) == 0
 
 
 def test_gate_returns_two_on_a_regression(sample_results_two_suites, sample_baseline):

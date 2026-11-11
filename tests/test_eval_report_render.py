@@ -176,6 +176,84 @@ def test_a_leak_count_that_was_never_measured_is_untested_not_zero(
     assert _suite_cells(lines, "非现行文档泄漏") == ["未测", "0"], lines
 
 
+def test_the_leak_cell_and_the_gate_agree_on_every_unmeasured_shape(
+    sample_results_two_suites
+):
+    """🔴 门禁判 3 的每一种形状，表格里那一格都必须同时写"未测"。
+
+    为什么把两处放在**同一条**用例里：这次评审点出的正是两侧的不对称 ——
+    渲染层早就为这个洞抽出了 `_count_cell`，而 `evaluate_gate` 用的是裸真值判断，
+    于是同一次运行可以"报告里那格写 0（看着查过、干净）"而"退出码 0（看着通过）"，
+    两边各自说谎还不互相拆台。分两处断言就会给"只修一边"留门，所以逐形状成对判。
+
+    三种形状只有第一种是 `run_all` 现在产不出来的（整档没跑），
+    后两种都是**会发生的**：`harness._skipped` 给 None，`metrics.ratio` 在分母为 0 时
+    给 None 且 `leaks` 是空列表 —— 于是"泄漏 0"是一条与任何语料都无关的断言。
+    """
+    mutations = (
+        ("整档没跑",
+         lambda r: r["suites"]["policy"].__setitem__("tier1a", None)),
+        ("泄漏计数不是数",
+         lambda r: r["suites"]["policy"]["tier1a"].__setitem__("retired_leak_count", None)),
+        ("一条用例都没判分",
+         lambda r: r["suites"]["policy"]["tier1a"]["samples"].__setitem__("graded", 0)),
+    )
+    for label, mutate in mutations:
+        results = sample_results_two_suites()
+        mutate(results)
+        lines = report._cross_suite_lines(results)
+        assert _suite_cells(lines, "非现行文档泄漏") == ["未测", "0"], label
+        assert report.evaluate_gate(results, []) == 3, label
+
+
+def test_every_cell_of_an_all_unmeasured_result_is_untested_or_not_applicable(
+    sample_results_two_suites
+):
+    """🔴 结构级覆盖：一份"什么都没有"的两套件结果，**每一行的每一格**都必须自证没有。
+
+    这条是"逐行逐格"的写法而不是"再点三行"的写法，理由是 Task 13/14 还要往这张表
+    里加行（重合率、分组数…）：按行名点断言的守卫对新行一律无效，新行落地那天就是
+    一个没人看的空格子或者一个 `or 0`。这里遍历表格的数据行，
+    加行 = 自动进入覆盖范围（`>= 8` 那一行保证今天这八行没被悄悄删掉）。
+
+    改之前 `or 0` 这一类在 4 行里有防（泄漏 / 四臂 / 收益 / Tier1a），
+    在 hard / normal / 差值这 3 行里完全敞开 —— 那三行只要写出一句
+    `str(groups.get("hard") or 0)` 就能全表绿。
+    """
+    results = sample_results_two_suites(tier1b=None)
+    for tiers in results["suites"].values():
+        tiers["tier1a"] = None
+
+    rows = [ln for ln in report._cross_suite_lines(results)
+            if ln.startswith("|") and not ln.startswith("| 不变量") and "---" not in ln]
+    assert len(rows) >= 8, f"跨套件表只剩 {len(rows)} 行了？"
+    for row in rows:
+        cells = [c.strip() for c in row.strip("|").split("|")][1:]
+        assert cells, row
+        for cell in cells:
+            assert cell in (report.UNMEASURED, report.NOT_APPLICABLE), (
+                f"没有数字的一格必须写未测/不适用，实际写成 {cell!r}（{row}）"
+            )
+
+
+def test_the_difficulty_rows_are_pinned_by_row_label_and_column(
+    sample_results_two_suites,
+):
+    """🔴 hard / normal / 差值三行要按**行名 + 列**钉死，不是整段包含。
+
+    原来只有两条整段断言（`"hard − normal" in md`、`"语料需回工" in lines`）：
+    把 normal 的数印到 hard 那一行、或者把差值算成 `normal - hard`，
+    整段里那几个标签一个不少，全表照绿 —— 而这两件事恰好翻转这张表唯一的结论。
+    夹具故意让 hard=0.7000、normal=0.9000（两个不同的数），换行就会红；
+    差值写成 `-0.2000`，算反就红。
+    """
+    lines = report._cross_suite_lines(sample_results_two_suites(groups=True))
+    assert _suite_cells(lines, "hard 组") == [report.NOT_APPLICABLE, "0.7000"], lines
+    assert _suite_cells(lines, "normal 组") == [report.NOT_APPLICABLE, "0.9000"], lines
+    assert _suite_cells(lines, "hard − normal") == [report.NOT_APPLICABLE, "-0.2000"], lines
+
+
+
 def test_policy_renders_not_applicable_for_the_distractor_rows(sample_results_two_suites):
     """policy 的 hard/normal 两行写"不适用"，而且要把**为什么不适用**写出来。
 
