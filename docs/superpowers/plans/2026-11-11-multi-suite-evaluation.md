@@ -154,9 +154,6 @@ class Suite:
 
     def case_ids(self) -> list[str]:
         return [c["id"] for c in self.cases()]
-```
-
-缓存函数全部按**字符串**下键，不挂在方法上：方法上的 `lru_cache` 会把 `self` 纳入键，而 `self` 的哈希正是上面解释过不能用的那个。`_cases_cached` 的键是路径而非套件名，所以 `tmp_path` 造出来的测试套件天然不共用缓存——测试改完用例文件能立刻看到，这条行为必须保留（原实现的注释就是这么写的）。
 
 
 # 缓存按目录字符串下键，不挂在方法上：方法上的 lru_cache 会把 self 也纳入键，
@@ -174,10 +171,11 @@ def _corpus_text_cached(dir_str: str, name: str) -> str:
     raise KeyError(f"套件语料里没有这份文件：{name!r}")
 
 
-@lru_cache(maxsize=None)
 def _cases_cached(cases_path: str) -> tuple[dict, ...]:
-    """逐行读用例文件。不缓存到方法层之外 —— 测试里要能改完立刻看到，
-    所以缓存键是路径而不是套件名：tmp_path 造出来的新套件天然不共用缓存。
+    """逐行读用例文件。**刻意不加 lru_cache**：原实现的注释写明"测试里要能改完立刻
+    看到"，而 Task 13/15 正是在同一个 tmp 路径上反复改写用例文件 —— 加了缓存会让它们
+    读到上一轮的内容，表现为"改了标注没生效"。语料文本那三个函数继续缓存，
+    因为语料在一次运行里不改。
     """
     rows = []
     for line in Path(cases_path).read_text(encoding="utf-8").splitlines():
