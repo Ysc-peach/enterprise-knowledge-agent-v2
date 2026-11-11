@@ -402,15 +402,13 @@ def _leak_verdict(tiers: dict) -> tuple[int | None, str]:
     return count, ""
 
 
-
 def _arm_recall_of(t1b, arm: str, key: str = "1"):
     """从一档 Tier 1b 结果里取某一臂的某个名次深度。🔴 任何一环缺失都返回 None。
 
-    为什么这条路要一路 `or {}`：`recall_by_k` 的每个 k 都是独立调 `metrics.evaluate`
-    算出来的，分母为 0 时那一格是 None（`metrics.py` 开头的口径），而"整个键是 None"
-    也出现过（旧结果文件、手改的 arms）。上一版这里写的是
-    `.get("recall_by_k", {})` —— 那个默认值只在**键不存在**时生效，
-    键存在而值是 None 时它把 None 原样传下去，下一句 `.get(key)` 当场 TypeError。
+    为什么不写 `.get("recall_by_k", {})`：`recall_by_k` 的每个 k 都是独立调
+    `metrics.evaluate` 算出来的，分母为 0 时那一格是 None（`metrics.py` 开头的口径），
+    而"键在、值是 None"这种形状也拿得出来（旧结果文件、手改的 arms）。
+    默认值只在**键不存在**时生效，None 会被原样传给下一句 `.get(key)` → TypeError。
     TypeError 从渲染层冒出来 = 报告文件没写、进程以 1 退出，
     而 1 在本工具里专指"非现行文档被召回"：一个档少一个数冒充了一次硬门禁失败。
     """
@@ -423,17 +421,8 @@ def _arm_recall_of(t1b, arm: str, key: str = "1"):
     return by_k.get(key) if isinstance(by_k, dict) else None
 
 
-def _arm_metric_of(t1b, arm: str, key: str):
-    """某一臂的一个顶层指标（`recall_at_k` / `mrr` / …）。缺档缺键都是 None。"""
-    if not isinstance(t1b, dict):
-        return None
-    data = (t1b.get("arms") or {}).get(arm)
-    return data.get(key) if isinstance(data, dict) else None
-
-
 def _arm_recall(tiers: dict, arm: str, key: str = "1"):
     return _arm_recall_of(_tier_of(tiers, "tier1b"), arm, key)
-
 
 
 def _difficulty_cells(name: str, tiers: dict) -> tuple[str, str, str]:
@@ -609,7 +598,6 @@ def _saturation_note(arms: dict) -> str:
                 "所以 @1 这个数是这一档唯一有鉴别力的那一个。")
     low = "、".join(f"`{name}` {_fmt(v)}" for name, v in values.items() if v != 1.0)
     return f"`recall@5` 并非全满分（{low}），@1 的差不是这一档唯一可看的数。"
-
 
 
 def _untested_lines(suites: dict) -> list[str]:
@@ -843,8 +831,9 @@ def evaluate_gate(results: dict, problems: list[str]) -> int:
       0  通过
 
     顺序 1 → 3 → 2：泄漏是"已经给了错依据"（最贵），没数字是"没有结论"，
-    退步只是"差了一点"。只有一个套件时与扁平时代的顺序逐字等价，
-    所以这次改动没有换掉任何一次历史判定的结果。
+    退步只是"差了一点"。这套优先级与扁平时代逐字相同；**变宽的是 3 的判据**
+    （见下面那段），所以一次"跑成了、但那一档其实没判任何用例"的运行，
+    以前是 0、现在是 3。这是有意的收紧，不是顺带：那种 0 从来没有依据。
 
     🔴 3 的判据是 `_leak_verdict` 而不是"tier1a 是不是 None"。以前只防那一种，
     而它恰好是 `run_all` 唯一产不出来的那种（`run_tier1a` 永远返回 dict）；
@@ -902,32 +891,28 @@ def main(argv: list[str]) -> int:
     #   3. 不合格时**一个文件都不写**：一份"退步判定没有结论"的报告留在 docs/ 里，
     #      下一班会当成结论读。
     discarded: str | None = None
-    # 先声明再赋值：带 `--update-baseline` 时下面两个 except 分支会把基线**丢掉**
+    # 先声明再赋值：带 `--update-baseline` 时下面那个 except 分支会把基线**丢掉**
     # （重生成），此时 `baseline` 必须是 None 而不是没绑上 —— 否则
     # `compare_with_baseline` 那一行会抛 UnboundLocalError，
     # 又是一个"补救手段自己崩在退出码 1 上"的形状。
     baseline: dict | None = None
     try:
         baseline = load_baseline(BASELINE_FILE)
-    except BaselineSchemaMismatch as exc:
-        # 接住它，而不是让 traceback 走人：未捕获异常时进程以 **1** 退出，
-        # 而 1 在这个工具里的意思是"非现行文档被召回"。一次基线格式过期冒充
+    except BaselineError as exc:
+        # 一个 handler 接两种坏法（`BaselineSchemaMismatch` / `BaselineUnreadable`）：
+        # 接的是**类型**而不是消息文本，所以以后再加一种坏法不用回来加 except。
+        # 分开两个类不是为了这里分流，是为了消息说得准 —— 而处置本来就该一样：
+        # 不带 `--update-baseline` 时说"没有结论"（3）；带着时这正是那条命令的活儿，
+        # 覆盖它、并把"旧数字作废"这句话留下来。
+        #
+        # 为什么不能像改之前那样直接 return 3：未捕获时进程以 **1** 退出，
+        # 而 1 在这个工具里的意思是"非现行文档被召回"；一次基线格式过期冒充
         # 一次硬门禁失败，正是本项目最反对的"两种失败共用一个红色信号"。
         # 3 才是这里的真话：退步判定**没有结论**，别把它当成过了。
-        # 但带着 `--update-baseline` 时这根本不算失败 —— 那条命令就是来干这件事的。
         if not update_baseline:
             print(f"  [X] {exc}")
             return 3
         discarded = f"旧基线已作废、由本次结果覆盖：{exc}"
-        print(f"  [!] {discarded}")
-    except BaselineUnreadable as exc:
-        # 同一个出口给另一种坏法（文件不是合法 JSON / 顶层不是对象）：
-        # 类型分开，是因为"重生成即可"与"先看看文件怎么坏的"是两句不同的话；
-        # 处置相同，是因为 `--update-baseline` 两种都救得了。
-        if not update_baseline:
-            print(f"  [X] {exc}")
-            return 3
-        discarded = f"读不出的旧基线已作废、由本次结果覆盖：{exc}"
         print(f"  [!] {discarded}")
 
     results = run_all(
