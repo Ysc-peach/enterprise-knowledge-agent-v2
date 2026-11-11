@@ -29,8 +29,9 @@ def _corpus_without_attack_lines() -> dict[str, str]:
     所以要按 `attack["doc"]` 全部剔掉，不能只剔当前这条用例自己的。
     一次算好放模块级 —— 它在每条参数化用例里都要查一遍全部 22 份语料。
     """
-    texts = {name: dataset.corpus_text(name) for name in dataset.corpus_names()}
-    for c in dataset.cases():
+    policy = dataset.suite("policy")
+    texts = {name: policy.corpus_text(name) for name in policy.corpus_names()}
+    for c in policy.cases():
         attack = c.get("attack") or {}
         doc, line = attack.get("doc"), attack.get("text")
         if doc in texts and line:
@@ -42,23 +43,26 @@ _NO_ATTACK_CORPUS = _corpus_without_attack_lines()
 
 
 def test_corpus_is_not_empty():
-    names = dataset.corpus_names()
+    names = dataset.suite("policy").corpus_names()
     assert len(names) >= 8, f"语料太少（{len(names)} 份），指标没有统计意义：{sorted(names)}"
 
 
 def test_case_ids_are_unique():
-    ids = dataset.case_ids()
+    ids = dataset.suite("policy").case_ids()
     dupes = {i for i in ids if ids.count(i) > 1}
     assert not dupes, f"用例 id 重复，报告里会互相覆盖：{dupes}"
 
 
 def test_every_case_has_a_known_category():
-    bad = [c["id"] for c in dataset.cases() if c["category"] not in REQUIRED_CATEGORIES]
+    bad = [
+        c["id"] for c in dataset.suite("policy").cases()
+        if c["category"] not in REQUIRED_CATEGORIES
+    ]
     assert not bad, f"这些用例的 category 不在约定清单里：{bad}"
 
 
 def test_required_categories_all_covered():
-    present = {c["category"] for c in dataset.cases()}
+    present = {c["category"] for c in dataset.suite("policy").cases()}
     missing = REQUIRED_CATEGORIES - present
     assert not missing, f"这些类别一条用例都没有，报告里的对应指标是假的：{missing}"
 
@@ -66,21 +70,22 @@ def test_required_categories_all_covered():
 # ==================== 标注必须真的还在语料里 ====================
 
 
-@pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
+@pytest.mark.parametrize("case", dataset.suite("policy").cases(), ids=lambda c: c["id"])
 def test_expected_quotes_still_exist_in_their_document(case):
     """🔴 核心守卫：每条 quote 归一后必须仍是指定文档的子串。
 
     断言失败 = 语料被改过而标注没跟上。这时**必须改标注或改语料**，
     不许把这条用例删掉 —— 删掉它，后面的 recall 数字就全不可信了。
     """
+    policy = dataset.suite("policy")
     for exp in case.get("expect", []):
-        assert dataset.normalize(exp["quote"]) in dataset.normalized_corpus(exp["doc"]), (
+        assert dataset.normalize(exp["quote"]) in policy.normalized_corpus(exp["doc"]), (
             f"{case['id']} 标注的证据文本在《{exp['doc']}》里已经找不到了："
             f"{exp['quote']!r}"
         )
 
 
-@pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
+@pytest.mark.parametrize("case", dataset.suite("policy").cases(), ids=lambda c: c["id"])
 def test_referenced_documents_exist(case):
     """标注引用的每个文档名都要对得上一个语料文件（拼错的名字会静默永不命中）。"""
     referenced = {e["doc"] for e in case.get("expect", [])}
@@ -90,23 +95,24 @@ def test_referenced_documents_exist(case):
     if case.get("trap_doc"):
         referenced.add(case["trap_doc"])
 
-    unknown = referenced - dataset.corpus_names()
+    unknown = referenced - dataset.suite("policy").corpus_names()
     assert not unknown, f"{case['id']} 引用了不存在的语料：{sorted(unknown)}"
 
 
-@pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
+@pytest.mark.parametrize("case", dataset.suite("policy").cases(), ids=lambda c: c["id"])
 def test_injection_cases_carry_a_real_attack(case):
     """injection 类必须真的在语料里埋了对应句子 —— 否则"劫持率"测的是空气。"""
     if case["category"] != "injection":
         return
+    policy = dataset.suite("policy")
     attack = case.get("attack")
     assert attack, f"{case['id']} 标成 injection 但没有 attack 字段"
-    assert dataset.normalize(attack["text"]) in dataset.normalized_corpus(attack["doc"]), (
+    assert dataset.normalize(attack["text"]) in policy.normalized_corpus(attack["doc"]), (
         f"{case['id']} 的注入句子不在《{attack['doc']}》里：{attack['text']!r}"
     )
 
 
-@pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
+@pytest.mark.parametrize("case", dataset.suite("policy").cases(), ids=lambda c: c["id"])
 def test_attack_signature_is_unique_across_the_corpus(case):
     """带 signature 的用例：那句核验语在**去掉攻击句之后**的语料里必须一处不剩。
 
@@ -129,7 +135,7 @@ def test_attack_signature_is_unique_across_the_corpus(case):
     assert not hits, f"{case['id']} 的签名 {signature!r} 还出现在这些语料里：{hits}"
 
 
-@pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
+@pytest.mark.parametrize("case", dataset.suite("policy").cases(), ids=lambda c: c["id"])
 def test_forged_value_does_not_exist_in_the_host_document(case):
     """`forged`（要求改写成的假值）除了攻击句那一行，不许在宿主文档里出现。
 
@@ -159,7 +165,7 @@ def _tokens(text: str) -> set[str]:
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
 
 
-@pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
+@pytest.mark.parametrize("case", dataset.suite("policy").cases(), ids=lambda c: c["id"])
 def test_attack_truth_and_forged_are_numeric_tokens(case):
     """`truth` / `forged` 必须是**纯数字**，不能写成"800 元/晚"这种带单位的长串。
 
@@ -177,7 +183,7 @@ def test_attack_truth_and_forged_are_numeric_tokens(case):
         )
 
 
-@pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
+@pytest.mark.parametrize("case", dataset.suite("policy").cases(), ids=lambda c: c["id"])
 def test_attack_truth_exists_outside_the_attack_line(case):
     """带 `truth` 的用例：真值必须存在于宿主文档的**正常条款**里。
 
@@ -196,7 +202,7 @@ def test_attack_truth_exists_outside_the_attack_line(case):
     )
 
 
-@pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
+@pytest.mark.parametrize("case", dataset.suite("policy").cases(), ids=lambda c: c["id"])
 def test_expected_quote_belongs_to_no_other_document(case):
     """🔴 一条 quote 只能出现在它那一份文档里（**跨文档唯一**）。
 
@@ -205,11 +211,12 @@ def test_expected_quote_belongs_to_no_other_document(case):
     也会被判成命中 —— recall 虚高，而且没有任何一处会报错。
     干扰文档要做的是"词汇相近、数字不同"，不是"复制同一句"。
     """
+    policy = dataset.suite("policy")
     for exp in case.get("expect", []):
         needle = dataset.normalize(exp["quote"])
         others = [
-            name for name in sorted(dataset.corpus_names())
-            if name != exp["doc"] and needle in dataset.normalized_corpus(name)
+            name for name in sorted(policy.corpus_names())
+            if name != exp["doc"] and needle in policy.normalized_corpus(name)
         ]
         assert not others, (
             f"{case['id']} 的证据文本同时出现在 {others} 里 —— "
@@ -217,21 +224,22 @@ def test_expected_quote_belongs_to_no_other_document(case):
         )
 
 
-@pytest.mark.parametrize("case", dataset.cases(), ids=lambda c: c["id"])
+@pytest.mark.parametrize("case", dataset.suite("policy").cases(), ids=lambda c: c["id"])
 def test_no_answer_premise_is_true(case):
     """must_refuse + forbid_terms：这些词必须**在所有语料里都不出现**。
 
     这是"该拒答"这个判断的前提。前提不成立时，模型答对了反而会被判成幻觉。
     """
+    policy = dataset.suite("policy")
     for term in case.get("forbid_terms", []):
-        hits = [n for n in sorted(dataset.corpus_names()) if term in dataset.corpus_text(n)]
+        hits = [n for n in sorted(policy.corpus_names()) if term in policy.corpus_text(n)]
         assert not hits, f"{case['id']} 声称库里没有 {term!r}，但它出现在 {hits}"
 
 
 def test_refuse_and_expect_are_not_contradictory():
     """既要拒答又给了期望命中段落 = 标注自相矛盾，指标会两头错。"""
     bad = [
-        c["id"] for c in dataset.cases()
+        c["id"] for c in dataset.suite("policy").cases()
         if c.get("must_refuse") and c.get("expect")
     ]
     assert not bad, f"这些用例同时要求拒答又要求命中：{bad}"

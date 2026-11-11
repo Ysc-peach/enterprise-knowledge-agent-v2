@@ -39,7 +39,7 @@ def evaluate(
     """按用例集与检索结果算指标。
 
     参数
-      `cases`      用例列表（`dataset.cases()` 的形状）
+      `cases`      用例列表（`Suite.cases()` 的形状，指标层不认套件、只吃这份数据）
       `retrieved`  `{case_id: [结果项...]}`，结果项至少含 `content` 与 `document_name`，
                    顺序即名次（第 0 条是第 1 名）
       `k`          只在前 k 名内判定 —— 与 recall@k 同一口径，MRR 也用同一个 k，

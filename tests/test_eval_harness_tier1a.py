@@ -49,7 +49,7 @@ def test_retired_documents_are_actually_present_and_chunked():
     session_factory = harness.build_session_factory()
     doc_ids = harness.ingest(session_factory)
 
-    assert len(doc_ids) == len(dataset.corpus_names()), "语料没全部灌进去"
+    assert len(doc_ids) == len(dataset.suite("policy").corpus_names()), "语料没全部灌进去"
     with session_factory() as db:
         # 用 `~current_document_condition()` 而不是手抄一遍反条件：
         # 判据只有一个定义源，将来加第三种失效形态时这里会自动跟上。
@@ -92,7 +92,7 @@ def test_tier1a_covers_every_graded_category():
     """每个有期望证据的类别都要真的出现在结果里 —— 少一类就是那一类没测。"""
     out = harness.run_tier1a(k=5)
     expected_categories = {
-        c["category"] for c in dataset.cases() if c.get("expect")
+        c["category"] for c in dataset.suite("policy").cases() if c.get("expect")
     }
 
     assert set(out["per_category"]) == expected_categories, (

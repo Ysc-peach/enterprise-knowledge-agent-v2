@@ -43,6 +43,11 @@ from evaluation import dataset, metrics
 EVAL_KB_NAME = "评测语料库"
 EVAL_USERNAME = "evalbot"
 
+# 🔴 临时常量：本任务只把读取形状换成 Suite，"评测跑哪套语料"还不该由调用方选。
+# Task 2 会把它换成显式的套件参数 —— 留在这里而不是散落各处，是为了让"还剩一处
+# 隐式 policy"grep 一下就能数清。
+POLICY = dataset.suite("policy")
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 # ==================== 后端选择 ====================
@@ -334,7 +339,7 @@ def ingest(session_factory) -> dict[str, int]:
         kb_id = kb.id
 
         doc_ids: dict[str, int] = {}
-        for path in dataset.corpus_files():
+        for path in POLICY.corpus_files():
             text = path.read_text(encoding="utf-8")
             doc = document_repository.create(
                 db,
@@ -388,7 +393,7 @@ def run_tier1a(k: int = 5, backend: str | None = None) -> dict:
     `backend="mysql"` 时关键词路换成生产的全文检索分支，而且**照样不需要 Milvus、
     不需要 key**：它是"真 MySQL 上的数字"最便宜的一条路。
     """
-    cases = list(dataset.cases())
+    cases = list(POLICY.cases())
     with eval_database(backend) as factory:
         with factory() as db:
             user = db.scalar(select(User).where(User.username == EVAL_USERNAME))
@@ -408,7 +413,7 @@ def run_tier1a(k: int = 5, backend: str | None = None) -> dict:
         # 这一档的向量路是替身。不写清楚，1.0 就会被当成"混合检索的成绩"读。
         "vector_path": "stub（本档只量关键词路）",
     }
-    result["corpus_docs"] = len(dataset.corpus_names())
+    result["corpus_docs"] = len(POLICY.corpus_names())
     return result
 
 
@@ -543,7 +548,7 @@ def run_tier1b(k: int = 5, backend: str | None = None) -> dict:
         if not written:
             return _skipped("一条向量都没写进去（语料没切块？），Tier 1b 全部未测")
 
-        cases = list(dataset.cases())
+        cases = list(POLICY.cases())
         arms: dict[str, dict] = {}
         # 🔴 取结果也必须套在 `_eval_collection()` 里。只在写入时切换的话，
         # 四臂查的是生产集合（评测向量根本没写进去），`vector` 臂 recall 会全 0，

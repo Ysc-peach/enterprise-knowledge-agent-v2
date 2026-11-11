@@ -468,7 +468,7 @@ def run_tier2(
             "graded": [],   # 形状与真跑一致，报告侧不用分两种情况读字段
         }
 
-    cases = list(dataset.cases())
+    cases = list(dataset.suite("policy").cases())
     graded = []
     with harness.eval_database(backend) as session_factory:
         dialect = session_factory.kw["bind"].dialect.name
