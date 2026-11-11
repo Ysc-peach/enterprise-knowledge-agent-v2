@@ -242,6 +242,171 @@ def _fmt(value) -> str:
     return "n/a" if value is None else f"{value:.4f}"
 
 
+# 🔴 表格里"没有这个数字"的两种写法，必须区分：
+#   未测   = 该取数的那一档/那个生产者没有产出数字（可能是忘了跑，也可能生产者还没落地）
+#   不适用 = 这个套件按定义就没有这个量（policy 没有干扰标注，hard 组是空集）
+# 两者都不许写成空格，也不许写成 0：留空和 0 分在 markdown 里长得一样，
+# 而"0 分"和"没测"在报告里是两个相反的结论 —— 这个坑本项目踩过（`run_all` 与
+# `harness._skipped` 的 docstring 记着同一条理由）。
+UNMEASURED = "未测"
+NOT_APPLICABLE = "不适用（该套件无干扰标注）"
+
+
+def _cell(value) -> str:
+    """一个可能是 None 的数 → 表格里的一个格。None 变成显式的"未测"而不是 _fmt 的 n/a。
+
+    `n/a` 只在别的地方（分档正文）成立；在跨套件表里"未测"要和别处的未测口径
+    逐字相同，否则读者要在一张表里认两种"没有"。
+    """
+    return UNMEASURED if value is None else _fmt(value)
+
+
+def _has_distractors(name: str) -> bool | None:
+    """这套用例里有没有 `distractor_doc` 标注 —— "不适用"那句话的**真值来源**。
+
+    为什么去读标注而不是写死 `if name == "policy"`：hard 组的定义是用例带了干扰标注，
+    不是"某个套件叫什么"。写死名单的话，Task 11 之后哪怕有人给 policy 补了一条标注，
+    报告还会继续说"不适用" —— 一个会过期的常量比一个空格子更难发现。
+
+    返回 None = **无从判断**（套件还没注册，或它的用例文件还没写；两者都是 Task 8/9/10
+    的交付物）。此时那一格必须写"未测"，不能写"不适用"：后者是在断言一件事不成立，
+    而我们连能不能算都还不知道。
+    """
+    try:
+        cases = dataset.suite(name).cases()
+    except (dataset.UnknownSuite, OSError, ValueError):
+        return None
+    return any(c.get("distractor_doc") for c in cases)
+
+
+def _tier_of(tiers: dict, tier: str) -> dict | None:
+    """取一档的结果；None / 非字典（没跑）一律归一成 None，供下面所有取数函数短路。"""
+    data = tiers.get(tier)
+    return data if isinstance(data, dict) else None
+
+
+def _count_cell(value) -> str:
+    """计数格子（泄漏那一条）。0 只在"查过、确实干净"时出现。
+
+    为什么不写成 `str(value or 0)`：`or 0` 把 None（没数出来）交付成 0（查过，没有），
+    而这一行是整张表里唯一的门禁行 —— 它"看起来通过"必须是真查过的结果。
+    说清楚边界：Tier 1a 这一档今天给不出 None（`metrics.evaluate` 直接 `len(leaks)`），
+    None 是同族形状里的既成事实 —— `harness._skipped` 的 1b 就写着
+    `retired_leak_count=None`。同一个键在一种形状里是 int、在另一种里是 None，
+    取数的那一层不许只防其中一种。
+    """
+    return UNMEASURED if value is None else str(value)
+
+
+def _arm_recall(tiers: dict, arm: str, key: str = "1"):
+    t1b = _tier_of(tiers, "tier1b")
+    if t1b is None:
+        return None
+    return ((t1b.get("arms") or {}).get(arm) or {}).get("recall_by_k", {}).get(key)
+
+
+def _difficulty_cells(name: str, tiers: dict) -> tuple[str, str, str]:
+    """hard / normal / hard − normal 三格。
+
+    唯一的数据源是 Tier 1a 结果里的 `groups`（Task 13 的 `difficulty.split_groups`
+    经由 metrics 落进来的那个键）。这里**不去 import `evaluation.difficulty`**：
+    那个模块要到 Task 13 才存在，现在读它会让每一次 `python -m evaluation.report`
+    当场 ImportError；而"算了返回 0.0000"更坏 —— 那是一条与任何语料都无关的数字。
+    """
+    t1 = _tier_of(tiers, "tier1a")
+    groups = t1.get("groups") if t1 else None
+    if isinstance(groups, dict):
+        hard = (groups.get("hard") or {}).get("recall_at_1")
+        normal = (groups.get("normal") or {}).get("recall_at_1")
+        if hard is not None and normal is not None:
+            delta = hard - normal
+            gain = (
+                # spec §7 第 5 条：两组数字一模一样时，"有干扰项"这件事根本没被量出来。
+                # 这句话必须由渲染层写出来，不能等人想起来写 —— 表格里的 +0.0000
+                # 看上去就是一个"正常的结果"。
+                f"{delta:+.4f}（干扰项未产生可测影响，语料需回工）"
+                if delta == 0 else f"{delta:+.4f}"
+            )
+            return _cell(hard), _cell(normal), gain
+    if _has_distractors(name) is False:
+        return NOT_APPLICABLE, NOT_APPLICABLE, NOT_APPLICABLE
+    return UNMEASURED, UNMEASURED, UNMEASURED
+
+
+def _cross_suite_lines(results: dict) -> list[str]:
+    """spec §4.5 的跨套件汇总表：一行一个不变量，一列一个套件。
+
+    为什么要这张表：本次改造的全部主张是"治理层不绑领域"，而它的证据形态是
+    **同一个数在两套语料上各算一遍**。分档正文按套件重复八段，没人会在
+    那里面看出两套之间的差；这张表就是给"差"看的。
+
+    列由结果里的套件生成，不写死两列 —— 只有一个套件的今天和有两个套件的 Task 9
+    之后必须是同一段代码。没有套件时返回空表：画一张只有列名的表会被读成
+    "已经汇总过了"。
+    """
+    suites = _tiers_by_suite(results)
+    names = list(suites)
+    if not names:
+        return []
+
+    def row(label: str, cells) -> str:
+        return f"| {label} | {' | '.join(cells)} |"
+
+    def per_suite(fn) -> list:
+        return [fn(name, suites[name]) for name in names]
+
+    lines = [
+        "| 不变量 / 指标 | " + " | ".join(f"`{name}`" for name in names) + " |",
+        "| --- | " + " | ".join("---" for _ in names) + " |",
+        row("Tier 1a recall@5 / MRR", per_suite(
+            lambda _, tiers: (
+                UNMEASURED if _tier_of(tiers, "tier1a") is None else
+                f"{_cell(tiers['tier1a'].get('recall_at_k'))} / "
+                f"{_cell(tiers['tier1a'].get('mrr'))}"
+            )
+        )),
+        row("Tier 1b 四臂 recall@1", per_suite(
+            lambda _, tiers: (
+                UNMEASURED if _tier_of(tiers, "tier1b") is None else
+                " / ".join(_cell(_arm_recall(tiers, arm)) for arm, *_ in harness.ARMS)
+            )
+        )),
+        row("非现行文档泄漏（门禁要求为 0）", per_suite(
+            lambda _, tiers: _count_cell(
+                (_tier_of(tiers, "tier1a") or {}).get("retired_leak_count")
+            )
+        )),
+        row("重排 recall@1 收益", per_suite(
+            lambda _, tiers: (
+                f"{_arm_recall(tiers, 'hybrid+rerank') - _arm_recall(tiers, 'hybrid'):+.4f}"
+                if None not in (_arm_recall(tiers, "hybrid"), _arm_recall(tiers, "hybrid+rerank"))
+                else UNMEASURED
+            )
+        )),
+        row("问句-quote 重合率均值（越低越难）", [UNMEASURED] * len(names)),
+    ]
+    hard, normal, delta = ([], [], [])
+    for name in names:
+        h, n, d = _difficulty_cells(name, suites[name])
+        hard.append(h)
+        normal.append(n)
+        delta.append(d)
+    lines += [
+        row("hard 组 recall@1（有干扰项）", hard),
+        row("normal 组 recall@1（无干扰项）", normal),
+        row("hard − normal 差值（干扰项值多少分）", delta),
+    ]
+    return lines
+
+
+# 🔴 "问句-quote 重合率"这一格为什么现在恒为"未测"：它的生产者是
+# `difficulty.suite_overlap(s)`（Task 14），而 `evaluation/difficulty.py` 这个文件
+# 要到 Task 13 才存在。这里刻意**不写取数代码**：现在 import 它 = 每次跑报告都
+# ImportError；`try/except` 兜一个数 = 一张永远好看、永远没来源的表。
+# hard/normal 两行的数据源同理挂在 Task 13 的 `groups` 上 —— 已经在
+# `_difficulty_cells` 里按"结果里有就转录、没有就未测"接好，等 Task 13 供数。
+
+
 def _engine_lines(engine) -> list[str]:
     """把 harness 自报的 `engine` 块逐条渲染 —— 报告的**限定语只能由它生成**。
 
@@ -360,13 +525,40 @@ def _suite_lines(name: str, tiers: dict) -> list[str]:
 def render_markdown(results: dict, compared: list[str]) -> str:
     """人读报告。刻意把"未测项"放在指标前面 —— 先说清楚哪些数不存在。"""
     suites = _tiers_by_suite(results)
+    untested = _untested_lines(suites)
+    if not suites:
+        # 一个套件都没有 = `--suite` 过滤空了、或注册表出问题。这句话必须由报告说：
+        # 少了它，一份只有标题的报告看起来像"跑过了，一切正常"。
+        untested.insert(0, "- **本次没有任何套件结果**（`--suite` 筛完了是空的，"
+                            "或注册表里读不出套件）—— 这不是通过，是没有数字；"
+                            "门禁对此返回 3。")
     lines = [
         f"# 评测报告 {date.today().isoformat()}",
         "",
         "## 未测项（不是 0 分，是没测）",
         "",
-        *_untested_lines(suites),
+        *untested,
     ]
+
+    cross = _cross_suite_lines(results)
+    if cross:
+        lines += [
+            "",
+            "## 跨套件汇总（spec §4.5）",
+            "",
+            "> 这一张表是「两套语料」这件事唯一的交付面：分档正文按套件各写一遍，"
+            "没人能从里面看出两套之间的差。表里每一格都必须有内容 —— "
+            "空格和 `0` 在 markdown 里长得一样，而它们说的是相反的两件事。",
+            "",
+            *cross,
+        ]
+        warnings = leak_warnings(results)
+        if warnings:
+            # spec §4.4 的折法在这里落地：Tier 1b 的泄漏**进报告、不进退出码**。
+            # 报告里没这句话的话，"只警告不判红"就成了"没写"—— 而没人会去翻 stdout。
+            lines += ["", "### Tier 1b 泄漏警告（不参与退出码）", ""]
+            lines += [f"- ⚠️ {w}" for w in warnings]
+
     for name, tiers in suites.items():
         lines += [""] + _suite_lines(name, tiers)
 

@@ -1,0 +1,253 @@
+"""报告渲染层的用例（重点是 Task 7 那张跨套件汇总表）。
+
+为什么单开一个文件而不是塞进 `test_eval_mysql_backend.py`：那个文件的主题是
+"后端可切真 MySQL"，它顺手用了渲染 API 来验证口径自报。本文件的主题完全不同 ——
+**表格里那一格写的是什么**。两者混在一起的最坏后果是：改渲染的人要去理解全文的
+后端语义，而它们唯一的共同点是都调了 `render_markdown`。
+
+三条主张：
+
+1. **不许有空格子**：留空和 0 分在 markdown 里长得一样，这是本项目已经踩过一次的坑
+   （`evaluation/report.py` 的 `_skipped` 与 `run_all` 的 docstring 都记着它）。
+   未测一律渲染成显式的 `未测`，不适用一律写明为什么不适用。
+2. **一格都不能是编出来的**：拿不到的数字写 `未测`，不许用 `0.0000` 占位、
+   也不许去 import 一个还不存在的模块把平均值蒙出来（`difficulty.py` 是 Task 13/14 的
+   交付物 —— 现在读它 = 每次跑报告都 ImportError；蒙一个数 = 更坏）。
+3. **列 = 套件**：表格必须按结果里的套件生成列，而不是写死两列。
+   只有一个套件的今天和有两个套件的 Task 9 之后，同一份代码要都对。
+"""
+
+from evaluation import harness, report
+
+# 行标签里那句"四臂"是个**可证伪的断言**，不是排版。
+_CN_NUMERALS = ("零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十")
+
+
+def _suite_cells(lines: list[str], prefix: str) -> list[str]:
+    """按行首标签找到那一行，只返回**套件格子**（丢掉第一列的行名）。
+
+    为什么必须逐格比：一行有 N 列，`"未测" in 那一行` 会被**别的列**满足，
+    而"哪一列没数"恰恰是这张表唯一要回答的问题。
+    但要说清楚 —— Mutation B（未测 → 0）当初滑过去的真实原因不是断言太宽，
+    是**没有任何用例把 None 喂进"跑成了的那一档"**，于是 `_cell` 的未测分支一次都没被走到；
+    补上那一格的用例见 `test_a_number_that_does_not_exist_inside_a_ran_tier_is_untested`。
+    """
+    row = next(ln for ln in lines if ln.startswith(f"| {prefix}"))
+    return [c.strip() for c in row.strip("|").split("|")][1:]
+
+
+def test_cross_suite_table_has_no_blank_cells(sample_results_two_suites):
+    """留空和 0 分在 markdown 里长得一样 —— 这是已经踩过一次的坑。
+
+    ⚠️ 计划里给的那句断言（`"  " not in ln.replace(" | ", "|")`）**守不住它自己声称的
+    那件事**：一行全空的格子会渲染成 `| 标签 |  |  |`，而 `replace(" | ", "|")` 正好把
+    那两个空格吃掉 —— 实测把 `UNMEASURED` 改成空串，这条照样绿。
+    那句保留（它还能抓"一个格子里打了两个空格"这种排版错），
+    真正钉住"不许留空"的是下面按格子切分的那一条。
+    """
+    md = report.render_markdown(sample_results_two_suites(tier1b=None), [])
+    table = [ln for ln in md.splitlines() if ln.startswith("|")]
+    assert all("  " not in ln.replace(" | ", "|") for ln in table)
+    assert "未测" in md
+    cells = [c.strip() for ln in table for c in ln.strip("|").split("|")]
+    assert all(cells), f"表里有空格子：{[c for c in cells if not c]}"
+
+
+def test_hard_normal_delta_is_rendered(sample_results_two_suites):
+    md = report.render_markdown(sample_results_two_suites(groups=True), [])
+    assert "hard − normal" in md
+
+
+def test_overlap_row_is_labelled_as_difficulty_evidence(sample_results_two_suites):
+    md = report.render_markdown(sample_results_two_suites(), [])
+    assert "问句-quote 重合率" in md
+
+
+def test_the_table_has_one_column_per_suite_in_results_order(sample_results_two_suites):
+    """列必须由结果生成，不能写死 `policy` 与 `manufacturing` 两列。
+    写死的话，Task 9 之前它凭空多一列"未测"，第三个套件出现时它少一列 ——
+    两种情况下表格都在"说话"，而它说的是错的套件集合。"""
+    lines = report._cross_suite_lines(sample_results_two_suites())
+    header = lines[0]
+    assert header.count("|") == 4                 # 标签列 + 两个套件列
+    assert "`policy`" in header and "`manufacturing`" in header
+
+    only_one = sample_results_two_suites()
+    only_one["suites"] = {"policy": only_one["suites"]["policy"]}
+    only_one["requested_suites"] = ["policy"]
+    assert report._cross_suite_lines(only_one)[0].count("|") == 3
+
+
+def test_every_row_label_from_spec_is_present(sample_results_two_suites):
+    """spec §4.5 那八行一行都不许少。
+    少一行不是"信息少一点"，是那一条主张从此没有交付面 —— 而表格是它唯一的出口。"""
+    lines = "\n".join(report._cross_suite_lines(sample_results_two_suites()))
+    for label in (
+        "Tier 1a recall@5 / MRR",
+        "Tier 1b 四臂 recall@1",
+        "非现行文档泄漏",
+        "重排 recall@1 收益",
+        "问句-quote 重合率",
+        "hard 组 recall@1",
+        "normal 组 recall@1",
+        "hard − normal",
+    ):
+        assert label in lines, f"跨套件表少了这一行：{label}"
+
+
+def test_the_arm_count_in_the_row_label_is_the_real_arm_count(sample_results_two_suites):
+    """行标签里那句"四臂"必须是**真的**四臂。
+
+    为什么单独一条：格子是按 `harness.ARMS` 遍历出来的，标签不是。加第五臂时数字会
+    自己变成五个格子，而标签仍然写"四臂" —— 这张表是别人唯一会读的那一处，
+    条数说错比少一列更难被发现。本条测的不是渲染逻辑（上面几条测了），
+    是"散文与取数不许分家"这条项目里已经立过的规矩。
+    """
+    lines = report._cross_suite_lines(sample_results_two_suites())
+    label = next(ln for ln in lines if ln.startswith("| Tier 1b"))
+    assert _CN_NUMERALS[len(harness.ARMS)] + "臂" in label, label
+
+
+def test_a_suite_with_no_tier1a_renders_untested_not_zero(sample_results_two_suites):
+    """🔴 那一格必须是"未测"，而且必须**按列**判。
+
+    `0` 会被读成"泄漏 0 条，很干净"，`0.0000` 会被读成"recall 很差" ——
+    两种都是把"没有数字"交付成一个数字。
+
+    为什么逐格切而不是 `"未测" in 整段`：整段里别处总有"未测"（重合率那一行今天恒为
+    未测），一句宽松的包含断言能把"泄漏格被写成 0"这种变异放过去 —— 实测就是这样。
+    """
+    results = sample_results_two_suites()
+    results["suites"]["manufacturing"]["tier1a"] = None
+    lines = report._cross_suite_lines(results)
+
+    # 泄漏行：第一列是真的 0（跑过、干净），第二列是没跑 —— 两者必须写法不同
+    assert _suite_cells(lines, "非现行文档泄漏") == ["0", "未测"]
+    assert _suite_cells(lines, "Tier 1a recall@5") == ["0.9000 / 0.9000", "未测"]
+    assert all("0.0000" not in ln for ln in lines), lines
+
+
+def test_a_number_that_does_not_exist_inside_a_ran_tier_is_untested(
+    sample_results_two_suites
+):
+    """🔴 Mutation B 的现场：档**跑成了**，但里面那个数本身是 None。
+
+    上面那条只覆盖"整档 None"的短路分支，`_cell` 拿不到任何流量 —— 实测把
+    `_cell` 的 None 分支改成 `"0.0000"`、把重排收益的兜底改成 `"+0.0000"` 时，
+    原来那 12 条全绿（这就是"我的逐行断言太弱"的确切内容）。
+
+    为什么这不是编出来的形状：`evaluation/metrics.py:8` 的口径是"分母为 0 返回
+    None，不返回 0.0"，而 `recall_by_k` 的每个 k 都是独立调 `metrics.evaluate` 算的
+    （`harness.py:593`）—— 某一档里判不上分母的用例集就是 None。
+    `0.0000` 会被读成"检索很差"，`+0.0000` 会被读成"重排没收益"，
+    而它们俩说的都是**没量过**这件事。
+    """
+    results = sample_results_two_suites()
+    t1a = results["suites"]["policy"]["tier1a"]
+    t1a["recall_at_k"] = None      # 分母为 0：metrics 给的是 None，不是 0.0
+    t1a["mrr"] = None
+    results["suites"]["policy"]["tier1b"]["arms"]["hybrid"]["recall_by_k"]["1"] = None
+
+    lines = report._cross_suite_lines(results)
+    assert _suite_cells(lines, "Tier 1a recall@5")[0] == "未测 / 未测"
+    assert _suite_cells(lines, "Tier 1b 四臂")[0] == "0.9000 / 0.8500 / 未测 / 0.7500"
+    # 收益行：减数缺失时**不许**退化成一个看起来像"重排白做了"的 +0.0000
+    assert _suite_cells(lines, "重排 recall@1 收益")[0] == "未测"
+    # 另一列不受影响：证明这些格子是按套件取的，不是整表兜底
+    assert _suite_cells(lines, "Tier 1a recall@5")[1] == "0.9000 / 0.9000"
+    assert all("0.0000" not in ln for ln in lines), lines
+
+
+def test_a_leak_count_that_was_never_measured_is_untested_not_zero(
+    sample_results_two_suites
+):
+    """泄漏格：None 是"没数出来"，0 是"查过、干净"，两者不能共用一个写法。
+
+    这条在改之前是红的：那一格写的是 `str(... get("retired_leak_count") or 0)`，
+    而 `or 0` 就是"未测 → 0"这个变异留在实现里的形态。边界说清楚：Tier 1a 这一档
+    今天给不出 None（`metrics.evaluate` 是 `len(leaks)`），给不出 None 的是**同键的
+    兄弟形状** `harness._skipped`（1b，`retired_leak_count=None`）—— 所以这条守的是
+    渲染层的契约，不是复述一个已发生的故障：泄漏行是这张表里唯一的门禁行，
+    它"看起来通过"不许来自一个没人查过的格子。
+    """
+    results = sample_results_two_suites()
+    results["suites"]["policy"]["tier1a"]["retired_leak_count"] = None
+    lines = report._cross_suite_lines(results)
+    assert _suite_cells(lines, "非现行文档泄漏") == ["未测", "0"], lines
+
+
+def test_policy_renders_not_applicable_for_the_distractor_rows(sample_results_two_suites):
+    """policy 的 hard/normal 两行写"不适用"，而且要把**为什么不适用**写出来。
+
+    这条不是措辞洁癖：hard 组的定义是"有干扰标注的用例"，而 policy 的标注里没有
+    `distractor_doc` 这个字段（spec §7 末段：policy 保持原样当校准尺）。
+    写"未测"是假装有数字待补，写 0 是假装干扰项不值分 ——
+    只有"不适用（该套件无干扰标注）"这句话能被复核（读一遍 cases.jsonl 就知道真假）。
+    """
+    lines = "\n".join(report._cross_suite_lines(sample_results_two_suites()))
+    assert "不适用（该套件无干扰标注）" in lines
+
+
+def test_difficulty_rows_take_their_numbers_from_results_not_from_a_guess(
+    sample_results_two_suites
+):
+    """🔴 重合率与 hard/normal 的取数路径必须**还没接通**，并且因此写成"未测"。
+
+    为什么单开一条：Task 13/14 才建 `evaluation/difficulty.py`。如果现在的渲染层去
+    import 它，`python -m evaluation.report` 会当场 ImportError —— 那至少是响的。
+    真正危险的是另一种写法：`try: ... except Exception: return "0.0000"`，
+    它现在绿、以后"看起来有数字"，而那个数与任何语料都无关。
+    这条钉的是：**manufacturing 那一格必须是未测**（套件还没注册，标注无从判断），
+    而 policy 的必须是"不适用"（读得到 cases.jsonl，那是真的不适用，不是没测）。
+    """
+    lines = report._cross_suite_lines(sample_results_two_suites())
+    overlap = next(ln for ln in lines if "问句-quote 重合率" in ln)
+    assert overlap.count("未测") == 2, overlap
+    assert "0.0000" not in overlap, overlap
+
+
+def test_tier1b_leak_warning_is_in_the_report_but_not_in_the_exit_code(
+    sample_results_two_suites
+):
+    """spec §7 第 5 条：Tier 1b 泄漏"非 0"时**报告里必须有这句警告**，
+    而 `main()` 仍返回 0。断渲染结果、不断退出码 —— 退出码那半边由
+    `tests/test_eval_suites.py::test_tier1b_leak_is_a_warning_not_a_build_failure` 守着。
+    """
+    results = sample_results_two_suites(tier1b_leak=2)
+    md = report.render_markdown(results, [])
+    assert "manufacturing.tier1b" in md
+    assert "spec §4.4" in md, "警告必须自带出处，否则下一个人会'顺手'把它接进退出码"
+
+
+def test_the_untested_section_names_the_suite(sample_results_two_suites):
+    """未测清单要点名套件：只说"Tier 1b 没跑"，两套并排时读者不知道是哪一套没跑，
+    也不知道另一套的数字能不能代表全部。"""
+    md = report.render_markdown(sample_results_two_suites(tier1b=None), [])
+    assert "policy / Tier 1b" in md
+    assert "manufacturing / Tier 1b" in md
+
+
+def test_identical_hard_and_normal_numbers_are_flagged_as_no_effect(
+    sample_results_two_suites
+):
+    """spec §7 第 5 条：两组数字完全相同时必须附一句"干扰项未产生可测影响，语料需回工"。
+
+    为什么这句要由渲染层写：`+0.0000` 单独躺在表里看上去就是"一个正常结果"，
+    而它真正的意思是"这 20 条干扰标注白标了"。等人想起来解释，报告已经发出去了。
+    """
+    results = sample_results_two_suites(groups=True)
+    group = results["suites"]["manufacturing"]["tier1a"]["groups"]
+    group["hard"]["recall_at_1"] = group["normal"]["recall_at_1"] = 0.9
+    lines = "\n".join(report._cross_suite_lines(results))
+    assert "语料需回工" in lines, lines
+
+
+def test_rendering_survives_an_empty_result_set():
+    """`{"suites": {}}` 不许渲染成一张只有表头的表，也不许抛异常。
+    空结果集是 `--suite` 过滤或注册表出问题的产物：报告在这里必须只说"没有数字"。
+    画一张只有列名的表更坏 —— 它看起来像"这一档已经汇总过了"。"""
+    md = report.render_markdown(
+        {"backend": "sqlite", "suites": {}, "requested_suites": []}, []
+    )
+    assert "## 未测项" in md
+    assert not [ln for ln in md.splitlines() if ln.startswith("|")], "空结果集不该画出表格"
