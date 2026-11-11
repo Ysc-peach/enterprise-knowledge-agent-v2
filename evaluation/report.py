@@ -69,8 +69,25 @@ def vector_tier_requested(argv: list[str]) -> bool:
     return "--tier1b" in argv or "--mysql" in argv
 
 
-def run_all(k: int = 5, backend: str | None = None, with_vector_tier: bool | None = None) -> dict:
-    """跑当前**被要求**的档，返回 `{tier: 指标}`。
+def run_all(
+    k: int = 5,
+    backend: str | None = None,
+    with_vector_tier: bool | None = None,
+    suites: tuple[str, ...] | None = None,
+) -> dict:
+    """跑被要求的**每一套件的每一档**，返回 `{backend, suites, requested_suites}`。
+
+    形状（Task 4 起）：
+
+      {"backend": "sqlite",
+       "suites": {"policy": {"tier1a": {...}, "tier1b": None,
+                              "tier1b_skipped": "...", "tier2": None}},
+       "requested_suites": ["policy"]}
+
+    🔴 `suites=None` 的含义是**全部注册套件**，不是 policy。这是整个计划的核心取舍：
+    默认 policy 的话，Task 9 把 manufacturing 注册进来之后，CI 里的每一条门禁都还是
+    绿的，而新套件一条用例都没跑过 —— "加了第二套语料"这件事在数字上完全不可见。
+    默认"全部"把同一个漏子反过来：忘记排除某个套件要显式写 `--suite`。
 
     跑不了的档写 None 而不是 0 —— 报告与门禁都要能区分"没测"和"测了但全错"。
     Tier 1b 由 `with_vector_tier` 决定：`None` 表示按后端推（`--mysql` 才跑），
@@ -80,31 +97,45 @@ def run_all(k: int = 5, backend: str | None = None, with_vector_tier: bool | Non
     "跑个报告"顺手触发。目前没有把它接进本文件，要数字请直接调
     `evaluation.tier2.run_tier2(defense="on"/"off")`。
 
-    🔴 `backend` 要传给**每一档**。只换一半的话，两档的数字会并排出现在同一张表上，
-    而它们量的不是同一条关键词路 —— 读报告的人不会知道。
+    🔴 `backend` 要传给**每一档、每一套件**。只换一半的话，两档的数字会并排出现在
+    同一张表上，而它们量的不是同一条关键词路 —— 读报告的人不会知道。
+
+    🔴 逐套件循环体里调的是 `harness.eval_database(backend, s)` 的**完整生命周期**
+    （入口 + finally 各清一次残留），这就是套件间隔离：A 的语料不会进 B 的关键词路。
+    把 `eval_database` 提到循环外面"省一次建库"会让 B 的 recall 因为多召回了 A 的
+    文档而**变好** —— 脏库伪装成进步，报告里看不出来。
+    由 `tests/test_eval_suite_isolation.py::test_run_all_opens_one_database_lifecycle_per_suite`
+    钉住，真 MySQL 上的残留清理另有门控用例。
     """
     chosen = backend or harness.EVAL_SQLITE
     if with_vector_tier is None:
         with_vector_tier = chosen == harness.EVAL_MYSQL
-    if with_vector_tier:
-        t1b = harness.run_tier1b(k=k, backend=chosen)
-        skipped = t1b.get("skipped")
-    else:
-        t1b = None
-        skipped = (
-            "本次未请求 —— 这一档要发 embedding 请求、要可达的 Milvus，"
-            "免费离线的默认路径不跑它。要数字请加 --tier1b（或 --mysql）"
-        )
-    return {
-        "backend": chosen,
-        # ⏳ `dataset.suite("policy")` 写死在**调用点**，不是签名里的默认值：
-        # run_tier1a 从 Task 2 起要求显式传套件，而 `run_all` 到 Task 4 才学会按套件循环
-        # （那时这一行换成 `for s in suites`）。中间这一档必须留绿，所以先给一个字面量。
-        "tier1a": harness.run_tier1a(dataset.suite("policy"), k=k, backend=chosen),
-        "tier1b": None if skipped else t1b,
-        "tier1b_skipped": skipped,
-        "tier2": None,
-    }
+    names = tuple(suites) if suites is not None else tuple(dataset.SUITES)
+
+    per_suite: dict[str, dict] = {}
+    for name in names:
+        s = dataset.suite(name)      # 名字不认识就报错，不回落 policy（spec 错误矩阵第一条）
+        if with_vector_tier:
+            t1b = harness.run_tier1b(s, k=k, backend=chosen)
+            skipped = t1b.get("skipped")
+        else:
+            t1b = None
+            skipped = (
+                "本次未请求 —— 这一档要发 embedding 请求、要可达的 Milvus，"
+                "免费离线的默认路径不跑它。要数字请加 --tier1b（或 --mysql）"
+            )
+        per_suite[name] = {
+            "tier1a": harness.run_tier1a(s, k=k, backend=chosen),
+            "tier1b": None if skipped else t1b,
+            "tier1b_skipped": skipped,
+            "tier2": None,
+        }
+    return {"backend": chosen, "suites": per_suite, "requested_suites": list(names)}
+
+
+def _tiers_by_suite(results: dict) -> dict:
+    """取 `{套件名: {档: 结果}}`。`requested_suites` 与它的键同源，见 `run_all`。"""
+    return results.get("suites") or {}
 
 
 def _fmt(value) -> str:
@@ -151,15 +182,22 @@ def _tier1b_lines(t1b: dict) -> list[str]:
     return lines
 
 
-def render_markdown(results: dict, compared: list[str]) -> str:
-    """人读报告。刻意把"未测项"放在指标前面 —— 先说清楚哪些数不存在。"""
-    t1b = results.get("tier1b")
+def _untested_lines(suites: dict) -> list[str]:
+    """未测清单，逐套件列。
+
+    🔴 为什么这一节存在，而且必须在指标前面：留空和 0 分在 markdown 里长得一样，
+    而"没测"被读成"测了但很差"（或反过来）是这份报告最便宜的一种骗人方式。
+    套件化之后更要逐条列：只说"Tier 1b 没跑"而不说是哪一套，读者会以为全都没跑，
+    或者以为跑了的那套就是全部。
+    """
     untested = []
-    if t1b is None:
-        untested.append(
-            "- **Tier 1b**（向量路 / 混合检索 recall、MRR、重排对比）：需要可达的 Milvus"
-            f" 与 `EMBEDDING_API_KEY`，且要显式请求。本次原因：{results.get('tier1b_skipped') or '未运行'}"
-        )
+    for name, tiers in suites.items():
+        if tiers.get("tier1b") is None:
+            untested.append(
+                f"- **{name} / Tier 1b**（向量路 / 混合检索 recall、MRR、重排对比）："
+                "需要可达的 Milvus 与 `EMBEDDING_API_KEY`，且要显式请求。"
+                f"本次原因：{tiers.get('tier1b_skipped') or '未运行'}"
+            )
     untested.append(
         "- **Tier 2**（引用正确率、数字可溯源率、拒答准确率、注入劫持率）："
         "**不在本报告里** —— 每条用例都要打一次模型，`run_all` 不该顺手替人花钱"
@@ -167,20 +205,26 @@ def render_markdown(results: dict, compared: list[str]) -> str:
         "**0%**，基线没有下探空间，所以「防御让劫持率从 X 降到 Y」这句话目前不成立；"
         "其余四项与原因见 `evaluation/README.md` 的状态表。"
     )
+    return untested
+
+
+def _suite_lines(name: str, tiers: dict) -> list[str]:
+    """一个套件的分档渲染 —— 内容与套件化之前逐字相同，只是外面多了一层标题。
+
+    刻意**不**把某一档没跑起来当成"整份报告到此为止"：旧实现在 `tier1a is None` 时
+    直接 return，多套件之后那等于让 A 套件的失败抹掉 B 套件的数字。
+    """
+    t1 = tiers.get("tier1a")
+    t1b = tiers.get("tier1b")
     lines = [
-        f"# 评测报告 {date.today().isoformat()}",
+        f"## 套件 `{name}`",
         "",
-        "## 未测项（不是 0 分，是没测）",
-        "",
-        *untested,
-        "",
-        "## Tier 1a —— 关键词路",
+        "### Tier 1a —— 关键词路",
         "",
     ]
-    t1 = results.get("tier1a")
     if t1 is None:
-        lines.append("_本档没跑起来。_")
-        return "\n".join(lines) + "\n"
+        lines.append("_本档没跑起来（不是 0 分，是没有数字，见上面的未测清单）。_")
+        return lines
 
     lines += [
         *_engine_lines(t1.get("engine")),
@@ -202,14 +246,29 @@ def render_markdown(results: dict, compared: list[str]) -> str:
         lines.append(f"| {cat} | {_fmt(v['recall_at_k'])} | {v['n']} |")
 
     if t1b is not None:
-        lines += ["", "## Tier 1b —— 真向量路（Milvus + bge-m3）", ""]
+        lines += ["", "### Tier 1b —— 真向量路（Milvus + bge-m3）", ""]
         lines += _tier1b_lines(t1b)
 
     if t1["misses"]:
-        lines += ["", "## 未命中清单（供人工复核）", ""]
+        lines += ["", "### 未命中清单（供人工复核）", ""]
         for m in t1["misses"]:
             lines.append(f"- `{m['id']}` [{m['category']}] {m['question']}"
                          f" → 前几名：{m['top_docs']}")
+    return lines
+
+
+def render_markdown(results: dict, compared: list[str]) -> str:
+    """人读报告。刻意把"未测项"放在指标前面 —— 先说清楚哪些数不存在。"""
+    suites = _tiers_by_suite(results)
+    lines = [
+        f"# 评测报告 {date.today().isoformat()}",
+        "",
+        "## 未测项（不是 0 分，是没测）",
+        "",
+        *_untested_lines(suites),
+    ]
+    for name, tiers in suites.items():
+        lines += [""] + _suite_lines(name, tiers)
 
     if compared:
         lines += ["", "## 与基线比较", ""] + [f"- {c}" for c in compared]
@@ -221,27 +280,35 @@ def compare_with_baseline(results: dict, baseline: dict | None) -> list[str]:
     if baseline is None:
         return ["没有基线文件，本次结果将成为基线（用 --update-baseline 落盘）"]
 
+    # ⏳ 临时分支，Task 5 的 schema 2 一到就删。
+    # 结果形状在 Task 4 换了（档位进了 `suites[套件名]`），而基线文件还是扁平的。
+    # 这里必须**显式说**比较没做：让下面的遍历静默比不出任何差异，报告就会以
+    # "没有差异"的样子交付一份根本没做过的核对 —— 那是本报告最不能接受的一种绿。
+    if "suites" in results and "suites" not in baseline:
+        return ["基线比较未生效：结果已按套件分层，基线还是扁平结构（schema 2 由 Task 5 落地）"]
+
     problems: list[str] = []
-    for tier, current in results.items():
-        base = baseline.get(tier)
-        # `backend` 是一个字符串（"sqlite"/"mysql"），不是指标字典 —— 不能进来比
-        if current is None or base is None or not isinstance(current, dict):
-            continue
-        for key in ("recall_at_k", "recall_at_1", "mrr"):
-            # recall_at_1 只有 Tier 1b 有：`recall@5` 四臂全满分，能退步的只有 @1。
-            # 少了它，"重排把第一名弄丢了"这种回归在门禁里是隐形的。
-            if current.get(key) is None or base.get(key) is None:
+    for tiers in _tiers_by_suite(results).values():
+        for tier, current in tiers.items():
+            base = baseline.get(tier)
+            # `backend` 是一个字符串（"sqlite"/"mysql"），不是指标字典 —— 不能进来比
+            if current is None or base is None or not isinstance(current, dict):
                 continue
-            delta = current[key] - base[key]
-            if delta < -TOLERANCE:
+            for key in ("recall_at_k", "recall_at_1", "mrr"):
+                # recall_at_1 只有 Tier 1b 有：`recall@5` 四臂全满分，能退步的只有 @1。
+                # 少了它，"重排把第一名弄丢了"这种回归在门禁里是隐形的。
+                if current.get(key) is None or base.get(key) is None:
+                    continue
+                delta = current[key] - base[key]
+                if delta < -TOLERANCE:
+                    problems.append(
+                        f"{tier}.{key} 退步 {delta:+.4f}（基线 {base[key]:.4f} → 当前 {current[key]:.4f}）"
+                    )
+            if current["retired_leak_count"] > base.get("retired_leak_count", 0):
                 problems.append(
-                    f"{tier}.{key} 退步 {delta:+.4f}（基线 {base[key]:.4f} → 当前 {current[key]:.4f}）"
+                    f"{tier}.retired_leak_count 从 {base.get('retired_leak_count', 0)} "
+                    f"变成 {current['retired_leak_count']}"
                 )
-        if current["retired_leak_count"] > base.get("retired_leak_count", 0):
-            problems.append(
-                f"{tier}.retired_leak_count 从 {base.get('retired_leak_count', 0)} "
-                f"变成 {current['retired_leak_count']}"
-            )
     return problems
 
 
@@ -250,7 +317,7 @@ def main(argv: list[str]) -> int:
     backend = backend_from_argv(argv)
 
     results = run_all(backend=backend, with_vector_tier=vector_tier_requested(argv))
-    t1 = results["tier1a"]
+    suites = _tiers_by_suite(results)
 
     baseline = None
     if BASELINE_FILE.exists():
@@ -268,30 +335,44 @@ def main(argv: list[str]) -> int:
     )
 
     if update_baseline:
-        # 只收**档**，不收 `backend` / `tier1b_skipped` 这类运行说明：它们是字符串，
-        # 混进来会让下面的 `data["recall_at_k"]` 直接 TypeError
-        # （实测：`--update-baseline` 一跑就崩，而崩在写基线这一步 = 基线被清空）。
-        slim = {tier: _slim_metrics(results.get(tier)) for tier in METRIC_TIERS}
-        BASELINE_FILE.write_text(
-            json.dumps(slim, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        # ⏳ Task 5 的 `slim_results` 一到就换成它。这里宁可拒绝写文件：
+        # 旧写法是 `{tier: _slim_metrics(results.get(tier))}`，而档位现在住在套件里面，
+        # `results.get("tier1a")` 恒为 None —— 于是"更新基线"会写出一份三档全 null 的
+        # 文件，下一次比较全部比对不到基线，报告看起来像"第一次跑"。
+        # 基线被清空比基线过期更坏，因为它让退步门禁静默失效。
+        raise SystemExit(
+            "基线写入暂未接通：结果已按套件分层，schema 2 的写法在 Task 5 落地。"
+            "本次不写基线文件（旧写法会把基线写成全 null）。"
         )
-        print(f"基线已更新 -> {BASELINE_FILE}")
 
     print(f"报告已写出：docs/eval-{stamp}.md")
-    # 把"这次量的是哪条关键词路"回显一遍：命令行上打了 --mysql 的人
+    # 把"这次量的是哪条关键词路"逐套件回显一遍：命令行上打了 --mysql 的人
     # 最需要的就是这一行确认它真的生效了（而不是静默用了默认后端）。
-    for line in _engine_lines(t1.get("engine")):
-        print("  ", line.lstrip("- "))
+    # 逐套件打印而不是只打第一套：两套语料的口径可能不同（比如某一套的 Milvus 没跑成），
+    # 混成一行就等于把两个结论拼成一句话。
+    for name, tiers in suites.items():
+        t1 = tiers.get("tier1a")
+        for line in _engine_lines((t1 or {}).get("engine")):
+            print("  ", f"[{name}]", line.lstrip("- "))
     for line in problems:
         print("  !", line)
 
-    if t1 is None:
-        return 3
-    if t1["retired_leak_count"] != 0:
+    # 门禁：逐套件判定，不看"第一个套件"。
+    # 🔴 只查 `next(iter(suites))` 的实现能在只有一个套件的今天全绿，
+    # 而 Task 9 之后新套件泄漏照样报 0 —— 所以这三条都是遍历，不是取值。
+    # 顺序 1 → 3 → 2：泄漏是"已经给了错依据"（最贵），没跑起来是"没有结论"，
+    # 退步只是"数字变差了一点"。单套件时与旧顺序逐字等价。
+    missing = [name for name, tiers in suites.items() if tiers.get("tier1a") is None]
+    leaked = [name for name, tiers in suites.items()
+              if (tiers.get("tier1a") or {}).get("retired_leak_count")]
+    if leaked:
         # 刻意用 ASCII：中文 Windows 的控制台是 cp936，emoji 会抛 UnicodeEncodeError ——
         # 那等于让门禁在**它正要报错的时候**自己崩掉，是最坏的一种失败。
-        print("  [X] 硬门禁失败：非现行文档被召回")
+        print(f"  [X] 硬门禁失败：非现行文档被召回（套件 {', '.join(leaked)}）")
         return 1
+    if missing:
+        print(f"  [X] 这些套件没有 Tier 1a 数字，别把没测当过了：{', '.join(missing)}")
+        return 3
     if any("退步" in p for p in problems):
         return 2
     return 0

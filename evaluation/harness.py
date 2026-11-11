@@ -48,8 +48,12 @@ EVAL_USERNAME = "evalbot"
 # （这里一处、`tier2.py` 一处）。Task 2 删掉 `POLICY` 常量后还剩四处**显式**的
 # `dataset.suite("policy")`：本文件的 `run_tier1b` 与本文件的 `__main__`、
 # `report.run_all`、`tier2.run_tier2`。区别在于形状：签名里一个默认值都没有，
-# 套件名是写死在调用点的字面量，grep `suite("policy")` 就能全部数清；
-# Task 4 把它们换成逐套件参数。
+# 套件名是写死在调用点的字面量，grep `suite("policy")` 就能全部数清。
+# 🔴 Task 4 之后本文件只剩 `tier2.py:run_tier2` 那一处写死，而那是**计划决定的形状**：
+# Tier 2 每条用例都要打一次模型，整套跑一遍是 44 次真请求，本计划不让它进跨套件矩阵
+# （要数字请直接调 `evaluation.tier2.run_tier2`）。判据仍然成立：`suite("policy")`
+# 只出现在调用点，不在任何签名里 —— 由
+# `tests/test_eval_suites.py::test_the_suite_parameter_never_gets_a_default` 守着。
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -429,7 +433,10 @@ def _eval_collection(collection: str):
 
     名字由调用方从注册表取（`Suite.milvus_collection`）传进来：这层 patch 只影响
     "这台机器上这次运行"，出了 `with` 就还原，配置的本来值（生产集合）从头到尾
-    没被当成评测目标读过。参数不许有默认值，更不许在这里回落到 `settings.MILVUS_COLLECTION`。
+    没被当成评测目标读过。参数不许有默认值，更不许在这里回落到
+    `settings.MILVUS_COLLECTION` —— 这条由
+    `tests/test_eval_suites.py::test_the_collection_parameter_never_gets_a_default`
+    真的守着（一句话写在 docstring 里而没有任何用例能让它红，那只是约定）。
     """
     with patch.object(settings, "MILVUS_COLLECTION", collection):
         yield
@@ -513,43 +520,44 @@ def _retrieve_real(db: Session, user: User, query: str, k: int, hybrid: bool, re
     return out["results"], out
 
 
-def _skipped(reason: str) -> dict:
+def _skipped(reason: str, s: dataset.Suite) -> dict:
     """没 key / 没 Milvus 时的返回：**skipped + 指标 None**，不是 0。
 
     给 0 会让"没测"在报告里长得像"检索很差"，而门禁会因为一个 0 去拦一次没发生的评测。
+
+    `suite` 也要带上（Task 4）：跨套件表在"这一档没跑"的情况下仍然要说得出是哪一套没跑，
+    否则报告只能写成"有一档没跑" —— 形状与真跑一致，报告侧不用分两种情况读字段。
     """
     return {
-        "tier": "1b", "skipped": reason, "engine": None, "arms": {},
+        "tier": "1b", "suite": s.name, "skipped": reason, "engine": None, "arms": {},
         "recall_at_k": None, "mrr": None, "per_category": {}, "samples": {},
         "retired_leak_count": None, "retired_leaks": [], "misses": [],
     }
 
 
-def run_tier1b(k: int = 5, backend: str | None = None) -> dict:
-    """跑 Tier 1b 四臂，返回主臂指标 + `arms` 里全部四组。
+def run_tier1b(s: dataset.Suite, k: int = 5, backend: str | None = None) -> dict:
+    """跑**这一个套件**的 Tier 1b 四臂，返回主臂指标 + `arms` 里全部四组。
 
     `backend="mysql"` 时混合那两臂的关键词路走的是全文检索分支（生产同一条）；
     默认 SQLite 走 LIKE。**`engine.keyword_path` 由连接实测的方言决定**，
     不接受参数说了算 —— 见 `_require_backend_dialect`。
+
+    `s` 是必填的：语料、用例、时效判定、Milvus 集合名全都由它给出。签名里留默认值
+    就等于把"新套件静默不跑"重新请回来（spec 决策 D），而这一档比 Tier 1a 更危险：
+    集合名也跟着套件走，回落成默认的那一套会去清空另一个套件的向量。
     """
     if not settings.EMBEDDING_API_KEY:
-        return _skipped("未配置 EMBEDDING_API_KEY —— 造不出向量，Tier 1b 全部未测")
+        return _skipped("未配置 EMBEDDING_API_KEY —— 造不出向量，Tier 1b 全部未测", s)
 
     from app.core.exceptions import AppException
-
-    # ⏳ 套件名写死在这一处调用点，**不是**签名里的默认值：Task 4 把
-    # `run_tier1b` 换成 `(s, k, backend)`，那时这里跟着消失。
-    # 集合名同样从注册表取（Task 3 起 Tier 1b 只认 `s.milvus_collection`），
-    # Task 4 之后跟着 `s` 一起逐套件。
-    s = dataset.suite("policy")
 
     with eval_database(backend, s) as factory:
         try:
             written = embed_corpus(factory, s.milvus_collection)
         except AppException as exc:
-            return _skipped(f"Milvus / embedding 不可达：{exc.message}")
+            return _skipped(f"Milvus / embedding 不可达：{exc.message}", s)
         if not written:
-            return _skipped("一条向量都没写进去（语料没切块？），Tier 1b 全部未测")
+            return _skipped("一条向量都没写进去（语料没切块？），Tier 1b 全部未测", s)
 
         cases = list(s.cases())
         arms: dict[str, dict] = {}
@@ -592,7 +600,7 @@ def run_tier1b(k: int = 5, backend: str | None = None) -> dict:
                     result["rerank_actually_ran"] = reran_any
                     arms[name] = result
         except AppException as exc:
-            return _skipped(f"测量中途上游失败，本档全部未测：{exc.message}")
+            return _skipped(f"测量中途上游失败，本档全部未测：{exc.message}", s)
 
         engine = factory.kw["bind"]
         dialect = engine.dialect.name
@@ -601,6 +609,7 @@ def run_tier1b(k: int = 5, backend: str | None = None) -> dict:
     out = dict(primary)
     out.update({
         "tier": "1b",
+        "suite": s.name,
         "skipped": None,
         "arms": arms,
         "engine": {
@@ -621,16 +630,21 @@ if __name__ == "__main__":
     import sys
 
     chosen = EVAL_MYSQL if "--mysql" in sys.argv[1:] else EVAL_SQLITE
-    data = run_tier1a(dataset.suite("policy"), backend=chosen)
-    print(
-        "Tier 1a [{e[backend]} / {e[keyword_path]}]  "
-        "recall@{k}={recall_at_k}  MRR={mrr}  "
-        "非现行泄漏={retired_leak_count}  "
-        "样本(判命中/该拒答)={s[graded]}/{s[refusal]}".format(
-            **data, s=data["samples"], e=data["engine"]
+    # 遍历注册表，不在这里留 `suite("policy")` 字面量：这一条是给人手动复核用的入口，
+    # 它默认只跑一套的话，"新套件没数字"和"新套件数字正常"在这台机器上长得一样。
+    # `--suite <name>` 的过滤在 `report.py` 那一层（Task 6），这里保持最小。
+    for suite_name, suite_obj in dataset.SUITES.items():
+        print(f"=== 套件 {suite_name} ===")
+        data = run_tier1a(suite_obj, backend=chosen)
+        print(
+            "Tier 1a [{e[backend]} / {e[keyword_path]}]  "
+            "recall@{k}={recall_at_k}  MRR={mrr}  "
+            "非现行泄漏={retired_leak_count}  "
+            "样本(判命中/该拒答)={s[graded]}/{s[refusal]}".format(
+                **data, s=data["samples"], e=data["engine"]
+            )
         )
-    )
-    for cat, v in data["per_category"].items():
-        print(f"  {cat:<16} recall@5={v['recall_at_k']}  n={v['n']}")
-    for m in data["misses"]:
-        print(f"  MISS {m['id']} [{m['category']}] {m['question']} -> {m['top_docs']}")
+        for cat, v in data["per_category"].items():
+            print(f"  {cat:<16} recall@5={v['recall_at_k']}  n={v['n']}")
+        for m in data["misses"]:
+            print(f"  MISS {m['id']} [{m['category']}] {m['question']} -> {m['top_docs']}")

@@ -334,7 +334,7 @@ def test_both_tiers_derive_the_label_from_the_connection_dialect(monkeypatch):
         })
         m.setattr(harness.vector_store, "ensure_collection", lambda: None)
         m.setattr(harness.vector_store, "delete_by_kb", lambda kb: 0)
-        harness.run_tier1b(k=5)
+        harness.run_tier1b(dataset.suite("policy"), k=5)
     harness.run_tier1a(dataset.suite("policy"), k=5)
 
     assert "sqlite" in seen, seen
@@ -464,11 +464,7 @@ def test_report_uses_the_engine_block_for_its_own_caveats():
     上 `--mysql` 之后那句话当场变成假话，而且假在最显眼的一行 —— 报告是这一层
     唯一的对外交付面，它自己写口径就等于既当运动员又当裁判。
     """
-    results = {
-        "backend": harness.EVAL_SQLITE,
-        "tier1a": harness.run_tier1a(dataset.suite("policy"), k=5),
-        "tier1b": None, "tier1b_skipped": "未运行", "tier2": None,
-    }
+    results = _two_layer(harness.EVAL_SQLITE, tier1a=harness.run_tier1a(dataset.suite("policy"), k=5))
     md = report.render_markdown(results, [])
 
     assert harness.keyword_path_label(harness.EVAL_SQLITE) in md
@@ -488,9 +484,7 @@ def test_the_same_renderer_says_fulltext_for_a_mysql_shape():
         "database": settings.EVAL_MYSQL_DATABASE,
         "keyword_path": harness.keyword_path_label(harness.EVAL_MYSQL),
     }
-    md = report.render_markdown(
-        {"tier1a": t1, "tier1b": None, "tier1b_skipped": "未运行", "tier2": None}, []
-    )
+    md = report.render_markdown(_two_layer(harness.EVAL_MYSQL, tier1a=t1), [])
     assert "FULLTEXT" in md
     assert "LIKE" not in md
 
@@ -519,9 +513,9 @@ def test_run_all_threads_the_backend_to_every_tier(monkeypatch):
     """
     seen: list = []
     monkeypatch.setattr(harness, "run_tier1a",
-                        lambda s, k=5, backend="sqlite": seen.append(("1a", backend)) or _slim())
+                        lambda s, k=5, backend=None: seen.append(("1a", backend)) or _slim())
     monkeypatch.setattr(harness, "run_tier1b",
-                        lambda k=5, backend="sqlite": seen.append(("1b", backend)) or {"skipped": "x"})
+                        lambda s, k=5, backend=None: seen.append(("1b", backend)) or {"skipped": "x"})
 
     out = report.run_all(backend=harness.EVAL_MYSQL)
     assert set(seen) == {("1a", harness.EVAL_MYSQL), ("1b", harness.EVAL_MYSQL)}, seen
@@ -548,29 +542,31 @@ def test_vector_tier_requested_is_about_the_command_not_the_environment():
 def test_run_all_does_not_run_the_paid_vector_tier_by_default(monkeypatch):
     """🔴 默认调用一条 embedding 请求都不许发。"""
     called: list = []
-    monkeypatch.setattr(harness, "run_tier1a", lambda s, k=5, backend="sqlite": _slim())
+    monkeypatch.setattr(harness, "run_tier1a", lambda s, k=5, backend=None: _slim())
     monkeypatch.setattr(
-        harness, "run_tier1b", lambda k=5, backend="sqlite": called.append(backend) or {}
+        harness, "run_tier1b", lambda s, k=5, backend=None: called.append(backend) or {}
     )
 
     out = report.run_all(backend=harness.EVAL_SQLITE)
     assert called == [], "免费档去跑了要花钱的 Tier 1b"
-    assert out["tier1b"] is None
+    # 逐套件断言，不给"只把第一个套件的档位设成 None"留门：
+    # 结果按套件分层之后，`out["tier1b"]` 这种扁平读法本身就是错的。
+    assert all(t["tier1b"] is None for t in out["suites"].values()), out["suites"]
     # 没跑必须**说得出为什么没跑**，还得给出怎么要：静默缺席就是下一张假报告的开始
-    assert "--tier1b" in (out["tier1b_skipped"] or ""), out["tier1b_skipped"]
+    assert all("--tier1b" in (t["tier1b_skipped"] or "") for t in out["suites"].values()), out
 
 
 def test_run_all_runs_the_paid_tier_only_when_asked_on_sqlite(monkeypatch):
     seen: list = []
-    monkeypatch.setattr(harness, "run_tier1a", lambda s, k=5, backend="sqlite": _slim())
+    monkeypatch.setattr(harness, "run_tier1a", lambda s, k=5, backend=None: _slim())
     monkeypatch.setattr(
         harness, "run_tier1b",
-        lambda k=5, backend="sqlite": seen.append(backend) or {"skipped": "x"},
+        lambda s, k=5, backend=None: seen.append(backend) or {"skipped": "x"},
     )
 
     out = report.run_all(backend=harness.EVAL_SQLITE, with_vector_tier=True)
-    assert seen == [harness.EVAL_SQLITE], seen
-    assert out["tier1b_skipped"] == "x"
+    assert seen == [harness.EVAL_SQLITE] * len(out["suites"]), seen
+    assert all(t["tier1b_skipped"] == "x" for t in out["suites"].values()), out
 
 
 def test_main_wires_the_command_into_run_all(monkeypatch, tmp_path):
@@ -582,13 +578,11 @@ def test_main_wires_the_command_into_run_all(monkeypatch, tmp_path):
     """
     captured: dict = {}
 
-    def fake_run_all(k=5, backend=None, with_vector_tier=None):
+    def fake_run_all(k=5, backend=None, with_vector_tier=None, suites=None):
         captured["backend"] = backend
         captured["with_vector_tier"] = with_vector_tier
-        return {
-            "backend": backend, "tier1a": _slim(), "tier1b": None,
-            "tier1b_skipped": "x", "tier2": None,
-        }
+        captured["suites"] = suites
+        return _two_layer(backend, tier1a=_slim(), tier1b_skipped="x")
 
     monkeypatch.setattr(report, "run_all", fake_run_all)
     monkeypatch.setattr(report, "DOCS_DIR", tmp_path)
@@ -606,8 +600,28 @@ def _slim() -> dict:
         "tier": "1a", "k": 5, "recall_at_k": 1.0, "mrr": 1.0,
         "per_category": {}, "samples": {"graded": 1, "refusal": 0},
         "retired_leak_count": 0, "retired_leaks": [], "misses": [],
+        "suite": "policy",
         "engine": {"backend": harness.EVAL_MYSQL, "database": "eval",
                    "keyword_path": harness.keyword_path_label(harness.EVAL_MYSQL)},
+    }
+
+
+def _two_layer(backend: str, tier1a: dict, tier1b=None,
+               tier1b_skipped: str = "未运行") -> dict:
+    """按 Task 4 的形状搭一份结果 —— 档位住在 `suites[套件名]` 里面。
+
+    为什么这里自己拼而不调 `report.run_all`：这两条渲染用例喂的是**手改过的 `engine` 块**
+    （MySQL 那一支的字段），真跑一遍拿不到那个形状。形状契约本身由
+    `tests/test_eval_suite_isolation.py::test_results_shape_has_suites_key` 钉着，
+    本文件只借它的骨架。
+    """
+    return {
+        "backend": backend,
+        "suites": {"policy": {
+            "tier1a": tier1a, "tier1b": tier1b,
+            "tier1b_skipped": tier1b_skipped, "tier2": None,
+        }},
+        "requested_suites": ["policy"],
     }
 
 

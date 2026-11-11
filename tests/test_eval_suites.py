@@ -154,17 +154,57 @@ def test_the_suite_parameter_never_gets_a_default():
     而它默认吃 policy：新套件注册进来后 CI 照样全绿，却一条它的用例都没跑过 ——
     这正是本计划要防的那类最难发现的错，所以它不能只活在注释里。
     只查 `s`：`backend` 有默认值是另一回事，它决定"这台机器连哪个库"，不决定"量哪套语料"。
+
+    ⚠️ **清单要跟着签名走**：任何函数把套件参数加进签名，就要同时进这个循环 ——
+    `run_tier1b` 在 Task 4 换成了 `(s, k, backend)`，漏掉它的话那句"全部覆盖"就是空话。
     """
     import inspect
 
     from evaluation import harness
 
-    for fn in (harness.ingest, harness.eval_database, harness.run_tier1a):
+    for fn in (
+        harness.ingest,
+        harness.eval_database,
+        harness.run_tier1a,
+        harness.run_tier1b,
+    ):
         param = inspect.signature(fn).parameters.get("s")
         assert param is not None, f"{fn.__name__} 不再收套件参数了 —— 读取方又要自己找语料"
         assert param.default is inspect.Parameter.empty, (
             f"{fn.__name__} 的套件参数带了默认值 {param.default!r}："
             "隐式默认套件回来了（spec 决策 D），新套件会被静默跳过"
+        )
+
+
+def test_the_collection_parameter_never_gets_a_default():
+    """🔴 同上一条的**集合名那一维**：`collection` 参数不许有默认值。
+
+    为什么单开一条而不是并进上面那条：`harness._eval_collection` 的 docstring 写着
+    "参数不许有默认值，更不许在这里回落到 `settings.MILVUS_COLLECTION`"，而在那句话
+    写下时**没有任何用例能让它变红** —— 不能失败的规则是约定，不是标准。
+    Task 2 的变异已经演示过参数重新拿到默认值时约 50 条用例照样绿。
+
+    默认值在这里不是风格问题：`collection="document_chunks_eval"` 会让"忘了传参数"
+    成为一次合法调用，而忘了传的那一层是 Milvus 的**写入与清空** —— 两个套件共用一个
+    集合时上一套件的向量变成这一套件的孤儿（`reset_eval_collection` 的 docstring 记着
+    2026-10-19 那次事故），而回落成配置里的生产集合更是直接清掉别人的向量。
+    """
+    import inspect
+
+    from evaluation import harness
+
+    for fn in (
+        harness._eval_collection,
+        harness.reset_eval_collection,
+        harness.embed_corpus,
+    ):
+        param = inspect.signature(fn).parameters.get("collection")
+        assert param is not None, (
+            f"{fn.__name__} 不再收集合名参数了 —— 名字又要从配置或常量里自己找"
+        )
+        assert param.default is inspect.Parameter.empty, (
+            f"{fn.__name__} 的集合名参数带了默认值 {param.default!r}："
+            "漏传参数不再报错，评测会写进另一个套件（或生产）的集合"
         )
 
 

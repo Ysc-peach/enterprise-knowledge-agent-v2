@@ -79,6 +79,20 @@ def test_retired_documents_are_actually_present_and_chunked():
     assert chunked >= 2, "非现行文档没有切块，检索根本命中不到它们 —— 门禁同样是空转"
 
 
+def test_tier1a_result_names_the_suite_it_measured():
+    """🔴 结果必须自报套件名。
+
+    跨套件报告把好几个套件的数字并排放在同一张表上，而"这个 1.0 是哪套语料的"
+    没有这一行就答不出来 —— 数字脱离语料就没有口径（`harness.run_tier1a` 的
+    docstring 写的正是这件事）。这里按**内容**断言：字段必须在、值必须是那一套的名字，
+    不锁它由哪一行代码写进去。
+    """
+    out = harness.run_tier1a(dataset.suite("policy"), k=5)
+
+    assert out["suite"] == "policy"
+    assert out["corpus_docs"] == len(dataset.suite("policy").corpus_names())
+
+
 def test_tier1a_is_deterministic():
     """同一份语料跑两次必须给同样的数。
 
