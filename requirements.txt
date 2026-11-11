@@ -54,14 +54,39 @@ langchain-openai==1.6.7
 openai==3.31.0
 # httpx2: transitive dependency of openai 3.x (openai._base_client builds its sync
 #   client out of httpx2, not httpx) and of langsmith. Declared explicitly because its
-#   version decides whether the embedding client can be built at all on a Windows box
-#   with a normal NO_PROXY: 2.13.1 feeds every NO_PROXY entry straight to its URL
-#   parser, so the IPv6 literal in `NO_PROXY=...,127.0.0.0/8,[::1],::1` parses as
-#   host "[" + port ":1]" and raises `httpx2.InvalidURL: Invalid port: ':1]'` at
-#   `app.rag.embedding._get_client()` - one failure, no network involved.
-#   Fixed upstream in 2.14.0 (verified on this machine: 2.14.0 / 2.15.0 / 2.16.0 build
-#   a Client, 2.13.1 does not). httpcore2 is pinned by httpx2 itself (==2.16.0), so it
-#   does not need a line of its own.
+#   version decides whether the embedding client can be built at all: 2.13.1 feeds every
+#   NO_PROXY entry straight to its URL parser, so a NO_PROXY that lists an IPv6 literal
+#   (the value measured here: `localhost,.localhost,127.0.0.1,127.0.0.0/8,[::1],::1`)
+#   makes the entry `[::1]` parse as host "[" + port ":1]" and raise
+#   `httpx2.InvalidURL: Invalid port: ':1]'` at `app.rag.embedding._get_client()` -
+#   one failure, no network involved.
+#   THE TRIGGER IS THAT VARIABLE, NOT THE PLATFORM. The variable is injected into this
+#   shell *session*'s process environment and is absent from the User and Machine registry
+#   on this box, so the state is per-session, not machine-level: a clean machine with no
+#   NO_PROXY at all - the usual case - builds a Client on 2.13.1 without crashing. Check
+#   the value (`echo $NO_PROXY`) before trying to reproduce; there is no Windows-specific
+#   bug behind this line.
+#   2.16.0 pinned. 2.14.0 is the *first version this machine could build a Client with* -
+#   local probes on 2026-11-11: 2.13.1 fails, 2.14.0 / 2.15.0 / 2.16.0 pass. That is an
+#   observation about these four builds, not a claim about which upstream release fixed it.
+#   httpcore2 is pinned by httpx2 itself (==2.16.0), so it does not need a line of its own.
+#   WHAT IS STILL UNDECLARED, AND WHY THAT IS ACCEPTABLE: langchain-core, langsmith,
+#   httpcore and anyio. Evidence, not assumption - on 2026-11-11 a throwaway venv built from
+#   requirements-dev.txt (which -r's this file) passed the WHOLE suite (1480 passed /
+#   17 skipped, exit 0) while resolving those four to *newer* builds than the project venv
+#   uses (langchain-core 1.7.7 vs 1.6.11, langsmith 0.14.17 vs 0.14.11, anyio 4.16.0 vs
+#   4.15.1; httpcore resolved to the same 1.0.9). They stay undeclared because each one
+#   enters only through a parent pinned above (langchain-openai + langgraph -> langchain-core
+#   -> langsmith; httpx pins httpcore==1.*; openai / httpx / httpx2 / fastapi all pull anyio),
+#   and no tracked .py file under app/ or tests/ even names them - a repo-wide grep of the
+#   182 tracked .py files for "langchain_core|langsmith|httpcore|anyio" returns zero hits.
+#   First-party code cannot bind to their APIs, so none of them decides which HTTP stack a
+#   call is built on - the one property this task proved can break. httpcore is the closest
+#   call: it is plain httpx's transport, hence the rerank path's. But it is not on the
+#   failure path - the traceback stays inside httpx (_client.py __init__ -> _utils.URLPattern
+#   -> _urls.URL -> _urlparse.normalize_port) and never reaches a transport, so no httpcore
+#   version can change that outcome. That is a dated argument, not a guarantee: if a fresh
+#   install ever turns the suite red, these four names are the first diff to look at.
 httpx2==2.16.0
 pymilvus==3.0.2
 
@@ -72,11 +97,36 @@ pymilvus==3.0.2
 #   It used to live only in requirements-dev.txt, which meant a clean install
 #   from this file alone would hit ImportError on the first rerank call
 #   (the dev file pulls this one in, so tests never caught it).
-#   KNOWN GAP (2026-11-11): the 0.x line has no release that tolerates an IPv6 literal
-#   in NO_PROXY - 0.27.2 and 0.28.1 both raise `Invalid port: ':1]'` before any network
-#   I/O, so `httpx.post()` in the reranker fails on such a machine whatever we pin here.
-#   The fix lives only in httpx2 (>= 2.14.0, see the embedding section above), which this
-#   file cannot substitute for without touching app/rag/reranker.py.
+#   KNOWN GAP - OWNER: tracker task #52 "fix the reranker's proxy-environment fragility"
+#   (2026-11-11; it is a Task 12 leftover, filed for exactly this). Read that task before
+#   believing, extending or deleting this note.
+#     TRIGGER: a `NO_PROXY` that lists an IPv6 literal (same session-injected variable as
+#       the embedding section above - per-session state, not machine-level), so a box with
+#       no such variable never sees this: this pin is not shipping a broken rerank path by
+#       default, it is shipping a path that one environment variable breaks.
+#     SYMPTOM: plain httpx raises `Invalid port: ':1]'` inside Client.__init__, while turning
+#       that variable into proxy mount patterns - before any network I/O.
+#       app/rag/reranker.py:79-80 catches Exception and re-raises it as
+#       AppException(ErrorCode.EMBEDDING_ERROR), so the user-visible result is error code
+#       50007 with the rerank-failed message - NOT an uncaught traceback. Measured here on
+#       2026-11-11: rerank() -> AppException code 50007, cause InvalidURL.
+#       No test can turn this red: every rerank test stubs httpx, and Starlette's TestClient
+#       carries its own transport and does not read the env proxies. Task #52's acceptance
+#       guard (build a Client under an IPv6-literal NO_PROXY and expect no failure) is what
+#       makes it visible to CI; until #52 lands, nothing in this suite retires this note.
+#     MITIGATION (verified 2026-11-11, no code change): unset that variable for the session,
+#       or rewrite it without the IPv6 literal entry, e.g. `NO_PROXY=localhost,127.0.0.1`.
+#       Check with `python -c "import httpx; httpx.Client()"`, which raises only while the
+#       trigger is set. With the rewritten value that probe builds a Client AND a real
+#       rerank call leaves the machine (it came back as HTTP 402 from the provider, wrapped
+#       as 50007 by the same handler) - so the failing part is the environment variable,
+#       not this pin.
+#     WHY A PIN HERE CANNOT FIX IT: the tolerant parser lives in the *other* package
+#       (httpx2 >= 2.14.0, see the embedding section), which reranker.py does not import.
+#       As of 2026-11-11 this index's newest httpx is 0.28.1 (no 1.x published), and the two
+#       0.x builds probed here (0.27.2, 0.28.1) both raise. That last clause is a dated
+#       local observation, not a permanent property of the 0.x line: if a future release
+#       tolerates an IPv6 literal, the one-liner above shows it and task #52 closes this gap.
 httpx==0.28.1
 
 # agent / state machine (Phase 8)
