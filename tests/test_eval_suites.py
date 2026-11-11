@@ -32,11 +32,18 @@
    看起来像测试坏了而不是迁移做完了。
    只剩一份之后，守卫比的不再是"两份像不像"，而是"这一份对不对"。
 6. 缓存键的目录那一维：两个套件、两个目录、同一个文件名，各自读到自己那份正文。
+7. 基线 schema 2（Task 5）：v1 结构被拒绝而不是被静默迁移；`slim_results` 的形状；
+   差异文案带套件前缀；`None` 档不参与退步判定；写出去读回来必须等值。
+   夹具 `sample_results_two_suites` / `sample_baseline` 在 `tests/conftest.py`，
+   Task 6/7 的用例吃的是同一份形状。
+8. 逐套件门禁与 `--suite`（Task 6）：见本文件末尾那一节。
 """
+import json
+
 import pytest
 
 from app.config import settings
-from evaluation import dataset
+from evaluation import dataset, report
 
 # 转发壳契约的**完整**清单，不是示例：六条正好是 `Suite` 类体里那六个读方法。
 # 少查任意一条，就等于给
@@ -287,3 +294,96 @@ def test_corpus_cache_is_keyed_by_directory_not_only_by_document_name(tmp_path):
     assert b.corpus_text("shared-name") == "差旅报销上限 800 元"
     assert a.normalized_corpus("shared-name") == dataset.normalize("差旅报销上限 500 元")
     assert b.normalized_corpus("shared-name") == dataset.normalize("差旅报销上限 800 元")
+
+
+# ==================== 基线 schema 2：套件维度 ====================
+#
+# 这一节测的是"基线怎么读、怎么写、怎么比"，不测数字。
+# 为什么 schema 必须写在文件里并由读的一方**判**：基线是一个可 diff 的文件，
+# 而 diff 不出结构。扁平的 v1 与按套件分层的 v2 都能被 `json.loads` 读成 dict，
+# 静默迁移的结果是每一档都比对不到基线（键形状对不上），报告看起来像"第一次跑"，
+# 而退步门禁在那一刻已经悄悄不再生效。spec 决策 E 选的是另一种做法：
+# **拒绝 + 给出一条能照做的命令**，让人重生成一次基线，让旧数字的去留成为一个
+# 被人看见的决定，而不是代码里的一次自动兼容。
+
+
+def test_v1_baseline_is_rejected_not_migrated(tmp_path):
+    """静默迁移会让"旧基线"继续参与退步判定，而它的键形状已经对不上 ——
+    结果是所有档都比对不到基线，报告看起来像"第一次跑"。"""
+    p = tmp_path / "baseline.json"
+    p.write_text(json.dumps({"tier1a": {"recall_at_k": 1.0}}), encoding="utf-8")
+    with pytest.raises(report.BaselineSchemaMismatch) as exc:
+        report.load_baseline(p)
+    assert "--update-baseline" in str(exc.value)
+
+
+def test_missing_baseline_is_none_not_an_error(tmp_path):
+    """第一次跑没有基线文件，这不是错误：报告要说"本次结果将成为基线"。
+    把它和 schema 不符混成一种失败，新克隆的人第一次跑就会被一句"结构不对"吓住。"""
+    assert report.load_baseline(tmp_path / "does-not-exist.json") is None
+
+
+def test_slim_results_shape(sample_results_two_suites):
+    out = report.slim_results(sample_results_two_suites())
+    assert out["schema"] == 2
+    assert set(out["suites"]) == {"policy", "manufacturing"}
+    assert set(out["suites"]["policy"]) == {"tier1a", "tier1b", "tier2"}
+
+
+def test_slim_results_drops_the_narrative_keys(sample_results_two_suites):
+    """`tier1b_skipped` 是一句**说明**，不是指标。混进基线后它就变成了一个字符串，
+    下一次比较读 `base["recall_at_k"]` 会当场 TypeError —— 而崩在写基线那一步
+    等于把基线清空（这个坑在扁平时代就踩过一次）。"""
+    out = report.slim_results(sample_results_two_suites())
+    assert "tier1b_skipped" not in out["suites"]["policy"]
+    assert "backend" not in out
+    assert "requested_suites" not in out
+
+
+def test_compare_prefixes_the_suite_name(sample_results_two_suites, sample_baseline):
+    """不带套件名的退步文案在多套件下无法定位 —— "tier1a.recall@1 退步"
+    是哪一个套件的？没人知道。"""
+    problems = report.compare_with_baseline(
+        sample_results_two_suites(recall=0.80),
+        sample_baseline(recall=0.90),
+    )
+    assert any(p.startswith("policy.tier1a.") for p in problems)
+    assert any(p.startswith("manufacturing.tier1a.") for p in problems)
+
+
+def test_none_tier_never_counts_as_regression(sample_results_two_suites, sample_baseline):
+    """未测 ≠ 测了但全错。沿用现有 None 口径，只是多套一层。"""
+    problems = report.compare_with_baseline(
+        sample_results_two_suites(tier1b=None), sample_baseline(),
+    )
+    assert not any("tier1b" in p for p in problems)
+
+
+def test_default_sample_results_are_not_a_regression(sample_results_two_suites, sample_baseline):
+    """夹具的默认值必须能"默认对默认比不出问题"。
+    这条是给上面两条用例的地基：如果两份夹具的数字漂了，"没退步"这句话就再也
+    不构成证据 —— 而它正是门禁 0 号退出码的那个形状。"""
+    assert report.compare_with_baseline(sample_results_two_suites(), sample_baseline()) == []
+
+
+def test_a_suite_missing_from_the_baseline_is_named_not_silently_ignored(
+    sample_results_two_suites, sample_baseline
+):
+    """新套件第一次跑没有基线可比，这必须**说出来**。
+    静默跳过 = "报告里没有这一行"，而读者会把它当成"这一套没问题"。"""
+    baseline = sample_baseline()
+    del baseline["suites"]["manufacturing"]
+    problems = report.compare_with_baseline(sample_results_two_suites(), baseline)
+    assert any("manufacturing" in p for p in problems)
+    # 而它不能同时被算成退步：没有基线就没有"退步"这个判断的根据
+    assert not any("退步" in p for p in problems)
+
+
+def test_baseline_round_trips_through_the_file(sample_results_two_suites, tmp_path):
+    """写出去再读回来必须是同一份东西。
+    只测其中一半的话，`slim_results` 与 `load_baseline` 对"什么算合法基线"
+    可以各写一套，而这两处不一致只有在真跑一次 --update-baseline 时才暴露。"""
+    slim = report.slim_results(sample_results_two_suites())
+    p = tmp_path / "baseline.json"
+    p.write_text(json.dumps(slim, ensure_ascii=False, indent=2), encoding="utf-8")
+    assert report.load_baseline(p) == slim

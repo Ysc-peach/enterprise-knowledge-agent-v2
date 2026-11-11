@@ -3,6 +3,10 @@
 用 SQLite 内存库跑测试，绝不碰你的 MySQL：
 通过 dependency_overrides 把 get_db 换成测试 session，
 被测代码一行都不用改。
+
+末尾那两个 `sample_*` 工厂是**跨文件共用**的形状夹具（Tasks 5/6/7 的用例都吃它们），
+不是本次改动引入的惯例：三份假结果各写各的，"报告读的那个形状"就会有三种版本，
+红的时候说不清是实现错了还是夹具错了。
 """
 
 import uuid
@@ -243,5 +247,142 @@ def make_user(client):
             "password": password,
             "headers": {"Authorization": f"Bearer {token}"},
         }
+
+    return _make
+
+
+# ==================== 跨套件评测结果的形状夹具（Tasks 5 / 6 / 7） ====================
+#
+# 为什么放在 conftest 而不是各测试文件里：这三份用例吃的都是**同一个**结构
+# —— `report.run_all` 从 Task 4 起产出的 `{backend, suites, requested_suites}`。
+# 每个文件自己写一份假结果的话，"报告读的形状"就有三种版本：基线比较按 A 写、
+# 门禁按 B 写、渲染按 C 写，红的时候分不清是实现错了还是夹具过期了，
+# 而三个夹具互相矛盾时最坏的结果是"三条都绿、真实形状没人守"。
+#
+# 为什么不复用 `report.run_all` 的真返回值：那些用例要的是**可控的数字**
+# （只有第二个套件泄漏、只有 manufacturing 退步），真跑一遍既连库又拿不到那种组合。
+#
+# 数字与 policy 的真实成绩故意不同（0.9 而不是 1.0）：真数字会把"数字对不对"的
+# 断言混进形状测试里，而这里只保证形状。
+# `manufacturing` 在 Task 9 才注册，所以这里的名字**不需要**注册表里有它 ——
+# 被测的三个函数都只吃结果字典，不查注册表（唯一的例外见 report._has_distractors）。
+
+SAMPLE_SUITES = ("policy", "manufacturing")
+
+
+def _sample_tier1a(name: str, recall: float, *, groups: bool = False) -> dict:
+    tier1a = {
+        "tier": "1a", "suite": name, "k": 5,
+        "recall_at_k": recall, "mrr": recall,
+        "retired_leak_count": 0, "retired_leaks": [], "misses": [],
+        "per_category": {"policy_fact": {"recall_at_k": recall, "n": 10}},
+        "samples": {"graded": 10, "refusal": 2},
+        "corpus_docs": 4,
+        "engine": {
+            "backend": "sqlite", "database": ":memory:",
+            "keyword_path": "SQLite LIKE 子串匹配（只测了字面匹配，"
+                            "与生产的全文检索不是同一条路）",
+            "vector_path": "stub（本档只量关键词路）",
+        },
+    }
+    if groups:
+        # Task 13 的 `difficulty.split_groups` 落到 `metrics` 结果里的那个键。
+        # 只有 manufacturing 有干扰标注，所以 hard 组挂在这套上：policy 那两行
+        # 要能渲染成"不适用"，而不是跟着有数字。
+        tier1a["groups"] = {
+            "hard": {"n": 20, "recall_at_1": recall - 0.20, "recall_at_k": recall - 0.10},
+            "normal": {"n": 40, "recall_at_1": recall, "recall_at_k": recall},
+        }
+    return tier1a
+
+
+def _sample_tier1b(name: str, recall: float, leak: int) -> dict:
+    arms = {}
+    for i, arm in enumerate(("vector", "vector+rerank", "hybrid", "hybrid+rerank")):
+        arms[arm] = {
+            "tier": "1b", "suite": name, "arm": arm, "k": 5,
+            "recall_at_k": recall, "mrr": recall,
+            "recall_by_k": {"1": recall - 0.05 * i, "3": recall, "5": recall},
+            "retired_leak_count": leak, "retired_leaks": [], "misses": [],
+            "per_category": {}, "samples": {"graded": 10, "refusal": 2},
+            "rerank_actually_ran": "rerank" in arm,
+        }
+    return {
+        **arms["hybrid+rerank"],
+        "suite": name, "skipped": None, "arms": arms,
+        "recall_at_1": arms["hybrid+rerank"]["recall_by_k"]["1"],
+        "engine": {
+            "backend": "mysql", "database": "enterprise_kb_eval",
+            "vector_path": "real milvus", "keyword_path": "MySQL FULLTEXT ngram",
+            "collection": f"document_chunks_eval_{name}",
+            "embedding_model": "bge-m3", "vectors_written": 70,
+            "rerank_model": "bge-reranker-v2-m3",
+        },
+    }
+
+
+@pytest.fixture
+def sample_results_two_suites():
+    """`run_all` 的两套件结果。关键字按需变形，默认值 = "两套都跑成了"。
+
+    `tier1b=True` 表示跑成了（给了指标字典）；传 `None` 表示**没跑**（报告与门禁
+    都要能区分"没测"和"测了但全错"，所以这里必须能把 None 显式造出来）；
+    传一个字典表示"就用这份"。做成三值而不是默认 None，是因为 Tasks 6/7 的大多数
+    用例都需要一档真实存在的 Tier 1b 数字，只有个别用例要"没测"。
+    """
+
+    def _make(*, recall: float = 0.9, tier1b=True, groups: bool = False,
+              tier1b_leak: int = 0) -> dict:
+        suites = {}
+        for name in SAMPLE_SUITES:
+            t1b = _sample_tier1b(name, recall, tier1b_leak) if tier1b is True else tier1b
+            suites[name] = {
+                "tier1a": _sample_tier1a(name, recall, groups=groups and name == "manufacturing"),
+                "tier1b": t1b,
+                # 没跑要**说得出为什么没跑**：这份说明会进报告的未测清单
+                "tier1b_skipped": None if t1b else "本次未请求 —— 要数字请加 --tier1b",
+                "tier2": None,
+            }
+        return {
+            "backend": "mysql" if tier1b else "sqlite",
+            "suites": suites,
+            "requested_suites": list(SAMPLE_SUITES),
+        }
+
+    return _make
+
+
+@pytest.fixture
+def sample_baseline():
+    """schema 2 的基线文件内容：`{schema, suites: {name: {tier: slim}}}`。
+
+    与 `sample_results_two_suites` 同源（同一套 builder、同一组默认数字），
+    所以"默认对默认"必须比不出任何退步 —— 一旦两条夹具各写各的数字，
+    `compare_with_baseline` 的"没退步"这条断言就会因为夹具漂移而红，
+    而那种红会被误读成实现坏了。
+    slim 的键形状（只有 5 个指标键）是**故意**比结果窄的：
+    `backend` / `tier1b_skipped` 这类运行说明不进基线。
+    """
+
+    def _make(*, recall: float = 0.9, tier1b=True, tier1b_leak: int = 0) -> dict:
+        suites = {}
+        for name in SAMPLE_SUITES:
+            t1a = _sample_tier1a(name, recall)
+            t1b = _sample_tier1b(name, recall, tier1b_leak) if tier1b is True else None
+            suites[name] = {
+                "tier1a": {
+                    "recall_at_k": t1a["recall_at_k"], "mrr": t1a["mrr"],
+                    "recall_at_1": None, "retired_leak_count": 0,
+                    "samples": t1a["samples"],
+                },
+                "tier1b": None if t1b is None else {
+                    "recall_at_k": t1b["recall_at_k"], "mrr": t1b["mrr"],
+                    "recall_at_1": t1b["recall_at_1"],
+                    "retired_leak_count": t1b["retired_leak_count"],
+                    "samples": t1b["samples"],
+                },
+                "tier2": None,
+            }
+        return {"schema": 2, "suites": suites}
 
     return _make

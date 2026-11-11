@@ -2,9 +2,10 @@
 
 退出码是这个小工具的全部意义：
   0  达标
-  1  🔴 硬门禁失败（非现行文档被召回）—— 不是"质量差"，是"给了错依据"
-  2  指标相对基线退步超过容差
-  3  该跑的档没跑起来（依赖缺失），报告里会是 null —— 别把"没测"当"过了"
+  1  🔴 硬门禁失败（**任一**套件的非现行文档被召回）—— 不是"质量差"，是"给了错依据"
+  2  指标相对基线退步超过容差（差异文案带套件前缀，见 `compare_with_baseline`）
+  3  该跑的档没跑起来（依赖缺失）或基线结构不是 `BASELINE_SCHEMA`，报告里会是 null
+     —— 别把"没测"当"过了"
 
 为什么基线要提交进仓库：没有它，"recall 从 0.94 掉到 0.88" 这句话没人说得出口，
 只能靠印象。基线是一个可 diff 的文件，退步就是一次可指认的变更。
@@ -28,9 +29,67 @@ DOCS_DIR = ROOT.parent / "docs"
 # 一条用例的抖动就是 5 个百分点 —— 语料扩到百条级别后应该把它收紧到 1 个点。
 TOLERANCE = 0.02
 
-# 基线里存的**档**。`results` 里还有 `backend`、`tier1b_skipped` 这类运行说明，
+# 基线文件的**结构版本**。
+# 为什么要有这个数而不是"读出来能用就行"：Task 4 把结果改成了按套件分层
+# （`{suites: {name: {tier: ...}}}`），而 v1 的基线是扁平的 `{tier: ...}` ——
+# 两种形状都能被 `json.loads` 读成 dict，靠"读得到的键"根本分不出来。
+# 少了这一层判定，v1 基线的每一档都会比对不到（`baseline.get(tier)` 全是 None），
+# 于是 `compare_with_baseline` 静默返回空列表，报告写着"没有退步"，
+# 而实际上退步门禁已经不再生效 —— 这是本项目最反对的那种绿。
+# 换 schema 的正确动作是**重生成**：`python -m evaluation.report --update-baseline`。
+# spec 决策 E 明写"不做静默迁移"，理由就是让旧数字的去留成为一个被人看见的决定。
+BASELINE_SCHEMA = 2
+
+# 基线里存的**档**。`suites[套件名]` 里还有 `tier1b_skipped` 这类运行说明，
 # 它们是字符串，不是指标 —— 按这个名单收，比按"isinstance 一下"收更不容易漏。
 METRIC_TIERS = ("tier1a", "tier1b", "tier2")
+
+
+class BaselineSchemaMismatch(RuntimeError):
+    """基线文件的结构版本不是代码期望的那个。
+
+    独立类型而不是裸 ValueError：调用方（`main`）要能只接这一种失败，
+    而 `json.loads` 的 `JSONDecodeError`、读文件的 `OSError` 与"形状不对"是三件事 ——
+    把它们混成一句"基线读不了"，人就不知道该重生成还是该去修文件。
+    """
+
+
+def load_baseline(path: Path) -> dict | None:
+    """读基线并**校验结构**。文件不存在 → None（第一次跑，不是错误）。
+
+    这里刻意不兼容 v1：见 `BASELINE_SCHEMA` 上方那段。报错信息必须自带
+    `--update-baseline` 那句话，因为看到这个错的人需要的不是"为什么错"，
+    而是"下一步敲什么"。
+    """
+    path = Path(path)
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("schema") != BASELINE_SCHEMA:
+        raise BaselineSchemaMismatch(
+            f"基线结构不是 schema {BASELINE_SCHEMA}（当前 {data.get('schema')!r}）。"
+            "请用 `python -m evaluation.report --update-baseline` 重生成 —— "
+            "本计划不做静默迁移，理由见 spec 决策 E。"
+        )
+    return data
+
+
+def slim_results(results: dict) -> dict:
+    """结果 → 基线：`{schema, suites: {name: {tier: 几个数}}}`。
+
+    只收 `METRIC_TIERS` 这三档，不收 `backend` / `tier1b_skipped` / `requested_suites`：
+    它们是"这次怎么跑的"的说明文字，不是可比对的指标；混进来会让下一次比较
+    拿字符串当 dict 取 `["recall_at_k"]`，直接 TypeError（扁平时代实测过）。
+    没跑成的档保持 None —— 基线里的 null 就是"这一档当时没有数字"，
+    比较的一方据此跳过，而不是拿 0 去比。
+    """
+    return {
+        "schema": BASELINE_SCHEMA,
+        "suites": {
+            name: {tier: _slim_metrics(tiers.get(tier)) for tier in METRIC_TIERS}
+            for name, tiers in _tiers_by_suite(results).items()
+        },
+    }
 
 
 def _slim_metrics(data) -> dict | None:
@@ -276,23 +335,30 @@ def render_markdown(results: dict, compared: list[str]) -> str:
 
 
 def compare_with_baseline(results: dict, baseline: dict | None) -> list[str]:
-    """返回差异说明列表；非空且含退步时由 main() 决定退出码。"""
+    """返回差异说明列表；非空且含退步时由 main() 决定退出码。
+
+    文案一律以 `"<套件名>.<档>.<指标>"` 开头：不带套件名的"tier1a.recall@1 退步"
+    在多套件下无法定位是哪一个套件的，而"哪个套件退步了"正是这句话唯一有用的部分。
+
+    两层遍历而不是"取第一个套件"：只查一处等于给其余套件留了免检通道 ——
+    Task 6 的门禁用例（只有第二个套件泄漏）钉的就是同一种形状。
+    """
     if baseline is None:
         return ["没有基线文件，本次结果将成为基线（用 --update-baseline 落盘）"]
 
-    # ⏳ 临时分支，Task 5 的 schema 2 一到就删。
-    # 结果形状在 Task 4 换了（档位进了 `suites[套件名]`），而基线文件还是扁平的。
-    # 这里必须**显式说**比较没做：让下面的遍历静默比不出任何差异，报告就会以
-    # "没有差异"的样子交付一份根本没做过的核对 —— 那是本报告最不能接受的一种绿。
-    if "suites" in results and "suites" not in baseline:
-        return ["基线比较未生效：结果已按套件分层，基线还是扁平结构（schema 2 由 Task 5 落地）"]
-
     problems: list[str] = []
-    for tiers in _tiers_by_suite(results).values():
-        for tier, current in tiers.items():
-            base = baseline.get(tier)
-            # `backend` 是一个字符串（"sqlite"/"mysql"），不是指标字典 —— 不能进来比
-            if current is None or base is None or not isinstance(current, dict):
+    for suite_name, tiers in _tiers_by_suite(results).items():
+        base_suites = baseline.get("suites", {}).get(suite_name)
+        if base_suites is None:
+            # 新套件第一次跑没有可比的东西。这必须**写出来**：静默 continue 之后
+            # 报告里既没有它的数字也没有"为什么没有"，读者只会看到一片空白。
+            problems.append(f"{suite_name}：基线里没有这个套件，本次结果将成为它的基线")
+            continue
+        for tier in METRIC_TIERS:
+            current, base = tiers.get(tier), base_suites.get(tier)
+            # None = 这一档没跑成（或未测）。未测不参与判定，也**不参与"没有退步"**：
+            # 那条区分由退出码 3 和报告的未测清单负责，不是由这里假装通过负责。
+            if current is None or base is None:
                 continue
             for key in ("recall_at_k", "recall_at_1", "mrr"):
                 # recall_at_1 只有 Tier 1b 有：`recall@5` 四臂全满分，能退步的只有 @1。
@@ -302,12 +368,15 @@ def compare_with_baseline(results: dict, baseline: dict | None) -> list[str]:
                 delta = current[key] - base[key]
                 if delta < -TOLERANCE:
                     problems.append(
-                        f"{tier}.{key} 退步 {delta:+.4f}（基线 {base[key]:.4f} → 当前 {current[key]:.4f}）"
+                        f"{suite_name}.{tier}.{key} 退步 {delta:+.4f}"
+                        f"（基线 {base[key]:.4f} → 当前 {current[key]:.4f}）"
                     )
-            if current["retired_leak_count"] > base.get("retired_leak_count", 0):
+            # 泄漏用 .get 而不是下标：skipped 形状的 `retired_leak_count` 是 None，
+            # 拿它去比大小会 TypeError —— 而崩在比较这一步等于把整份报告带走。
+            leak, base_leak = current.get("retired_leak_count"), base.get("retired_leak_count") or 0
+            if leak is not None and leak > base_leak:
                 problems.append(
-                    f"{tier}.retired_leak_count 从 {base.get('retired_leak_count', 0)} "
-                    f"变成 {current['retired_leak_count']}"
+                    f"{suite_name}.{tier}.retired_leak_count 从 {base_leak} 变成 {leak}"
                 )
     return problems
 
@@ -319,9 +388,15 @@ def main(argv: list[str]) -> int:
     results = run_all(backend=backend, with_vector_tier=vector_tier_requested(argv))
     suites = _tiers_by_suite(results)
 
-    baseline = None
-    if BASELINE_FILE.exists():
-        baseline = json.loads(BASELINE_FILE.read_text(encoding="utf-8"))
+    try:
+        baseline = load_baseline(BASELINE_FILE)
+    except BaselineSchemaMismatch as exc:
+        # 接住它，而不是让 traceback 走人：未捕获异常时进程以 **1** 退出，
+        # 而 1 在这个工具里的意思是"非现行文档被召回"。一次基线格式过期冒充
+        # 一次硬门禁失败，正是本项目最反对的"两种失败共用一个红色信号"。
+        # 3 才是这里的真话：退步判定**没有结论**，别把它当成过了。
+        print(f"  [X] {exc}")
+        return 3
     problems = compare_with_baseline(results, baseline)
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -335,15 +410,14 @@ def main(argv: list[str]) -> int:
     )
 
     if update_baseline:
-        # ⏳ Task 5 的 `slim_results` 一到就换成它。这里宁可拒绝写文件：
-        # 旧写法是 `{tier: _slim_metrics(results.get(tier))}`，而档位现在住在套件里面，
-        # `results.get("tier1a")` 恒为 None —— 于是"更新基线"会写出一份三档全 null 的
-        # 文件，下一次比较全部比对不到基线，报告看起来像"第一次跑"。
-        # 基线被清空比基线过期更坏，因为它让退步门禁静默失效。
-        raise SystemExit(
-            "基线写入暂未接通：结果已按套件分层，schema 2 的写法在 Task 5 落地。"
-            "本次不写基线文件（旧写法会把基线写成全 null）。"
+        # 写的是 `slim_results(results)`，不是 `results`：完整结果里带着 `engine`、
+        # `misses`、`retired_leaks` 这些每次运行都会变的东西，进基线就等于让基线文件
+        # 每次都被重写 —— "基线是一个可 diff 的文件"这句话随之作废（diff 不出信息了）。
+        BASELINE_FILE.write_text(
+            json.dumps(slim_results(results), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
         )
+        print(f"基线已更新 -> {BASELINE_FILE}")
 
     print(f"报告已写出：docs/eval-{stamp}.md")
     # 把"这次量的是哪条关键词路"逐套件回显一遍：命令行上打了 --mysql 的人
