@@ -180,6 +180,43 @@ SUITES: dict[str, Suite] = {
             "no_answer", "injection", "conflict", "freshness",
         }),
     ),
+    # 第二套语料（Task 9 注册，Ruling 20：注册即落地 16 条**真**用例，不留空文件）。
+    # 空 `cases_mfg.jsonl` 会让 `run_all` 的默认"全部套件"循环当场撞上 Task 4/7 修好的
+    # 空转门禁（graded==0 或 verdict None → 退出码 3）——那是正确行为，但意味着
+    # "只注册、不供用例"的提交方式根本不可能绿。所以这一条与用例文件同一次落地。
+    #
+    # 时效名单的**名字以 task-8-fix-report §1 为准**，不是计划书 5 周前写的
+    # `hazmat-handling-old` / `tooling-register-v1`（那两份从未落地，Ruling 12：
+    # 语料是 25 份 / 137+ 块的既有事实，改数字不改语料）。`test_every_non_current_document_actually_exists_in_the_corpus`
+    # 会当场红给一个不存在的名字——这条守卫就是为这一步准备的：名单里每一个名字
+    # 都在 `corpus_mfg/` 里、正文完整可读，泄漏门禁量的才是真东西。
+    # 5 对取代 + 1 份到期废止 = 6 份非现行文档，与 policy 的 7 份同量级，
+    # 稀释问题（`dataset.py` 上方 🔴 注释）在这一套上同样成立。
+    "manufacturing": Suite(
+        name="manufacturing",
+        corpus_dir=ROOT / "corpus_mfg",
+        cases_file=ROOT / "cases_mfg.jsonl",
+        # 必须与 policy 的 `document_chunks_eval` 不同名（前缀同、名字异）：
+        # 共集合 = 上一套件的向量变这一套件的孤儿，还撞 Task 3 的
+        # `test_collection_names_are_distinct_across_suites`。
+        milvus_collection="document_chunks_eval_mfg",
+        superseded_by={
+            "cnc-turning-revB": "cnc-turning-revC",
+            "heat-treatment-tempering-revA": "heat-treatment-tempering",
+            "iqc-inspection-2023": "iqc-inspection",
+            "welding-sop-aluminum-v1": "welding-sop-aluminum",
+            "injection-process-350-revB": "injection-process-350",
+        },
+        retired={
+            # hazmat-2023 是**到期废止**（物料撤销后未另立承接文本），
+            # 没有一对一的 successor，进不了 superseded_by——口径同 policy 的三份 retired。
+            "hazmat-handling-2023": datetime(2026, 6, 2),
+        },
+        required_categories=frozenset({
+            "policy_fact", "policy_boundary", "term_lookup",
+            "no_answer", "injection", "conflict", "freshness",
+        }),
+    ),
 }
 
 
