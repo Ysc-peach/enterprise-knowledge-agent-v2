@@ -9,6 +9,11 @@
 
 为什么基线要提交进仓库：没有它，"recall 从 0.94 掉到 0.88" 这句话没人说得出口，
 只能靠印象。基线是一个可 diff 的文件，退步就是一次可指认的变更。
+
+命令行：`python -m evaluation.report [--mysql] [--tier1b] [--update-baseline]
+[--suite <name>]...`。`--suite` 可重复；**不给就是全部注册套件**（不是 policy ——
+方向反过来的话，新注册的那一套会在 CI 里一条用例都不跑而全员仍绿）。
+基线的结构版本写在文件里（`BASELINE_SCHEMA`），不认识就拒绝比较，不做静默迁移。
 """
 
 from __future__ import annotations
@@ -19,6 +24,11 @@ from datetime import date
 from pathlib import Path
 
 from evaluation import dataset, harness
+
+# 重新导出：CLI 层要能只接这一种失败并给出"可用套件"列表。
+# 不做别名就得在调用方写 `dataset.UnknownSuite`，那等于让 report 的用法错误
+# 依赖另一个模块的内部命名 —— 而 `suites_from_argv` 抛的就是它。
+UnknownSuite = dataset.UnknownSuite
 
 ROOT = Path(__file__).resolve().parent
 BASELINE_FILE = ROOT / "baseline.json"
@@ -112,6 +122,37 @@ def backend_from_argv(argv: list[str]) -> str:
     前置条件见 `evaluation/README.md`。
     """
     return harness.EVAL_MYSQL if "--mysql" in argv else harness.EVAL_SQLITE
+
+
+def suites_from_argv(argv: list[str]) -> tuple[str, ...] | None:
+    """`--suite <name>` 可以重复；**没给就是 None = 全部注册套件**。
+
+    🔴 默认值的方向是这个任务的中心：默认 policy 会让 Task 9 注册进来的新套件
+    在 CI 里一条用例都不跑、而且没有任何一条用例会红 —— 那正是整份计划要防的错。
+    所以"要不要跑全部"由调用方（`run_all`）解释 `None`，这里不做任何补充。
+
+    名字当场对着注册表校验：拼错在这里就是一句"可用套件有哪些"，
+    而不是等第一套语料灌完、进到第二套时才抛异常（那时报告已经花掉了钱和时间）。
+    """
+    names: list[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--suite":
+            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                # 报成 UnknownSuite 而不是 ValueError：未捕获的 ValueError 让进程
+                # 以 1 退出，而 1 在本工具里专指"废止文档被召回"。
+                raise UnknownSuite(
+                    f"--suite 后面要跟一个套件名；可用套件：{sorted(dataset.SUITES)}"
+                )
+            names.append(argv[i + 1])
+            i += 2
+            continue
+        i += 1
+    if not names:
+        return None
+    for name in names:
+        dataset.suite(name)          # 未知 → UnknownSuite，消息里带可用列表
+    return tuple(names)
 
 
 def vector_tier_requested(argv: list[str]) -> bool:
@@ -381,12 +422,87 @@ def compare_with_baseline(results: dict, baseline: dict | None) -> list[str]:
     return problems
 
 
+def leak_warnings(results: dict) -> list[str]:
+    """Tier 1b 各臂的非现行泄漏 —— **警告，不进退出码**。
+
+    spec §4.4 的取舍：Tier 1b 要真 MySQL + 真 Milvus + 嵌入 key。把它压进退出码，
+    "外部依赖没跑成"和"废止文档漏了"就共用同一个红色信号，而那是本项目最反对的
+    失败形状（分不清"没测"与"测出问题"）。折法是这一句：**报得响亮，但不判红。**
+
+    逐套件、逐臂列，不是只列第一套：`arms` 里 `vector` 臂漏了而主臂没漏，恰恰是
+    "时效过滤只在关键词路生效、向量路没生效"的那种形状 —— 只看主臂会当场放过它。
+    没跑（None）的档一条都不生成：给"没测"写一句"泄漏 0"会被读成"查过，干净"。
+    """
+    warnings: list[str] = []
+    for name, tiers in _tiers_by_suite(results).items():
+        t1b = tiers.get("tier1b")
+        if not isinstance(t1b, dict):
+            continue
+        leaking = {
+            arm: (data.get("retired_leak_count") or 0)
+            for arm, data in (t1b.get("arms") or {}).items()
+            if (data.get("retired_leak_count") or 0) > 0
+        }
+        total = t1b.get("retired_leak_count") or 0
+        if not (total or leaking):
+            continue
+        arms = "、".join(f"{arm}({n})" for arm, n in sorted(leaking.items())) or "主臂"
+        warnings.append(
+            f"{name}.tier1b 非现行文档被召回 {total} 条（臂：{arms}）"
+            "—— 警告：本档不参与退出码，理由见 spec §4.4"
+        )
+    return warnings
+
+
+def evaluate_gate(results: dict, problems: list[str]) -> int:
+    """退出码。🔴 每一档都是**遍历套件**，不是取 `suites` 的第一个键。
+
+      1  任一套件的 Tier 1a 泄漏非 0（硬门禁：给了错依据）
+      3  任一套件该有 Tier 1a 数字却是 None，或这次一个套件都没跑
+      2  基线比较里有退步
+      0  通过
+
+    顺序 1 → 3 → 2：泄漏是"已经给了错依据"（最贵），没数字是"没有结论"，
+    退步只是"差了一点"。只有一个套件时与扁平时代的顺序逐字等价，
+    所以这次改动没有换掉任何一次历史判定的结果。
+
+    `not suites` 也算 3：`--suite` 过滤、注册表为空、调用方传了 `()` 都会走到这里，
+    而"什么都没测"返回 0 等于给一次空跑发绿牌 —— CI 里最难发现的就是这种绿。
+    """
+    suites = _tiers_by_suite(results)
+    missing = [name for name, tiers in suites.items() if tiers.get("tier1a") is None]
+    leaked = [name for name, tiers in suites.items()
+              if (tiers.get("tier1a") or {}).get("retired_leak_count")]
+
+    if leaked:
+        # 刻意用 ASCII：中文 Windows 的控制台是 cp936，emoji 会抛 UnicodeEncodeError ——
+        # 那等于让门禁在**它正要报错的时候**自己崩掉，是最坏的一种失败。
+        # 点名**全部**泄漏的套件：只报第一个的话，修的人查完一套就以为修完了，
+        # 另一套还在漏，而退出码仍然非 0，他会以为自己已经修好了。
+        print(f"  [X] 硬门禁失败：非现行文档被召回（套件 {', '.join(leaked)}）")
+        return 1
+    if missing or not suites:
+        print("  [X] 别把没测当过了：这些套件没有 Tier 1a 数字 "
+              f"{', '.join(missing) if missing else '（本次一个套件都没跑）'}")
+        return 3
+    if any("退步" in p for p in problems):
+        return 2
+    return 0
+
+
 def main(argv: list[str]) -> int:
     update_baseline = "--update-baseline" in argv
     backend = backend_from_argv(argv)
+    try:
+        suites = suites_from_argv(argv)
+    except UnknownSuite as exc:
+        print(f"  [X] {exc}")
+        return 3
 
-    results = run_all(backend=backend, with_vector_tier=vector_tier_requested(argv))
-    suites = _tiers_by_suite(results)
+    results = run_all(
+        backend=backend, with_vector_tier=vector_tier_requested(argv), suites=suites
+    )
+    by_suite = _tiers_by_suite(results)
 
     try:
         baseline = load_baseline(BASELINE_FILE)
@@ -424,32 +540,18 @@ def main(argv: list[str]) -> int:
     # 最需要的就是这一行确认它真的生效了（而不是静默用了默认后端）。
     # 逐套件打印而不是只打第一套：两套语料的口径可能不同（比如某一套的 Milvus 没跑成），
     # 混成一行就等于把两个结论拼成一句话。
-    for name, tiers in suites.items():
+    for name, tiers in by_suite.items():
         t1 = tiers.get("tier1a")
         for line in _engine_lines((t1 or {}).get("engine")):
             print("  ", f"[{name}]", line.lstrip("- "))
     for line in problems:
         print("  !", line)
+    # Tier 1b 的泄漏走这一条，不走退出码（spec §4.4）：
+    # 同一句"有东西漏了"在两档里的分量不一样，硬把它们绑成一个信号就会互相污染。
+    for warning in leak_warnings(results):
+        print("  !", warning)
 
-    # 门禁：逐套件判定，不看"第一个套件"。
-    # 🔴 只查 `next(iter(suites))` 的实现能在只有一个套件的今天全绿，
-    # 而 Task 9 之后新套件泄漏照样报 0 —— 所以这三条都是遍历，不是取值。
-    # 顺序 1 → 3 → 2：泄漏是"已经给了错依据"（最贵），没跑起来是"没有结论"，
-    # 退步只是"数字变差了一点"。单套件时与旧顺序逐字等价。
-    missing = [name for name, tiers in suites.items() if tiers.get("tier1a") is None]
-    leaked = [name for name, tiers in suites.items()
-              if (tiers.get("tier1a") or {}).get("retired_leak_count")]
-    if leaked:
-        # 刻意用 ASCII：中文 Windows 的控制台是 cp936，emoji 会抛 UnicodeEncodeError ——
-        # 那等于让门禁在**它正要报错的时候**自己崩掉，是最坏的一种失败。
-        print(f"  [X] 硬门禁失败：非现行文档被召回（套件 {', '.join(leaked)}）")
-        return 1
-    if missing:
-        print(f"  [X] 这些套件没有 Tier 1a 数字，别把没测当过了：{', '.join(missing)}")
-        return 3
-    if any("退步" in p for p in problems):
-        return 2
-    return 0
+    return evaluate_gate(results, problems)
 
 
 if __name__ == "__main__":

@@ -592,6 +592,12 @@ def test_main_wires_the_command_into_run_all(monkeypatch, tmp_path):
     assert report.main(["--tier1b"]) == 0
     assert captured["with_vector_tier"] is True, captured
     assert captured["backend"] == harness.EVAL_SQLITE, captured
+    # 不给 `--suite` 时必须传 **None**（= 全部注册套件），不能在这里替它填一个默认值：
+    # `main` 里写一次 `suites or ("policy",")` 就等于把"新套件静默不跑"重新装回命令行。
+    assert captured["suites"] is None, captured
+
+    assert report.main(["--tier1b", "--suite", "policy"]) == 0
+    assert captured["suites"] == ("policy",), captured
 
 
 def _slim() -> dict:

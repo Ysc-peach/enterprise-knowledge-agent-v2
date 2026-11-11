@@ -387,3 +387,125 @@ def test_baseline_round_trips_through_the_file(sample_results_two_suites, tmp_pa
     p = tmp_path / "baseline.json"
     p.write_text(json.dumps(slim, ensure_ascii=False, indent=2), encoding="utf-8")
     assert report.load_baseline(p) == slim
+
+
+# ==================== 逐套件门禁与 --suite（Task 6） ====================
+#
+# 门禁段被抽成 `report.evaluate_gate(results, problems)`，这里的用例**直接调它**：
+# 跑 `main()` 会写 docs/、写 evaluation/results/、还可能打网络，
+# 而这三件事都与"退出码算得对不对"无关。
+
+
+def gate_exit(results: dict, baseline=None) -> int:
+    """按给定的结果（和可选基线）算一次退出码。"""
+    return report.evaluate_gate(results, report.compare_with_baseline(results, baseline))
+
+
+def test_gate_fails_when_only_the_second_suite_leaks(sample_results_two_suites):
+    """🔴 本任务的全部意义在这一条。只查 suites 字典第一个键的实现
+    （`next(iter(...))`）能过掉其他所有用例。"""
+    results = sample_results_two_suites()
+    results["suites"]["manufacturing"]["tier1a"]["retired_leak_count"] = 1
+    assert gate_exit(results) == 1
+
+
+def test_gate_passes_when_every_suite_leak_zero(sample_results_two_suites):
+    assert gate_exit(sample_results_two_suites()) == 0
+
+
+def test_gate_names_every_leaking_suite(sample_results_two_suites, capsys):
+    """两套都泄漏时报错要**同时点名两套**。
+    只报第一个的实现能让退出码正确、信息不全 —— 修的人据此只查一套，
+    另一套还在漏，而他已经认为自己在修了。
+    所以这里断的是**打印出来的那句话**，不只是退出码：码对、名字少一个是同一种故障。
+    """
+    results = sample_results_two_suites()
+    for tiers in results["suites"].values():
+        tiers["tier1a"]["retired_leak_count"] = 3
+
+    assert gate_exit(results) == 1
+    printed = capsys.readouterr().out
+    assert "policy" in printed, printed
+    assert "manufacturing" in printed, printed
+
+
+def test_tier1b_leak_is_a_warning_not_a_build_failure(sample_results_two_suites):
+    """spec §4.4：把 Tier 1b 纳入退出码 = 让"外部依赖没跑成"与"废止文档漏了"
+    共用同一个红色信号，而那是本项目最反对的失败形状。"""
+    results = sample_results_two_suites(tier1b_leak=2)
+    assert gate_exit(results) == 0
+    assert any("manufacturing.tier1b" in w for w in report.leak_warnings(results))
+
+
+def test_a_tier_that_did_not_run_is_not_reported_as_clean(sample_results_two_suites):
+    """Tier 1b 没跑（None）时 `leak_warnings` 必须**闭嘴**，而不是写一条"泄漏 0"。
+    "0" 在这里会被读成"检查过，没问题" —— 那是把没测包装成通过。"""
+    assert report.leak_warnings(sample_results_two_suites(tier1b=None)) == []
+
+
+def test_gate_returns_three_when_a_suite_has_no_tier1a(sample_results_two_suites):
+    """有套件该有数字却是 None → 3，别把没测当过了（沿用扁平时代的语义，只是逐套件）。"""
+    results = sample_results_two_suites()
+    results["suites"]["manufacturing"]["tier1a"] = None
+    assert gate_exit(results) == 3
+
+
+def test_gate_returns_two_on_a_regression(sample_results_two_suites, sample_baseline):
+    assert gate_exit(sample_results_two_suites(recall=0.80), sample_baseline(recall=0.90)) == 2
+
+
+def test_gate_treats_an_empty_suite_selection_as_no_verdict(sample_results_two_suites):
+    """`{"suites": {}}` 不是"全部通过"，是"什么都没测"。
+    `--suite` 过滤一旦能产出空集合，`return 0` 就等于给一次空跑发了绿牌。"""
+    results = sample_results_two_suites()
+    results["suites"] = {}
+    results["requested_suites"] = []
+    assert gate_exit(results) == 3
+
+
+def test_leak_hard_gate_outranks_a_regression(sample_results_two_suites, sample_baseline):
+    """两套同时"泄漏 + 退步"时报 1 不报 2：1 是"已经给了错依据"，
+    2 只是"数字变差了"。CI 的作者据这句话决定先修哪个。"""
+    results = sample_results_two_suites(recall=0.80)
+    results["suites"]["policy"]["tier1a"]["retired_leak_count"] = 1
+    assert gate_exit(results, sample_baseline(recall=0.90)) == 1
+
+
+def _stub_suite(name: str) -> dataset.Suite:
+    """一个够进注册表的最小套件。**只配合 `monkeypatch.setitem` 用**（teardown 还原），
+    所以它不会污染那些遍历注册表的长期守卫 —— 那正是本文件
+    `test_corpus_cache_is_keyed_by_directory_not_only_by_document_name` 拒绝往
+    `SUITES` 里塞东西的原因：塞了不还原=污染，还原=只在本用例内可见。
+    """
+    return dataset.Suite(
+        name=name, corpus_dir=dataset.ROOT / "corpus",
+        cases_file=dataset.ROOT / "cases.jsonl",
+        milvus_collection=f"document_chunks_eval_{name}",
+        superseded_by={}, retired={}, required_categories=frozenset(),
+    )
+
+
+def test_suites_from_argv_is_repeatable_and_rejects_unknown(monkeypatch):
+    """`--suite` 可重复、顺序保留、不认识就报错并列出可用的。
+
+    第二个名字用 `monkeypatch.setitem` 临时挂进注册表：`manufacturing` 是 Task 9 的
+    交付物，而**校验必须打在注册表上** —— 这正是想要的行为：拼错的名字要在这里当场
+    报错（一句话就能改），而不是等 `run_all` 灌完第一套语料、进到第二套时才抛。
+    所以这里的夹具不是妥协，它测的就是"注册表是唯一名单"这一条。
+    """
+    monkeypatch.setitem(dataset.SUITES, "manufacturing", _stub_suite("manufacturing"))
+    assert report.suites_from_argv(["--suite", "policy"]) == ("policy",)
+    assert report.suites_from_argv(
+        ["--suite", "policy", "--suite", "manufacturing"]
+    ) == ("policy", "manufacturing")
+    assert report.suites_from_argv([]) is None
+    with pytest.raises(report.UnknownSuite, match="policy"):
+        report.suites_from_argv(["--suite", "nope"])
+
+
+def test_suites_from_argv_treats_a_missing_value_as_unknown_suite():
+    """`--suite` 后面没名字：报成"不认识这个套件名 + 可用列表"，
+    而不是让 argparse/ValueError 的 traceback 以退出码 1 走人 ——
+    1 在本工具里专指"废止文档被召回"，一次拼写错误不该冒充硬门禁失败。"""
+    with pytest.raises(report.UnknownSuite, match="可用套件"):
+        report.suites_from_argv(["--suite"])
