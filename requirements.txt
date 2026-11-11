@@ -107,20 +107,36 @@ pymilvus==3.0.2
 #     SYMPTOM: plain httpx raises `Invalid port: ':1]'` inside Client.__init__, while turning
 #       that variable into proxy mount patterns - before any network I/O.
 #       app/rag/reranker.py:79-80 catches Exception and re-raises it as
-#       AppException(ErrorCode.EMBEDDING_ERROR), so the user-visible result is error code
+#       AppException(ErrorCode.EMBEDDING_ERROR), so the function-level symptom is error code
 #       50007 with the rerank-failed message - NOT an uncaught traceback. Measured here on
 #       2026-11-11: rerank() -> AppException code 50007, cause InvalidURL.
-#       No test can turn this red: every rerank test stubs httpx, and Starlette's TestClient
-#       carries its own transport and does not read the env proxies. Task #52's acceptance
+#       Do not read that as "the caller sees 50007": reranker.rerank has exactly one call site
+#       in app/ (app/services/vector_service.py:319), and the code around it
+#       (app/services/vector_service.py:318-322) catches this AppException and degrades to
+#       rerank_skipped_reason="failed" - so /api/search and /api/chat answer code 0 with
+#       reranked=false and the vector-score ordering kept. That is the documented contract
+#       ("rerank is a bonus; a rerank blip must never make the answer fail", spelled out at
+#       app/services/vector_service.py:301-316 with its rationale for treating embedding
+#       failures the opposite way), and it is the same silent-degradation shape this repo
+#       already documents elsewhere: the only trace is one logger.warning line.
+#       No test can turn this red, and that is mechanical rather than coincidental. Of the 24
+#       tests in tests/test_rerank.py: 16 replace reranker.rerank wholesale before httpx is
+#       reached (15 through the env fixture at tests/test_rerank.py:77, plus the end-to-end
+#       case at tests/test_rerank.py:421), 6 stub reranker.httpx.post itself so no Client is
+#       ever constructed (tests/test_rerank.py:200 :222 :234 :252 :263 :283), and the last 2
+#       never enter the rerank path at all (tests/test_rerank.py:291 is config validation,
+#       :302 stubs vector_service.search). So not one test builds a real httpx client on this
+#       path. The API-level tests do not close the gap either: Starlette's TestClient carries
+#       its own transport and does not read the env proxies. Task #52's acceptance
 #       guard (build a Client under an IPv6-literal NO_PROXY and expect no failure) is what
 #       makes it visible to CI; until #52 lands, nothing in this suite retires this note.
 #     MITIGATION (verified 2026-11-11, no code change): unset that variable for the session,
 #       or rewrite it without the IPv6 literal entry, e.g. `NO_PROXY=localhost,127.0.0.1`.
 #       Check with `python -c "import httpx; httpx.Client()"`, which raises only while the
 #       trigger is set. With the rewritten value that probe builds a Client AND a real
-#       rerank call leaves the machine (it came back as HTTP 402 from the provider, wrapped
-#       as 50007 by the same handler) - so the failing part is the environment variable,
-#       not this pin.
+#       rerank call leaves the machine and comes back answered by the provider (whatever the
+#       answer is, a non-200 goes through the same handler, app/rag/reranker.py:83-84, and is
+#       wrapped as 50007) - so the failing part is the environment variable, not this pin.
 #     WHY A PIN HERE CANNOT FIX IT: the tolerant parser lives in the *other* package
 #       (httpx2 >= 2.14.0, see the embedding section), which reranker.py does not import.
 #       As of 2026-11-11 this index's newest httpx is 0.28.1 (no 1.x published), and the two
