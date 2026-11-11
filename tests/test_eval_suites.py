@@ -460,8 +460,7 @@ def test_the_baseline_fixture_is_the_shape_the_producer_writes(
         sample_baseline()["suites"]
 
 
-# ==================== 逐套件门禁与 --suite（Task 6） ====================
-#
+# ==================== 逐套件门禁与 --suite（Task 6） ====================#
 # 门禁段被抽成 `report.evaluate_gate(results, problems)`，这里的用例**直接调它**：
 # 跑 `main()` 会写 docs/、写 evaluation/results/、还可能打网络，
 # 而这三件事都与"退出码算得对不对"无关。
@@ -692,3 +691,122 @@ def test_the_equals_form_still_validates_and_still_rejects_an_empty_value(monkey
         report.suites_from_argv(["--suite="])
     with pytest.raises(report.UnknownSuite, match="policy"):
         report.suites_from_argv(["--suite=nope"])
+
+
+# ==================== 基线在**跑之前**读（Task 16 会当面撞上的那面墙） ====================
+#
+# 三条主张，都关于"唯一的补救手段写在那个手段救不了的失败之后"这一件事：
+#
+# 1. `--update-baseline` 是本文件对"基线结构过期"给出的**指定**出路（报错消息里
+#    就是这一句命令）。而 `main` 把 `load_baseline` 放在 `run_all` 之后、
+#    把 `return 3` 放在 `if update_baseline:` 那段写盘**之前** —— 于是照着报错
+#    去敲的人得到的是：同一句报错、退出码 3、文件一个字节没变。
+#    唯一的出路是手删 `evaluation/baseline.json`，而那正是"旧数字的去留"这个
+#    本设计声明必须是**被人看见的决定**（spec 决策 E）—— 删文件不是决定，是事故。
+# 2. 顺序还带来一次白烧：`--mysql` / `--tier1b` 的 embedding 花费在基线被验证**之前**
+#    就付掉了，然后因为 3 号退出码什么都不写地带走。
+# 3. `load_baseline` 当时只判 `schema` 一个字段。坏 JSON 与非 dict 的顶层分别以
+#    `JSONDecodeError` / `AttributeError` 冒出 → 未捕获 → 进程退出码 **1**，
+#    而 1 在本文件里专指"非现行文档被召回"（docstring 第 5 行）。
+#    一次基线文件坏了冒充一次硬门禁失败，正是这套退出码设计反对的形状。
+
+V1_BASELINE = '{"tier1a": {"recall_at_k": 1.0}}'
+CORRUPT_BASELINES = ("{ 不是 JSON", "[1, 2, 3]", '"一个字符串"')
+
+
+def test_update_baseline_regenerates_a_schema_mismatched_baseline(
+    monkeypatch, tmp_path, sample_results_two_suites, capsys
+):
+    """🔴 报错里那句"请用 --update-baseline 重生成"必须**真的**能重生成。"""
+    results = sample_results_two_suites()
+    baseline_file = stub_main_run(monkeypatch, tmp_path, results, None)
+    baseline_file.write_text(V1_BASELINE, encoding="utf-8")
+    before = baseline_file.read_bytes()
+
+    assert report.main(["--update-baseline"]) == 0, capsys.readouterr().out
+    assert baseline_file.read_bytes() != before, "文件一个字节没动 —— 报错指的路是死路"
+    assert report.load_baseline(baseline_file)["schema"] == report.BASELINE_SCHEMA
+    # 旧数字作废这件事必须**留下话**，而不是静默覆盖（spec 决策 E 的"被人看见"）
+    printed = capsys.readouterr().out
+    assert "基线结构不是 schema" in printed, printed
+
+
+@pytest.mark.parametrize("corrupt_body", CORRUPT_BASELINES)
+def test_a_corrupt_or_non_dict_baseline_is_rescued_by_update_baseline_too(
+    monkeypatch, tmp_path, sample_results_two_suites, corrupt_body
+):
+    """坏文件与非 dict 的顶层同样要能被 `--update-baseline` 救回来。
+
+    只对 schema 不符开这个口子是不够的：那三种坏形状今天连"读"这一步都过不去，
+    而以 `BaselineSchemaMismatch` 之外的异常冒出时，`main` 的 except 根本接不住。
+    """
+    baseline_file = stub_main_run(monkeypatch, tmp_path, sample_results_two_suites(), None)
+    baseline_file.write_text(corrupt_body, encoding="utf-8")
+
+    assert report.main(["--update-baseline"]) == 0
+    assert report.load_baseline(baseline_file)["schema"] == report.BASELINE_SCHEMA
+
+
+@pytest.mark.parametrize("corrupt_body", CORRUPT_BASELINES)
+def test_a_corrupt_baseline_exits_3_not_1(
+    monkeypatch, tmp_path, sample_results_two_suites, corrupt_body
+):
+    """🔴 坏基线要说"没有结论"（3），不许以未捕获异常的形式冒充硬门禁失败（1）。"""
+    calls: list = []
+    monkeypatch.setattr(report, "run_all",
+                        lambda **kw: calls.append(kw) or sample_results_two_suites())
+    baseline_file = tmp_path / "baseline.json"
+    baseline_file.write_text(corrupt_body, encoding="utf-8")
+    monkeypatch.setattr(report, "BASELINE_FILE", baseline_file)
+    monkeypatch.setattr(report, "DOCS_DIR", tmp_path / "docs")
+    monkeypatch.setattr(report, "RESULTS_DIR", tmp_path / "results")
+
+    assert report.main([]) == 3, f"{corrupt_body!r} 走漏成了别的退出码"
+    assert calls == [], "基线读不成之前就开跑了"
+
+
+def test_an_unusable_baseline_is_validated_before_the_expensive_run(
+    monkeypatch, tmp_path, sample_results_two_suites
+):
+    """🔴 顺序守卫：先验证基线，再花钱。
+
+    `run_all` 在 `--mysql` 下是"建库 + 灌语料 + 四臂真 embedding"。改之前它跑在
+    `load_baseline` 前面，于是基线过期的一次运行先烧完钱、再 return 3、什么都不写 ——
+    一条 `--update-baseline` 都救不了，因为写盘在那之后。
+    """
+    calls: list = []
+    monkeypatch.setattr(report, "run_all",
+                        lambda **kw: calls.append(kw) or sample_results_two_suites())
+    baseline_file = tmp_path / "baseline.json"
+    baseline_file.write_text(V1_BASELINE, encoding="utf-8")
+    monkeypatch.setattr(report, "BASELINE_FILE", baseline_file)
+    monkeypatch.setattr(report, "DOCS_DIR", tmp_path / "docs")
+    monkeypatch.setattr(report, "RESULTS_DIR", tmp_path / "results")
+
+    assert report.main(["--mysql"]) == 3
+    assert calls == [], "基线还没验就把钱花了"
+    assert not (tmp_path / "results").exists(), "一次没有结论的运行不该留下结果文件"
+    assert not (tmp_path / "docs").exists(), "同上，报告也不写"
+
+
+def test_load_baseline_rejects_a_non_dict_json_without_attribute_error(tmp_path):
+    """顶层是数组 / 字符串时，不许冒 `AttributeError`（`data.get` 在那里会炸）。"""
+    for body in CORRUPT_BASELINES:
+        p = tmp_path / "baseline.json"
+        p.write_text(body, encoding="utf-8")
+        with pytest.raises(report.BaselineError):
+            report.load_baseline(p)
+
+
+def test_schema_mismatch_is_still_its_own_typed_failure(tmp_path):
+    """分开两种失败：`BaselineSchemaMismatch` 是"过期，重生成即可"，
+    `BaselineUnreadable` 是"文件本身坏了，先看一眼再谈重生成"。
+    混成一句"基线读不了"，人就不知道下一步是重生成还是去修文件 —— 这正是
+    本文件给 `UnknownSuite` 定下的"一个信号只有一个意思"的同一套纪律。"""
+    p = tmp_path / "baseline.json"
+    p.write_text(V1_BASELINE, encoding="utf-8")
+    with pytest.raises(report.BaselineSchemaMismatch):
+        report.load_baseline(p)
+    assert issubclass(report.BaselineSchemaMismatch, report.BaselineError)
+    assert issubclass(report.BaselineUnreadable, report.BaselineError)
+    assert report.BaselineSchemaMismatch is not report.BaselineUnreadable

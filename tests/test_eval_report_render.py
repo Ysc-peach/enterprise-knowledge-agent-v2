@@ -329,3 +329,116 @@ def test_rendering_survives_an_empty_result_set():
     )
     assert "## 未测项" in md
     assert not [ln for ln in md.splitlines() if ln.startswith("|")], "空结果集不该画出表格"
+
+
+# ==================== 一臂缺数不许带走整份报告（渲染层的 None 纪律） ====================
+
+
+def _break_two_arms(results: dict) -> dict:
+    """把 policy 那一套的 Tier 1b 弄成"两臂各缺一个数"的形状。
+
+    这不是假想形状：`recall_by_k` 的每个 k 都是独立调 `metrics.evaluate` 算的，
+    某个 k 的分母为 0 时那一格就是 None；而 `metrics.py:8` 的口径写死了
+    "None，不是 0.0"。渲染层只防"整档 None"，就等于把这一档的内部缺失当成 TypeError。
+    """
+    arms = results["suites"]["policy"]["tier1b"]["arms"]
+    arms["hybrid"]["recall_by_k"] = None                 # 整个键没了，不是空 dict
+    arms["vector+rerank"]["recall_by_k"]["1"] = None     # 一格 None
+    return results
+
+
+def test_one_arm_with_a_missing_number_does_not_kill_the_cross_suite_table(
+    sample_results_two_suites
+):
+    """跨套件表：一臂缺数 → 那一格未测，其余照旧，**不许抛异常**。"""
+    lines = report._cross_suite_lines(_break_two_arms(sample_results_two_suites()))
+    assert _suite_cells(lines, "Tier 1b 四臂")[0] == "0.9000 / 未测 / 未测 / 0.7500", lines
+
+
+def test_one_arm_with_a_missing_number_does_not_kill_the_report(sample_results_two_suites):
+    """分档正文（`_tier1b_lines`）同一条纪律。
+
+    🔴 改之前这里是 `TypeError: 'NoneType' object is not subscriptable` ——
+    一次缺数把**整份多套件报告**带走：`render_markdown` 抛异常 → 报告文件不写、
+    退出码 1（未捕获异常）→ 而 1 在这个工具里专指"非现行文档被召回"。
+    上面 `_suite_lines` 的 docstring 那句"一个档的失败不许抹掉另一个档的数字"
+    在那一刻是假的，只有把 None 喂进去才测得出来。
+    """
+    md = report.render_markdown(_break_two_arms(sample_results_two_suites()), [])
+    assert "套件 `manufacturing`" in md, "另一套件的数字被一起带走了"
+    assert "套件 `policy`" in md
+    assert "| hybrid | n/a | n/a | n/a |" in md, "整臂 recall_by_k 没了要逐格 n/a，不是崩"
+
+
+def test_the_leak_warning_total_is_the_worst_arm_not_the_primary_one(
+    sample_results_two_suites
+):
+    """🔴 警告里的"泄漏 N 条"必须与它自己列出的臂分解一致。
+
+    改之前它取的是**主臂**（`hybrid+rerank`）的计数，而括号里的分解是遍历全部四臂
+    数出来的 —— 于是漏在 vector 臂、主臂干净的那次运行印出来的是一句自相矛盾的话：
+    "非现行文档被召回 0 条（臂：vector(3)）"。
+    而"向量路没做时效过滤、混合臂挡住了"恰恰是这行本来要报的那个形状。
+    取 max 而不是 sum：同一个文档在四臂里各漏一次是四次**检索**、一份**依据**，
+    sum 会把"一臂漏 3"读成"泄漏恶化到 12"，那是把同一条消息调成四种音量。
+    """
+    results = sample_results_two_suites()
+    for tiers in results["suites"].values():
+        tiers["tier1b"]["retired_leak_count"] = 0
+        tiers["tier1b"]["arms"]["hybrid+rerank"]["retired_leak_count"] = 0
+        tiers["tier1b"]["arms"]["vector"]["retired_leak_count"] = 3
+
+    warnings = report.leak_warnings(results)
+    assert len(warnings) == 2, warnings
+    for name in ("policy", "manufacturing"):
+        line = next(w for w in warnings if w.startswith(f"{name}.tier1b"))
+        assert "被召回 3 条" in line, line
+        assert "vector(3)" in line, line
+        assert "0 条" not in line, line
+
+
+def test_a_leaking_primary_arm_still_warns_with_the_real_total(sample_results_two_suites):
+    """反面对照：主臂自己漏的时候，总数就是主臂那个数（别为了 max 把 0 报成非 0）。"""
+    warnings = report.leak_warnings(sample_results_two_suites(tier1b_leak=2))
+    assert all("被召回 2 条" in w for w in warnings), warnings
+
+
+# ==================== 散文不许替数据说话（constraint 6） ====================
+
+
+def test_the_tier1b_heading_does_not_name_the_engine_itself(sample_results_two_suites):
+    """🔴 标题里那句"（Milvus + bge-m3）"是一句**报告自己写的**口径断言。
+
+    同一个声明就在下一行由 `_engine_lines` 从 `engine.vector_path` /
+    `engine.embedding_model` 转录出来。两处各写一份，`--mysql` 与真 Milvus 都在的
+    今天它们一致；哪天嵌入模型换了、或者那一档其实 skipped，
+    标题仍然会说"Milvus + bge-m3"，而它下面一行写的是别的东西。
+    本项目的既有规矩是"限定语只能由生产者生成"（`_engine_lines` 的 docstring），
+    这里把同一规矩用到小标题上：换一个模型名，报告里不许再出现旧的那个。
+    """
+    results = sample_results_two_suites()
+    for tiers in results["suites"].values():
+        tiers["tier1b"]["engine"]["embedding_model"] = "some-future-embedder"
+        tiers["tier1b"]["engine"]["vector_path"] = "stub（Milvus 没连上）"
+    md = report.render_markdown(results, [])
+    assert "bge-m3" not in md, "报告还在自己断言用的是哪个模型"
+    assert "some-future-embedder" in md and "Milvus 没连上" in md, "口径仍须由 engine 块给出"
+
+
+def test_the_saturated_recall_claim_is_derived_from_the_arms(sample_results_two_suites):
+    """🔴 "`recall@5` 四臂都是满分"必须是**算出来的**，不是写死的。
+
+    这句话躺在一句结论性的引用块里，而它断言的是本次运行的数据。
+    夹具的 recall@5 就是 0.9（不是满分）—— 写死的那一版在此刻已经在说谎。
+    """
+    full = sample_results_two_suites()
+    for tiers in full["suites"].values():
+        for arm in tiers["tier1b"]["arms"].values():
+            arm["recall_at_k"] = 1.0
+            arm["recall_by_k"]["5"] = 1.0
+    md_full = report.render_markdown(full, [])
+    assert "全是满分" in md_full, md_full
+
+    md_partial = report.render_markdown(sample_results_two_suites(), [])
+    assert "四臂都是满分" not in md_partial and "全是满分" not in md_partial, md_partial
+

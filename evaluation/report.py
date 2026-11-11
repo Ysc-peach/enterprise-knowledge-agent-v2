@@ -4,8 +4,18 @@
   0  达标
   1  🔴 硬门禁失败（**任一**套件的非现行文档被召回）—— 不是"质量差"，是"给了错依据"
   2  指标相对基线退步超过容差（差异文案带套件前缀，见 `compare_with_baseline`）
-  3  该跑的档没跑起来（依赖缺失）或基线结构不是 `BASELINE_SCHEMA`，报告里会是 null
+  3  该跑的档没跑起来（依赖缺失）或基线文件读不出可用结构，报告里会是 null
      —— 别把"没测"当"过了"
+
+🔴 1 与 3 的边界是这份工具的契约：**任何**读失败、写失败之外的用法错误都不许
+冒到未捕获异常那条路上（未捕获异常 = 进程以 1 退出 = 冒充一次硬门禁失败）。
+所以基线的三种坏法各自有类型（`BaselineSchemaMismatch` / `BaselineUnreadable`），
+`--suite` 的两种坏法统一成 `UnknownSuite`，全部由 `main` 接住并翻成 3。
+
+基线不合格时 `--update-baseline` 是**指定**出路，而且是能用的一条：基线在跑评测
+之前就读，带 `--update-baseline` 时不合格不致命（重生成、覆盖旧数字、把这件事打进
+stdout 与报告）。没有这一条的话，唯一的出路是手删 `evaluation/baseline.json` ——
+"旧数字的去留"就从一个被记录的命令退化成一次无人记录的 `rm`。
 
 为什么基线要提交进仓库：没有它，"recall 从 0.94 掉到 0.88" 这句话没人说得出口，
 只能靠印象。基线是一个可 diff 的文件，退步就是一次可指认的变更。
@@ -55,12 +65,30 @@ BASELINE_SCHEMA = 2
 METRIC_TIERS = ("tier1a", "tier1b", "tier2")
 
 
-class BaselineSchemaMismatch(RuntimeError):
-    """基线文件的结构版本不是代码期望的那个。
+class BaselineError(RuntimeError):
+    """基线文件读不出**可用结构**的共同基类。
+
+    `main` 只接这一种：判据是类型而不是消息文本，否则"读不出"的每一种新形状
+    都得回来加一个 except。分两个子类是因为下一步动作不一样（见各自 docstring）。
+    """
+
+
+class BaselineSchemaMismatch(BaselineError):
+    """基线文件的结构版本不是代码期望的那个 —— **重生成**就是正解。
 
     独立类型而不是裸 ValueError：调用方（`main`）要能只接这一种失败，
     而 `json.loads` 的 `JSONDecodeError`、读文件的 `OSError` 与"形状不对"是三件事 ——
     把它们混成一句"基线读不了"，人就不知道该重生成还是该去修文件。
+    """
+
+
+class BaselineUnreadable(BaselineError):
+    """文件在，但**读不出一份 dict**：不是 JSON / 顶层是数组或字符串 / 根本打不开。
+
+    为什么必须有这个类型而不是让 `JSONDecodeError`、`AttributeError` 冒出去：
+    未捕获异常时进程以 **1** 退出，而 1 在本文件里专指"非现行文档被召回"（见模块
+    docstring 的退出码表）。一次"有人手工编辑基线时漏了个引号"因此会冒充一次
+    硬门禁失败，还是最贵的那一种红色信号。
     """
 
 
@@ -69,12 +97,29 @@ def load_baseline(path: Path) -> dict | None:
 
     这里刻意不兼容 v1：见 `BASELINE_SCHEMA` 上方那段。报错信息必须自带
     `--update-baseline` 那句话，因为看到这个错的人需要的不是"为什么错"，
-    而是"下一步敲什么"。
+    而是"下一步敲什么" —— 而那句命令现在**真的**能把文件救回来（`main` 里
+    验基线在跑评测之前，且带 `--update-baseline` 时这一类失败不致命）。
+
+    🔴 三条读取路径都要在这里变成**类型化**的失败：坏 JSON、顶层不是对象、
+    schema 不认识。少防任何一种，调用方拿到的就是一个会顶着退出码 1 冒出去的
+    原生异常 —— 见 `BaselineUnreadable`。
     """
     path = Path(path)
     if not path.exists():
         return None
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:        # JSONDecodeError 是 ValueError 的子类
+        raise BaselineUnreadable(
+            f"基线文件读不出来（{type(exc).__name__}: {exc}）。"
+            "要么修好它，要么用 `python -m evaluation.report --update-baseline` "
+            "重生成 —— 重生成会**覆盖**旧数字，这一步是有意的，别用删文件代替。"
+        ) from exc
+    if not isinstance(data, dict):
+        raise BaselineUnreadable(
+            f"基线文件顶层不是一个对象（读到的是 {type(data).__name__}）。"
+            "请用 `python -m evaluation.report --update-baseline` 重生成。"
+        )
     if data.get("schema") != BASELINE_SCHEMA:
         raise BaselineSchemaMismatch(
             f"基线结构不是 schema {BASELINE_SCHEMA}（当前 {data.get('schema')!r}）。"
@@ -358,11 +403,37 @@ def _leak_verdict(tiers: dict) -> tuple[int | None, str]:
 
 
 
-def _arm_recall(tiers: dict, arm: str, key: str = "1"):
-    t1b = _tier_of(tiers, "tier1b")
-    if t1b is None:
+def _arm_recall_of(t1b, arm: str, key: str = "1"):
+    """从一档 Tier 1b 结果里取某一臂的某个名次深度。🔴 任何一环缺失都返回 None。
+
+    为什么这条路要一路 `or {}`：`recall_by_k` 的每个 k 都是独立调 `metrics.evaluate`
+    算出来的，分母为 0 时那一格是 None（`metrics.py` 开头的口径），而"整个键是 None"
+    也出现过（旧结果文件、手改的 arms）。上一版这里写的是
+    `.get("recall_by_k", {})` —— 那个默认值只在**键不存在**时生效，
+    键存在而值是 None 时它把 None 原样传下去，下一句 `.get(key)` 当场 TypeError。
+    TypeError 从渲染层冒出来 = 报告文件没写、进程以 1 退出，
+    而 1 在本工具里专指"非现行文档被召回"：一个档少一个数冒充了一次硬门禁失败。
+    """
+    if not isinstance(t1b, dict):
         return None
-    return ((t1b.get("arms") or {}).get(arm) or {}).get("recall_by_k", {}).get(key)
+    data = (t1b.get("arms") or {}).get(arm)
+    if not isinstance(data, dict):
+        return None
+    by_k = data.get("recall_by_k")
+    return by_k.get(key) if isinstance(by_k, dict) else None
+
+
+def _arm_metric_of(t1b, arm: str, key: str):
+    """某一臂的一个顶层指标（`recall_at_k` / `mrr` / …）。缺档缺键都是 None。"""
+    if not isinstance(t1b, dict):
+        return None
+    data = (t1b.get("arms") or {}).get(arm)
+    return data.get(key) if isinstance(data, dict) else None
+
+
+def _arm_recall(tiers: dict, arm: str, key: str = "1"):
+    return _arm_recall_of(_tier_of(tiers, "tier1b"), arm, key)
+
 
 
 def _difficulty_cells(name: str, tiers: dict) -> tuple[str, str, str]:
@@ -480,31 +551,65 @@ def _engine_lines(engine) -> list[str]:
 
 
 def _tier1b_lines(t1b: dict) -> list[str]:
-    """四臂并排 —— 重点是把"重排开/关"的差直接算出来给人看。"""
+    """四臂并排 —— 重点是把"重排开/关"的差直接算出来给人看。
+
+    🔴 这一整段对"缺数"必须是**转录**而不是假设：任何一臂的任何一个数都可能是 None
+    （见 `_arm_recall_of` 的理由），而这里是多套件报告里唯一会**逐臂下标**的地方。
+    一次 TypeError 的代价不是"这一档少一行"，而是整份 md 不写、进程以 1 退出。
+    """
+    arms = t1b.get("arms") or {}
     lines = [
         *_engine_lines(t1b.get("engine")),
         "",
         "| 臂 | recall@1 | recall@3 | recall@5 | MRR | 非现行泄漏 | 重排实跑 |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
-    for name, arm in t1b["arms"].items():
-        by_k = arm.get("recall_by_k", {})
+    for name, arm in arms.items():
+        arm = arm if isinstance(arm, dict) else {}
+        by_k = arm.get("recall_by_k") if isinstance(arm.get("recall_by_k"), dict) else {}
         lines.append(
             f"| {name} | {_fmt(by_k.get('1'))} | {_fmt(by_k.get('3'))} "
-            f"| {_fmt(by_k.get('5'))} | {_fmt(arm['mrr'])} "
-            f"| {arm['retired_leak_count']} | {'是' if arm['rerank_actually_ran'] else '否'} |"
+            f"| {_fmt(by_k.get('5'))} | {_fmt(arm.get('mrr'))} "
+            f"| {_count_cell(arm.get('retired_leak_count'))} "
+            f"| {'是' if arm.get('rerank_actually_ran') else '否'} |"
         )
-    base = t1b["arms"].get("hybrid")
-    top = t1b["arms"].get("hybrid+rerank")
-    if base and top and base["recall_by_k"].get("1") is not None:
-        gain = top["recall_by_k"]["1"] - base["recall_by_k"]["1"]
-        lines += [
-            "",
-            f"> 重排带来的 `recall@1` 变化：**{gain:+.4f}**"
-            f"（{_fmt(base['recall_by_k']['1'])} → {_fmt(top['recall_by_k']['1'])}）。"
-            "`recall@5` 四臂都是满分，所以这个数是唯一有鉴别力的那一个。",
-        ]
+    base = _arm_recall_of(t1b, "hybrid")
+    top = _arm_recall_of(t1b, "hybrid+rerank")
+    note = []
+    if base is not None and top is not None:
+        note.append(
+            f"> 重排带来的 `recall@1` 变化：**{top - base:+.4f}**"
+            f"（{_fmt(base)} → {_fmt(top)}）。"
+        )
+    saturated = _saturation_note(arms)
+    if saturated:
+        note.append(saturated)
+    if note:
+        lines += ["", " ".join(note)]
     return lines
+
+
+def _saturation_note(arms: dict) -> str:
+    """"`recall@5` 全满分"这句**只有真的是那样时**才说。
+
+    为什么这句话不能写死：它断言的是本次运行的数据，而它下面那张表就在展示那份数据。
+    写死的版本在夹具的 0.9 上已经是假话；真跑时只要有一臂 recall@5 掉到 0.98，
+    "@1 是唯一有鉴别力的数"这个结论就不再成立（那一臂的 @5 本身就有信息了），
+    而读者会照着那句印好的话去解读整张表。臂数同样从 `arms` 里数，不写"四臂"。
+    """
+    values = {
+        name: (data.get("recall_at_k") if isinstance(data, dict) else None)
+        for name, data in arms.items()
+    }
+    if not values:
+        return ""
+    perfect = [name for name, v in values.items() if v == 1.0]
+    if len(perfect) == len(values):
+        return (f"`recall@5` {len(values)} 臂全是满分，"
+                "所以 @1 这个数是这一档唯一有鉴别力的那一个。")
+    low = "、".join(f"`{name}` {_fmt(v)}" for name, v in values.items() if v != 1.0)
+    return f"`recall@5` 并非全满分（{low}），@1 的差不是这一档唯一可看的数。"
+
 
 
 def _untested_lines(suites: dict) -> list[str]:
@@ -571,7 +676,12 @@ def _suite_lines(name: str, tiers: dict) -> list[str]:
         lines.append(f"| {cat} | {_fmt(v['recall_at_k'])} | {v['n']} |")
 
     if t1b is not None:
-        lines += ["", "### Tier 1b —— 真向量路（Milvus + bge-m3）", ""]
+        # 🔴 标题里不许写"（Milvus + bge-m3）"这类**报告自己断言的口径**：
+        # 同一件事由 `_tier1b_lines` 第一行的 `_engine_lines` 从 `engine.vector_path`
+        # 与 `engine.embedding_model` 转录，两处各写一份的话，换模型 / 这一档其实
+        # 没连上时，标题仍然会说一句没发生过的好话（`_engine_lines` 的 docstring
+        # 记的就是这个坑的前一次）。
+        lines += ["", "### Tier 1b —— 真向量路", ""]
         lines += _tier1b_lines(t1b)
 
     if t1["misses"]:
@@ -694,19 +804,27 @@ def leak_warnings(results: dict) -> list[str]:
     逐套件、逐臂列，不是只列第一套：`arms` 里 `vector` 臂漏了而主臂没漏，恰恰是
     "时效过滤只在关键词路生效、向量路没生效"的那种形状 —— 只看主臂会当场放过它。
     没跑（None）的档一条都不生成：给"没测"写一句"泄漏 0"会被读成"查过，干净"。
+
+    🔴 括号外面那个总数取的是**各臂的最大值**，不是主臂的计数。以前两者一个看主臂、
+    一个遍历四臂，于是漏在 vector 臂而混合臂挡住的那次运行印出来是自相矛盾的一句
+    "非现行文档被召回 0 条（臂：vector(3)）" —— 而那正是这一行唯一要报的形状。
+    用 max 不用 sum：同一个废止文档在四臂里各召回一次是四次检索、一份错依据，
+    sum 会把"一臂漏 3"朗读成"泄漏恶化到 12"，等于把同一条消息按臂数放大音量。
     """
     warnings: list[str] = []
     for name, tiers in _tiers_by_suite(results).items():
         t1b = tiers.get("tier1b")
         if not isinstance(t1b, dict):
             continue
-        leaking = {
-            arm: (data.get("retired_leak_count") or 0)
-            for arm, data in (t1b.get("arms") or {}).items()
-            if (data.get("retired_leak_count") or 0) > 0
-        }
-        total = t1b.get("retired_leak_count") or 0
-        if not (total or leaking):
+        leaking = {}
+        for arm, data in (t1b.get("arms") or {}).items():
+            count = data.get("retired_leak_count") if isinstance(data, dict) else None
+            if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                leaking[arm] = count
+        top = t1b.get("retired_leak_count")
+        candidates = [*leaking.values()] + ([top] if isinstance(top, int) else [])
+        total = max(candidates, default=0)
+        if total <= 0:
             continue
         arms = "、".join(f"{arm}({n})" for arm, n in sorted(leaking.items())) or "主臂"
         warnings.append(
@@ -772,11 +890,23 @@ def main(argv: list[str]) -> int:
         print(f"  [X] {exc}")
         return 3
 
-    results = run_all(
-        backend=backend, with_vector_tier=vector_tier_requested(argv), suites=suites
-    )
-    by_suite = _tiers_by_suite(results)
-
+    # 🔴 基线在**跑之前**读，这个顺序有三件事压在上面：
+    #
+    #   1. `--update-baseline` 是本文件对"基线不合格"给出的**指定**出路（报错消息里
+    #      写的就是这一句命令）。它必须真能把文件救回来 —— 而不是先 `return 3`、
+    #      把写盘留在后面。让人照着报错敲一遍、拿到同一句报错和一个字节没变的文件，
+    #      剩下的唯一出路是手删 `evaluation/baseline.json`：而那正是"旧数字的去留"，
+    #      本设计声明它必须是**被人看见的决定**（spec 决策 E），`rm` 不是决定。
+    #   2. `run_all` 在 `--mysql` / `--tier1b` 下是真花钱的（建库、灌语料、四臂发
+    #      embedding 请求）。放在验基线之前，就是一次"钱烧完了、结论没有、什么也没写"。
+    #   3. 不合格时**一个文件都不写**：一份"退步判定没有结论"的报告留在 docs/ 里，
+    #      下一班会当成结论读。
+    discarded: str | None = None
+    # 先声明再赋值：带 `--update-baseline` 时下面两个 except 分支会把基线**丢掉**
+    # （重生成），此时 `baseline` 必须是 None 而不是没绑上 —— 否则
+    # `compare_with_baseline` 那一行会抛 UnboundLocalError，
+    # 又是一个"补救手段自己崩在退出码 1 上"的形状。
+    baseline: dict | None = None
     try:
         baseline = load_baseline(BASELINE_FILE)
     except BaselineSchemaMismatch as exc:
@@ -784,11 +914,35 @@ def main(argv: list[str]) -> int:
         # 而 1 在这个工具里的意思是"非现行文档被召回"。一次基线格式过期冒充
         # 一次硬门禁失败，正是本项目最反对的"两种失败共用一个红色信号"。
         # 3 才是这里的真话：退步判定**没有结论**，别把它当成过了。
-        print(f"  [X] {exc}")
-        return 3
+        # 但带着 `--update-baseline` 时这根本不算失败 —— 那条命令就是来干这件事的。
+        if not update_baseline:
+            print(f"  [X] {exc}")
+            return 3
+        discarded = f"旧基线已作废、由本次结果覆盖：{exc}"
+        print(f"  [!] {discarded}")
+    except BaselineUnreadable as exc:
+        # 同一个出口给另一种坏法（文件不是合法 JSON / 顶层不是对象）：
+        # 类型分开，是因为"重生成即可"与"先看看文件怎么坏的"是两句不同的话；
+        # 处置相同，是因为 `--update-baseline` 两种都救得了。
+        if not update_baseline:
+            print(f"  [X] {exc}")
+            return 3
+        discarded = f"读不出的旧基线已作废、由本次结果覆盖：{exc}"
+        print(f"  [!] {discarded}")
+
+    results = run_all(
+        backend=backend, with_vector_tier=vector_tier_requested(argv), suites=suites
+    )
+    by_suite = _tiers_by_suite(results)
+
     # 🔴 与基线比的是**瘦身后的**结果，见 `compare_with_baseline` 的 docstring：
     # 基线是 `slim_results` 写的，比较的另一侧必须是同一个形状，否则 @1 那一维恒为 None。
     problems = compare_with_baseline(slim_results(results), baseline)
+    if discarded is not None:
+        # 把"没有基线文件，本次结果将成为基线"换成说得出原因的那一句：
+        # 文件是**在**的，只是不合格，而它刚刚被覆盖 —— 这句话要同时进 stdout 和报告，
+        # 否则"旧数字是怎么没的"又变回一次没人记录的覆盖。
+        problems = [discarded]
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     stamp = date.today().isoformat()
