@@ -45,6 +45,24 @@ jieba==0.42.1
 #   BGE-M3 embedding endpoint (base_url is configurable).
 # pymilvus: Milvus vector database client.
 langchain-openai==1.6.7
+# openai: NOT declared here until 2026-11-11, which is exactly how the venv drifted
+#   from this file. langchain-openai only says `openai>=2.45.0,<4.0.0` and calls
+#   `openai.OpenAI(...)` inside OpenAIEmbeddings.validate_environment, so the SDK
+#   version decides which HTTP stack the embedding client is built on - unpinning it
+#   means "reproducible evaluation" is not reproducible. Pinned to what this machine
+#   is verified against (2.x would NOT help: it uses plain httpx, same bug - see below).
+openai==3.31.0
+# httpx2: transitive dependency of openai 3.x (openai._base_client builds its sync
+#   client out of httpx2, not httpx) and of langsmith. Declared explicitly because its
+#   version decides whether the embedding client can be built at all on a Windows box
+#   with a normal NO_PROXY: 2.13.1 feeds every NO_PROXY entry straight to its URL
+#   parser, so the IPv6 literal in `NO_PROXY=...,127.0.0.0/8,[::1],::1` parses as
+#   host "[" + port ":1]" and raises `httpx2.InvalidURL: Invalid port: ':1]'` at
+#   `app.rag.embedding._get_client()` - one failure, no network involved.
+#   Fixed upstream in 2.14.0 (verified on this machine: 2.14.0 / 2.15.0 / 2.16.0 build
+#   a Client, 2.13.1 does not). httpcore2 is pinned by httpx2 itself (==2.16.0), so it
+#   does not need a line of its own.
+httpx2==2.16.0
 pymilvus==3.0.2
 
 # rerank (Phase 7)
@@ -54,6 +72,11 @@ pymilvus==3.0.2
 #   It used to live only in requirements-dev.txt, which meant a clean install
 #   from this file alone would hit ImportError on the first rerank call
 #   (the dev file pulls this one in, so tests never caught it).
+#   KNOWN GAP (2026-11-11): the 0.x line has no release that tolerates an IPv6 literal
+#   in NO_PROXY - 0.27.2 and 0.28.1 both raise `Invalid port: ':1]'` before any network
+#   I/O, so `httpx.post()` in the reranker fails on such a machine whatever we pin here.
+#   The fix lives only in httpx2 (>= 2.14.0, see the embedding section above), which this
+#   file cannot substitute for without touching app/rag/reranker.py.
 httpx==0.28.1
 
 # agent / state machine (Phase 8)
