@@ -670,7 +670,7 @@ def test_answer_for_uses_the_fixed_phrase_when_nothing_is_retrieved(monkeypatch)
 
     case = {"id": "x", "category": "no_answer", "question": "公司食堂几点开门",
             "expect": [], "must_refuse": True}
-    with harness.eval_database() as factory:
+    with harness.eval_database(harness.EVAL_SQLITE, dataset.suite("policy")) as factory:
         answer, adopted = tier2.answer_for(factory, case, k=5)
 
     assert answer == prompt.NO_HIT_ANSWER

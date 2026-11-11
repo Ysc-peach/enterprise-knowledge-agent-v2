@@ -1,4 +1,11 @@
-"""评测语料与用例集的读取、文本归一。
+"""评测语料与用例集的读取、文本归一，外加套件注册表。
+
+注册表是**唯一来源**：语料目录、用例文件与时效设定（`superseded_by` / `retired`
+和由它们派生的 `non_current_docs`）都只写在这里，共享模块（`harness.py`）不再持有
+其中任何一份副本 —— 两处各写一次，迟早出现"改了注册表没改 harness"那种只稀释门禁、
+不让任何测试变红的分叉。（`milvus_collection` 这个字段还没有生产读者，真正生效的
+仍是 `harness.EVAL_COLLECTION`，Task 3 收；`required_categories` 的读者在 Tier 0
+守卫那边，Task 15 收。）
 
 `normalize` 放在这里而不是 metrics 里，是因为 Tier 0 的"标注还在不在语料里"和
 Tier 1 的"召回有没有命中"**必须用同一个归一规则** —— 两边各写一份，迟早出现
@@ -58,7 +65,7 @@ class Suite:
     corpus_dir: Path
     cases_file: Path
     milvus_collection: str
-    superseded_by: dict          # Task 2 真正用上；本任务先给 policy 填现有值
+    superseded_by: dict          # 唯一来源：ingest 打标记与 non_current_docs 都读它
     retired: dict                # 同上
     required_categories: frozenset
 
@@ -79,6 +86,19 @@ class Suite:
 
     def case_ids(self) -> list[str]:
         return [c["id"] for c in self.cases()]
+
+    @property
+    def non_current_docs(self) -> frozenset[str]:
+        """废止 = 被取代 ∪ 已到期。带 `.md` 是因为检索结果里的 document_name 带扩展名，
+        两边字符串对不上时泄漏计数会静默恒为 0（那种 0 比非 0 危险得多）。
+
+        这是**派生属性**，不是第七个读方法：它不读语料目录、只组合上面那两个 dict，
+        所以没进 `tests/test_eval_suites.py` 那份转发壳清单 —— 清单收的是"读语料/读用例"
+        那一类，把它们做成模块级函数才会恢复隐式默认套件。
+        """
+        return frozenset(
+            f"{n}.md" for n in list(self.superseded_by) + list(self.retired)
+        )
 
 
 # 缓存按目录字符串下键，不挂在方法上：方法上的 lru_cache 会把 self 也纳入键，
@@ -119,13 +139,23 @@ def _normalized_corpus_cached(dir_str: str, name: str) -> str:
 
 from datetime import datetime
 
+# 每个套件自带一份时效设定（`superseded_by` / `retired`），它就是 freshness / no_answer
+# 类用例的"地面 truth"：没有它，语料里那份 2023 版和礼品卡规则就只是两份普通文档，
+# 泄漏与拒答根本无从判定。
+# 🔴 扩容时泄漏门禁的材料必须跟着变多：非法文档数量不随语料放大，检出概率就会被稀释
+# （"库大了 4 倍而非法文档还是那 4 份"），于是 recall 在掉、泄漏那条却永远绿着，
+# 数字假好看。这条理由原先写在 `evaluation/harness.py` 的模块常量上方，
+# Task 2 把它随数据一起搬到这里 —— 因为理由离开数据就没人读了。
 SUITES: dict[str, Suite] = {
     "policy": Suite(
         name="policy",
         corpus_dir=ROOT / "corpus",
         cases_file=ROOT / "cases.jsonl",
         milvus_collection="document_chunks_eval",
-        # Task 2 会把 harness 里那两份常量搬到这里；先原样搬过来避免两次改动
+        # 语料扩容时下面这两份是**跟着加的**（4 对取代 + 3 份废止），不是抄来的快照。
+        # `harness.ingest` 打标记读它们，`Suite.non_current_docs` 由它们算出泄漏门禁的
+        # 材料 —— 不要再在外面留一份副本：Task 1 为过渡期留的两条漂移守卫，正是因为
+        # 那时读取方还在 `harness` 那侧；读取方换到这里之后它们已随之删掉。
         superseded_by={
             "travel-expense-2023": "travel-expense-2024",
             "procurement-2022": "procurement",

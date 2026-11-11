@@ -18,7 +18,6 @@ SQLite 上走的是 LIKE 子串匹配。**每档结果里的 `engine` 块都自�
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from unittest.mock import patch
@@ -43,10 +42,14 @@ from evaluation import dataset, metrics
 EVAL_KB_NAME = "评测语料库"
 EVAL_USERNAME = "evalbot"
 
-# 🔴 临时常量：本任务只把读取形状换成 Suite，"评测跑哪套语料"还不该由调用方选。
-# Task 2 会把它换成显式的套件参数 —— 留在这里而不是散落各处，是为了让"还剩一处
-# 隐式 policy"grep 一下就能数清。
-POLICY = dataset.suite("policy")
+# 本模块不再持有任何语料常量：语料、用例、时效设定都从传进来的套件取
+# （`dataset.SUITES` 是唯一来源）。
+# ⏳ Task 1 那条注释说"还剩一处隐式 policy"，那是错的 —— 当时 `evaluation/` 里就有两处
+# （这里一处、`tier2.py` 一处）。Task 2 删掉 `POLICY` 常量后还剩四处**显式**的
+# `dataset.suite("policy")`：本文件的 `run_tier1b` 与本文件的 `__main__`、
+# `report.run_all`、`tier2.run_tier2`。区别在于形状：签名里一个默认值都没有，
+# 套件名是写死在调用点的字面量，grep `suite("policy")` 就能全部数清；
+# Task 4 把它们换成逐套件参数。
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -275,53 +278,33 @@ def purge_eval_rows(session_factory) -> dict[str, int]:
 
 
 @contextmanager
-def eval_database(backend: str | None = None):
+def eval_database(backend: str | None, s: dataset.Suite):
     """一次评测运行的库生命周期：连库 → 清残留 → 灌语料 → 交出去 → 收尾清理。
 
     SQLite 那一路其实不需要清理（进程一结束内存就没了），但还是走同一条代码：
     分开写的话，只有 MySQL 那条分支的清理逻辑有人跑，它会在没人注意时烂掉。
+
+    `s` 是必填的：灌哪套语料、打哪套时效标记由它决定。**没有默认套件** ——
+    一旦有，"新套件被静默跳过"就回来了（spec 决策 D）。
     """
     factory = build_session_factory(backend)
     purge_eval_rows(factory)
-    ingest(factory)
+    ingest(factory, s)
     try:
         yield factory
     finally:
         purge_eval_rows(factory)
 
 
-# ==================== 语料的时效设定 ====================
-
-# 这就是 freshness / no_answer 类用例的"地面 truth"：
-# 没有它，评测集里那份 2023 版和礼品卡规则就只是两份普通文档，
-# 泄漏与拒答根本无从判定。
-# 扩容后又加了一对取代关系与一份废止件 —— 泄漏门禁的材料必须跟着变多，
-# 否则"库大了 4 倍而非法文档还是 2 份"，门禁的检出概率被稀释，数字会假好看。
-SUPERSEDED_BY = {
-    "travel-expense-2023": "travel-expense-2024",
-    "procurement-2022": "procurement",
-    # 语料扩容时这两对是**跟着加的**：非法文档数量不随语料放大，
-    # 泄漏门禁的检出概率就会被稀释（"库大了 4 倍而非法文档还是那 4 份"）。
-    "incident-oncall-2022": "incident-oncall",
-    "visitor-access-2023": "visitor-access",
-}
-RETIRED = {
-    "gift-card-retired": datetime(2025, 12, 31),
-    "remote-work-pilot": datetime(2023, 12, 31),
-    "periodical-subscription": datetime(2025, 6, 30),
-}
-
-# 结果里的 document_name 带扩展名，构造时统一加上，避免两边字符串对不上
-NON_CURRENT_FILENAMES = frozenset(
-    {f"{n}.md" for n in list(SUPERSEDED_BY) + list(RETIRED)}
-)
-
-
-def ingest(session_factory) -> dict[str, int]:
-    """把 `corpus/` 灌成"一个库 + 若干文档 + 切块"，并打上时效标记。
+def ingest(session_factory, s: dataset.Suite) -> dict[str, int]:
+    """把套件的语料灌成"一个库 + 若干文档 + 切块"，并打上时效标记。
 
     切块走真实的 `splitter.split_text`，标记走真实的 `document_repository`
     —— 换掉这两处，评测量的就不是产品行为而是本文件自己写的简化版。
+
+    时效设定（`superseded_by` / `retired`）从 `s` 取，本模块不再有它们的常量副本：
+    原先这里是唯一读者、注册表是第二副本，那种形状下"只加注册表"会让泄漏门禁
+    被静默稀释（`dataset.py` 注册表上方那段就是这个事故的理由）。
     """
     with session_factory() as db:
         role = Role(code="admin", name="管理员", description="评测用")
@@ -339,7 +322,7 @@ def ingest(session_factory) -> dict[str, int]:
         kb_id = kb.id
 
         doc_ids: dict[str, int] = {}
-        for path in POLICY.corpus_files():
+        for path in s.corpus_files():
             text = path.read_text(encoding="utf-8")
             doc = document_repository.create(
                 db,
@@ -360,11 +343,11 @@ def ingest(session_factory) -> dict[str, int]:
             doc_ids[path.stem] = doc.id
 
         # 时效标记放在全部文档建好之后：取代关系要两边都在表里才指得对
-        for old, new in SUPERSEDED_BY.items():
+        for old, new in s.superseded_by.items():
             document_repository.mark_superseded(
                 db, old_id=doc_ids[old], by_id=doc_ids[new]
             )
-        for name, when in RETIRED.items():
+        for name, when in s.retired.items():
             document_repository.mark_retired(db, document_id=doc_ids[name], when=when)
 
         db.commit()
@@ -386,15 +369,18 @@ def _retrieve(db: Session, user: User, query: str, k: int) -> list[dict]:
     return out["results"]
 
 
-def run_tier1a(k: int = 5, backend: str | None = None) -> dict:
+def run_tier1a(s: dataset.Suite, k: int = 5, backend: str | None = None) -> dict:
     """跑 Tier 1a，返回 `metrics.evaluate` 的结果（外加几行自报家门）。
 
     默认 SQLite —— 这一档的价值就是"零外部依赖，clone 下来就能跑"。
     `backend="mysql"` 时关键词路换成生产的全文检索分支，而且**照样不需要 Milvus、
     不需要 key**：它是"真 MySQL 上的数字"最便宜的一条路。
+
+    结果里带 `suite`：一份报告可以并排放好几个套件的数字，而"这个 1.0 是哪套语料的"
+    没有这行就没人答得出来 —— 数字脱离了语料就没有口径。
     """
-    cases = list(POLICY.cases())
-    with eval_database(backend) as factory:
+    cases = list(s.cases())
+    with eval_database(backend, s) as factory:
         with factory() as db:
             user = db.scalar(select(User).where(User.username == EVAL_USERNAME))
             assert user is not None, "ingest 没建出评测账号"
@@ -403,9 +389,10 @@ def run_tier1a(k: int = 5, backend: str | None = None) -> dict:
         dialect = engine.dialect.name
 
     result = metrics.evaluate(
-        cases, retrieved, k=k, non_current_docs=NON_CURRENT_FILENAMES
+        cases, retrieved, k=k, non_current_docs=s.non_current_docs
     )
     result["tier"] = "1a"
+    result["suite"] = s.name
     result["engine"] = {
         "backend": dialect,
         "database": _db_label(engine),
@@ -413,7 +400,7 @@ def run_tier1a(k: int = 5, backend: str | None = None) -> dict:
         # 这一档的向量路是替身。不写清楚，1.0 就会被当成"混合检索的成绩"读。
         "vector_path": "stub（本档只量关键词路）",
     }
-    result["corpus_docs"] = len(POLICY.corpus_names())
+    result["corpus_docs"] = len(s.corpus_names())
     return result
 
 
@@ -540,7 +527,11 @@ def run_tier1b(k: int = 5, backend: str | None = None) -> dict:
 
     from app.core.exceptions import AppException
 
-    with eval_database(backend) as factory:
+    # ⏳ 套件名写死在这一处调用点，**不是**签名里的默认值：Task 4 把
+    # `run_tier1b` 换成 `(s, k, backend)`，那时这里跟着消失。
+    s = dataset.suite("policy")
+
+    with eval_database(backend, s) as factory:
         try:
             written = embed_corpus(factory)
         except AppException as exc:
@@ -548,7 +539,7 @@ def run_tier1b(k: int = 5, backend: str | None = None) -> dict:
         if not written:
             return _skipped("一条向量都没写进去（语料没切块？），Tier 1b 全部未测")
 
-        cases = list(POLICY.cases())
+        cases = list(s.cases())
         arms: dict[str, dict] = {}
         # 🔴 取结果也必须套在 `_eval_collection()` 里。只在写入时切换的话，
         # 四臂查的是生产集合（评测向量根本没写进去），`vector` 臂 recall 会全 0，
@@ -572,7 +563,7 @@ def run_tier1b(k: int = 5, backend: str | None = None) -> dict:
                         retrieved[case["id"]] = results
                         reran_any = reran_any or bool(out.get("reranked"))
                     result = metrics.evaluate(
-                        cases, retrieved, k=k, non_current_docs=NON_CURRENT_FILENAMES
+                        cases, retrieved, k=k, non_current_docs=s.non_current_docs
                     )
                     # 同一批检索结果按不同名次深度再判一遍 —— 不额外花钱（结果已按名次排序，
                     # `evaluate` 只是截前 kk 名）。为什么必须带这个：24 个块的库里 k=5 等于
@@ -616,7 +607,7 @@ if __name__ == "__main__":
     import sys
 
     chosen = EVAL_MYSQL if "--mysql" in sys.argv[1:] else EVAL_SQLITE
-    data = run_tier1a(backend=chosen)
+    data = run_tier1a(dataset.suite("policy"), backend=chosen)
     print(
         "Tier 1a [{e[backend]} / {e[keyword_path]}]  "
         "recall@{k}={recall_at_k}  MRR={mrr}  "

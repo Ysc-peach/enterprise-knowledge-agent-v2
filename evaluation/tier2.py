@@ -468,9 +468,12 @@ def run_tier2(
             "graded": [],   # 形状与真跑一致，报告侧不用分两种情况读字段
         }
 
-    cases = list(dataset.suite("policy").cases())
+    # ⏳ Task 4 之后 tier2 也吃套件参数；现在先显式写出套件名 ——
+    # `eval_database` 从 Task 2 起必须知道灌哪套语料，而这里不留隐式默认。
+    s = dataset.suite("policy")
+    cases = list(s.cases())
     graded = []
-    with harness.eval_database(backend) as session_factory:
+    with harness.eval_database(backend, s) as session_factory:
         dialect = session_factory.kw["bind"].dialect.name
         for case in cases:
             if defense == "off":

@@ -17,7 +17,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from evaluation import harness
+from evaluation import dataset, harness
 
 ROOT = Path(__file__).resolve().parent
 BASELINE_FILE = ROOT / "baseline.json"
@@ -97,7 +97,10 @@ def run_all(k: int = 5, backend: str | None = None, with_vector_tier: bool | Non
         )
     return {
         "backend": chosen,
-        "tier1a": harness.run_tier1a(k=k, backend=chosen),
+        # ⏳ `dataset.suite("policy")` 写死在**调用点**，不是签名里的默认值：
+        # run_tier1a 从 Task 2 起要求显式传套件，而 `run_all` 到 Task 4 才学会按套件循环
+        # （那时这一行换成 `for s in suites`）。中间这一档必须留绿，所以先给一个字面量。
+        "tier1a": harness.run_tier1a(dataset.suite("policy"), k=k, backend=chosen),
         "tier1b": None if skipped else t1b,
         "tier1b_skipped": skipped,
         "tier2": None,

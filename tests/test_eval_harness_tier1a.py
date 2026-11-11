@@ -18,7 +18,7 @@ from evaluation import dataset, harness
 
 
 def test_tier1a_reports_measurable_numbers():
-    out = harness.run_tier1a(k=5)
+    out = harness.run_tier1a(dataset.suite("policy"), k=5)
 
     assert out["samples"]["graded"] >= 10, "有期望证据的用例太少，指标没有意义"
     assert out["samples"]["refusal"] >= 3, "该拒答的用例太少，拒答能力等于没测"
@@ -33,7 +33,7 @@ def test_tier1a_has_zero_retired_leaks():
 
     差一条都不行 —— 这不是"质量好不好"，是"有没有把废止文件当现行端给用户"。
     """
-    out = harness.run_tier1a(k=5)
+    out = harness.run_tier1a(dataset.suite("policy"), k=5)
 
     assert out["retired_leak_count"] == 0, (
         f"非现行文档被召回了：{out['retired_leaks']}"
@@ -46,22 +46,27 @@ def test_retired_documents_are_actually_present_and_chunked():
     没有这条，"泄漏 0"可能只是因为语料没灌进去、或者时效标记根本没打上 ——
     一个永远为真的断言和没有断言是一回事。
     """
+    policy = dataset.suite("policy")
     session_factory = harness.build_session_factory()
-    doc_ids = harness.ingest(session_factory)
+    doc_ids = harness.ingest(session_factory, policy)
 
-    assert len(doc_ids) == len(dataset.suite("policy").corpus_names()), "语料没全部灌进去"
+    assert len(doc_ids) == len(policy.corpus_names()), "语料没全部灌进去"
     with session_factory() as db:
         # 用 `~current_document_condition()` 而不是手抄一遍反条件：
         # 判据只有一个定义源，将来加第三种失效形态时这里会自动跟上。
         non_current = list(db.scalars(
             select(Document).where(~current_document_condition())
         ))
-        # 数量从 harness 的时效定义推导，不写死：写死"2"的那版在语料扩容后
+        # 名字集合从注册表的时效设定推导，不写死：写死"2"的那版在语料扩容后
         # 立刻变成一条**误报**的守卫（它报"标记没打上"，实际是标记多打了两个）。
+        # 比的是**名字**而不是只有数量 —— 数量相等只说明"打了同样多个标记"，
+        # 而泄漏门禁数的是 `document_name in non_current_docs` 这个字符串比较：
+        # 两边差一个 `.md` 后缀时数量照样相等、计数却恒为 0。
         # 下限仍然显式要求 >= 2 —— 那才是这条用例真正要防的"泄漏 0 是空转"。
-        assert len(non_current) == len(harness.NON_CURRENT_FILENAMES), (
-            f"非现行文档数 {len(non_current)} 与时效定义 "
-            f"{len(harness.NON_CURRENT_FILENAMES)} 不一致 —— 标记漏打了"
+        assert {d.filename for d in non_current} == set(policy.non_current_docs), (
+            f"库里的非现行文档 {sorted(d.filename for d in non_current)} 与注册表自述的"
+            f"{sorted(policy.non_current_docs)} 对不上 —— 标记漏打了、打错了、"
+            "或者两边字符串根本不同形（后者会让上面那条泄漏门禁静默空转）"
         )
         assert len(non_current) >= 2, (
             "非现行文档少于 2 份（1 被取代 + 1 废止），'泄漏 0'就是空转"
@@ -80,8 +85,8 @@ def test_tier1a_is_deterministic():
     不一致通常来自两处：排序缺确定次键，或者 ingest 顺序影响了 id 分配。
     评测不可重放的话，报告里的数字就没有可比性。
     """
-    first = harness.run_tier1a(k=5)
-    second = harness.run_tier1a(k=5)
+    first = harness.run_tier1a(dataset.suite("policy"), k=5)
+    second = harness.run_tier1a(dataset.suite("policy"), k=5)
 
     assert first["recall_at_k"] == second["recall_at_k"]
     assert first["mrr"] == second["mrr"]
@@ -90,7 +95,7 @@ def test_tier1a_is_deterministic():
 
 def test_tier1a_covers_every_graded_category():
     """每个有期望证据的类别都要真的出现在结果里 —— 少一类就是那一类没测。"""
-    out = harness.run_tier1a(k=5)
+    out = harness.run_tier1a(dataset.suite("policy"), k=5)
     expected_categories = {
         c["category"] for c in dataset.suite("policy").cases() if c.get("expect")
     }
@@ -117,7 +122,7 @@ def test_vector_path_hit_on_retired_document_is_still_dropped():
     from app.services import vector_service
 
     session_factory = harness.build_session_factory()
-    doc_ids = harness.ingest(session_factory)
+    doc_ids = harness.ingest(session_factory, dataset.suite("policy"))
     retired_id = doc_ids["gift-card-retired"]
 
     with session_factory() as db:

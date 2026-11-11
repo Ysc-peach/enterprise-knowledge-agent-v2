@@ -26,7 +26,7 @@ from sqlalchemy import select
 from app.config import settings
 from app.models import DocumentChunk, KnowledgeBase
 from app.rag import vector_store
-from evaluation import harness
+from evaluation import dataset, harness
 
 
 
@@ -34,7 +34,7 @@ from evaluation import harness
 def seeded():
     """建库 + 灌语料（纯 SQLite，不碰 Milvus、不花钱）。"""
     factory = harness.build_session_factory()
-    harness.ingest(factory)
+    harness.ingest(factory, dataset.suite("policy"))
     return factory
 
 

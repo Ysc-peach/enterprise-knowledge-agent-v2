@@ -3,25 +3,30 @@
 为什么单开一个文件：注册表是"新套件会不会被静默跳过"的唯一落点。
 它一旦能被默认参数绕过，后面所有逐套件的守卫就都只是 policy 的守卫。
 
-本文件三段，第三段是**临时的**：
+本文件五段：
 
 1. 注册表形状：有条目、键与 `Suite.name` 同名、报错列出可用套件、`suite()` 返回顶部
    还是同一个对象（`eq=False` 之后只有身份相等可用）。
 2. 转发壳契约：`_MODULE_LEVEL_READ_FUNCTIONS` 那六条模块级读函数必须全部不存在，
    而且这份清单与 `Suite` 类体里的读方法一一对应 —— 清单自己不完整时会红。
-3. 漂移守卫 4 条：注册表里的 `superseded_by` / `retired` / `milvus_collection` /
-   `required_categories` 与老副本（`evaluation/harness.py`、`tests/test_eval_dataset.py`）
-   **同时存在，而读取的那一头还是老副本**（时效标记走 `harness.SUPERSEDED_BY`/`RETIRED`，
-   `NON_CURRENT_FILENAMES` 由它们算出并喂给 `metrics`；集合名走 `harness.EVAL_COLLECTION`；
-   类别下限走 `test_eval_dataset.REQUIRED_CATEGORIES`，`Suite.required_categories`
-   目前零读者）。所以在 Task 2/3/15 把读取方换成注册表之前，往注册表这一侧加一对
-   取代关系不会改变任何行为、也不会让任何测试变红 —— 而 `dataset.py` 注册表上方那句
-   "Task 2 会把 harness 里那两份常量搬到这里"正是在指使贡献者改这一侧。
-   这 4 条把窗口期堵住：两处内容一漂移就红。每条的**到期任务**写在它自己的 docstring
-   里，到期那天把那条函数删掉而不是改它 —— 没写到期日的临时守卫是会活过自己使命的。
-     · `superseded_by` / `retired` → Task 2（时效设定迁入套件）
-     · `milvus_collection`         → Task 3（Milvus 集合按套件）
-     · `required_categories`       → Task 15（Tier 0 守卫逐套件化）
+3. 时效设定：`Suite.non_current_docs` 就是泄漏门禁的材料，四条守卫分别钉住
+   它的**形状**（带 `.md`，否则与结果里的 `document_name` 对不上、计数恒为 0）、
+   **来源**（= superseded_by ∪ retired，不是第四份手写清单）、**非空转**
+   （每个名字都得真的在语料里，spec §6），以及读取方签名里**不许有套件默认值**
+   （迁移做完不能退回 `run_tier1a(k=5)` 那种隐式默认）。
+4. 漂移守卫 2 条：还剩两个字段**在别处有老副本、而读取的那一头还是老副本**
+   （集合名走 `harness.EVAL_COLLECTION`；类别下限走 `test_eval_dataset.REQUIRED_CATEGORIES`，
+   `Suite.required_categories` 目前零读者）。在 Task 3/15 把读取方换成注册表之前，
+   往注册表这一侧改这两个字段不会改变任何行为、也不会让任何测试变红。这两条把窗口期
+   堵住：两处内容一漂移就红。每条的**到期任务**写在它自己的 docstring 里，
+   到期那天把那条函数删掉而不是改它 —— 没写到期日的临时守卫是会活过自己使命的。
+     · `milvus_collection`   → Task 3（Milvus 集合按套件）
+     · `required_categories` → Task 15（Tier 0 守卫逐套件化）
+   `superseded_by` / `retired` 那两条**已在 Task 2 连同老副本一起删掉**：读取方改吃
+   注册表之后，比较对象 `harness.SUPERSEDED_BY` / `RETIRED` 不存在了，留着只会报
+   AttributeError，看起来像测试坏了而不是迁移做完了。接替它们的就是上面第 3 段 ——
+   只剩一份之后，守卫比的不再是"两份像不像"，而是"这一份对不对"。
+5. 缓存键的目录那一维：两个套件、两个目录、同一个文件名，各自读到自己那份正文。
 """
 import pytest
 
@@ -110,39 +115,54 @@ def test_suite_is_hashable_despite_dict_fields():
     assert hash(dataset.suite("policy")) is not None
 
 
+# ==================== 时效设定：注册表是唯一来源 ====================
+
+
+def test_non_current_docs_carries_the_md_suffix():
+    """结果里的 document_name 带扩展名；不带就匹配不上，泄漏计数会恒为 0 ——
+    那种 0 看着像"门禁生效"，实际是门禁空转。"""
+    s = dataset.suite("policy")
+    assert all(n.endswith(".md") for n in s.non_current_docs)
+    assert "travel-expense-2023.md" in s.non_current_docs
+
+
+def test_non_current_docs_is_exactly_superseded_plus_retired():
+    s = dataset.suite("policy")
+    assert s.non_current_docs == frozenset(
+        f"{n}.md" for n in list(s.superseded_by) + list(s.retired)
+    )
+
+
+def test_every_non_current_document_actually_exists_in_the_corpus():
+    """🔴 spec §6：门禁自述的废止文档必须真的在语料里。
+    不在的话，"泄漏数为 0"量的是一个不存在的东西。"""
+    for name, s in dataset.SUITES.items():
+        missing = set(s.non_current_docs) - {f"{n}.md" for n in s.corpus_names()}
+        assert not missing, f"{name} 的时效设定引用了语料里没有的文档：{sorted(missing)}"
+
+
+def test_the_suite_parameter_never_gets_a_default():
+    """长期守卫：`s` 这个参数**不许有默认值** —— 迁移完成后更不能让人退回隐式默认。
+
+    计划里"不给签名加默认值"这条一旦被破，`harness.run_tier1a(k=5)` 就重新变成合法调用，
+    而它默认吃 policy：新套件注册进来后 CI 照样全绿，却一条它的用例都没跑过 ——
+    这正是本计划要防的那类最难发现的错，所以它不能只活在注释里。
+    只查 `s`：`backend` 有默认值是另一回事，它决定"这台机器连哪个库"，不决定"量哪套语料"。
+    """
+    import inspect
+
+    from evaluation import harness
+
+    for fn in (harness.ingest, harness.eval_database, harness.run_tier1a):
+        param = inspect.signature(fn).parameters.get("s")
+        assert param is not None, f"{fn.__name__} 不再收套件参数了 —— 读取方又要自己找语料"
+        assert param.default is inspect.Parameter.empty, (
+            f"{fn.__name__} 的套件参数带了默认值 {param.default!r}："
+            "隐式默认套件回来了（spec 决策 D），新套件会被静默跳过"
+        )
+
+
 # ==================== 漂移守卫（临时，到期即删） ====================
-
-
-def test_superseded_by_still_matches_harness():
-    """⏳ 临时守卫 —— **Task 2** 让读取方改吃 `Suite.superseded_by` 后把本函数删掉。
-
-    现在打时效标记读的是 `harness.SUPERSEDED_BY`（ingest 里那段循环），注册表这份
-    是没被读的第二副本。加一对取代关系只改注册表 → 行为不变、测试全绿、
-    门禁材料被稀释（就是 harness 那段注释警告过的"库大了而非法文档没跟着变多"）。
-
-    不要在 Task 2 之前把 `NON_CURRENT_FILENAMES` 改成从注册表推导 —— 那是 Task 2 的
-    改动，它有它自己的评审。
-    """
-    from evaluation import harness
-
-    assert dataset.suite("policy").superseded_by == harness.SUPERSEDED_BY, (
-        "注册表的 superseded_by 与 harness.SUPERSEDED_BY 漂移了：Task 2 之前两处必须"
-        "一起改，Task 2 之后删掉本守卫"
-    )
-
-
-def test_retired_still_matches_harness():
-    """⏳ 临时守卫 —— **Task 2** 让读取方改吃 `Suite.retired` 后把本函数删掉。
-
-    与上一条同一失败模式，只是另一半地面 truth：废止件的日期只改注册表的话，
-    `no_answer` / `freshness` 类用例判的还是旧表。
-    """
-    from evaluation import harness
-
-    assert dataset.suite("policy").retired == harness.RETIRED, (
-        "注册表的 retired 与 harness.RETIRED 漂移了：Task 2 之前两处必须一起改，"
-        "Task 2 之后删掉本守卫"
-    )
 
 
 def test_milvus_collection_still_matches_harness():

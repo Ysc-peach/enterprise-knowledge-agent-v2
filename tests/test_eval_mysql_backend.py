@@ -32,7 +32,7 @@ from app.config import settings
 from app.db.base import Base
 from app.models import Document, DocumentChunk, KnowledgeBase, Role, User
 from app.models.document import STATUS_COMPLETED
-from evaluation import harness, report
+from evaluation import dataset, harness, report
 
 requires_mysql = pytest.mark.skipif(
     os.getenv("RUN_MYSQL_INTEGRATION") != "1",
@@ -335,7 +335,7 @@ def test_both_tiers_derive_the_label_from_the_connection_dialect(monkeypatch):
         m.setattr(harness.vector_store, "ensure_collection", lambda: None)
         m.setattr(harness.vector_store, "delete_by_kb", lambda kb: 0)
         harness.run_tier1b(k=5)
-    harness.run_tier1a(k=5)
+    harness.run_tier1a(dataset.suite("policy"), k=5)
 
     assert "sqlite" in seen, seen
     assert len(seen) >= 2, "两档都要自报口径"
@@ -346,7 +346,7 @@ def test_metric_block_carries_backend_and_database():
 
     两个 schema 名只差一个后缀，出事时要能一眼看出当时连的是哪个。
     """
-    out = harness.run_tier1a(k=5)
+    out = harness.run_tier1a(dataset.suite("policy"), k=5)
     assert out["engine"]["backend"] == harness.EVAL_SQLITE
     assert out["engine"]["database"]
     assert "fulltext" not in out["engine"]["keyword_path"].lower()
@@ -363,7 +363,7 @@ def test_purge_removes_eval_rows_and_leaves_business_rows():
     """
     factory = persistent_sqlite_factory()
     business = seed_business_rows(factory)
-    harness.ingest(factory)
+    harness.ingest(factory, dataset.suite("policy"))
 
     removed = harness.purge_eval_rows(factory)
 
@@ -404,9 +404,9 @@ def test_second_ingest_without_a_purge_hits_a_unique_key():
     "看起来更严谨"的多余代码，迟早被人删掉。
     """
     factory = persistent_sqlite_factory()
-    harness.ingest(factory)
+    harness.ingest(factory, dataset.suite("policy"))
     with pytest.raises(IntegrityError):
-        harness.ingest(factory)
+        harness.ingest(factory, dataset.suite("policy"))
 
 
 def test_eval_database_purges_leftovers_before_ingest(monkeypatch):
@@ -417,13 +417,13 @@ def test_eval_database_purges_leftovers_before_ingest(monkeypatch):
     order: list = []
     real_ingest, real_purge = harness.ingest, harness.purge_eval_rows
     monkeypatch.setattr(harness, "ingest",
-                        lambda f: order.append("ingest") or real_ingest(f))
+                        lambda f, s: order.append("ingest") or real_ingest(f, s))
     monkeypatch.setattr(harness, "purge_eval_rows",
                         lambda f: order.append("purge") or real_purge(f))
 
     factory = persistent_sqlite_factory()
     monkeypatch.setattr(harness, "build_session_factory", lambda backend=None: factory)
-    with harness.eval_database(harness.EVAL_SQLITE):
+    with harness.eval_database(harness.EVAL_SQLITE, dataset.suite("policy")):
         pass
     assert order.index("purge") < order.index("ingest"), order
 
@@ -433,7 +433,9 @@ def test_eval_database_context_purges_on_exit(monkeypatch):
     factory = persistent_sqlite_factory()
     monkeypatch.setattr(harness, "build_session_factory", lambda backend=None: factory)
 
-    with harness.eval_database(harness.EVAL_SQLITE) as f:
+    with harness.eval_database(
+        harness.EVAL_SQLITE, dataset.suite("policy")
+    ) as f:
         with f() as db:
             assert db.scalar(select(Document.id)) is not None
     with factory() as db:
@@ -445,7 +447,9 @@ def test_ingest_happens_inside_the_context():
 
     否则调用方拿到一个空库、recall 全 0，报出来像"检索崩了"。
     """
-    with harness.eval_database() as factory:
+    with harness.eval_database(
+        harness.EVAL_SQLITE, dataset.suite("policy")
+    ) as factory:
         with factory() as db:
             assert db.scalar(select(Document.id)) is not None
 
@@ -462,7 +466,7 @@ def test_report_uses_the_engine_block_for_its_own_caveats():
     """
     results = {
         "backend": harness.EVAL_SQLITE,
-        "tier1a": harness.run_tier1a(k=5),
+        "tier1a": harness.run_tier1a(dataset.suite("policy"), k=5),
         "tier1b": None, "tier1b_skipped": "未运行", "tier2": None,
     }
     md = report.render_markdown(results, [])
@@ -478,7 +482,7 @@ def test_the_same_renderer_says_fulltext_for_a_mysql_shape():
     不真连库：把 `engine` 块换成 MySQL 那一支的字段即可，这一条测的是渲染层
     "只转录、不判断"。
     """
-    t1 = harness.run_tier1a(k=5)
+    t1 = harness.run_tier1a(dataset.suite("policy"), k=5)
     t1["engine"] = {
         "backend": harness.EVAL_MYSQL,
         "database": settings.EVAL_MYSQL_DATABASE,
@@ -515,7 +519,7 @@ def test_run_all_threads_the_backend_to_every_tier(monkeypatch):
     """
     seen: list = []
     monkeypatch.setattr(harness, "run_tier1a",
-                        lambda k=5, backend="sqlite": seen.append(("1a", backend)) or _slim())
+                        lambda s, k=5, backend="sqlite": seen.append(("1a", backend)) or _slim())
     monkeypatch.setattr(harness, "run_tier1b",
                         lambda k=5, backend="sqlite": seen.append(("1b", backend)) or {"skipped": "x"})
 
@@ -544,7 +548,7 @@ def test_vector_tier_requested_is_about_the_command_not_the_environment():
 def test_run_all_does_not_run_the_paid_vector_tier_by_default(monkeypatch):
     """🔴 默认调用一条 embedding 请求都不许发。"""
     called: list = []
-    monkeypatch.setattr(harness, "run_tier1a", lambda k=5, backend="sqlite": _slim())
+    monkeypatch.setattr(harness, "run_tier1a", lambda s, k=5, backend="sqlite": _slim())
     monkeypatch.setattr(
         harness, "run_tier1b", lambda k=5, backend="sqlite": called.append(backend) or {}
     )
@@ -558,7 +562,7 @@ def test_run_all_does_not_run_the_paid_vector_tier_by_default(monkeypatch):
 
 def test_run_all_runs_the_paid_tier_only_when_asked_on_sqlite(monkeypatch):
     seen: list = []
-    monkeypatch.setattr(harness, "run_tier1a", lambda k=5, backend="sqlite": _slim())
+    monkeypatch.setattr(harness, "run_tier1a", lambda s, k=5, backend="sqlite": _slim())
     monkeypatch.setattr(
         harness, "run_tier1b",
         lambda k=5, backend="sqlite": seen.append(backend) or {"skipped": "x"},
@@ -617,7 +621,7 @@ def test_tier1a_on_real_mysql_uses_the_fulltext_branch():
     这条是整个改动的验收。任何一条不成立，"混合检索在真 MySQL 上量过了"这句话
     就不能写进报告。
     """
-    out = harness.run_tier1a(k=5, backend=harness.EVAL_MYSQL)
+    out = harness.run_tier1a(dataset.suite("policy"), k=5, backend=harness.EVAL_MYSQL)
     assert "fulltext" in out["engine"]["keyword_path"].lower()
     assert out["engine"]["backend"] == harness.EVAL_MYSQL
     assert out["samples"]["graded"] > 0
