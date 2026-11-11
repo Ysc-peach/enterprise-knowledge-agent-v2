@@ -190,8 +190,6 @@ def _cases_cached(cases_path: str) -> tuple[dict, ...]:
 @lru_cache(maxsize=None)
 def _normalized_corpus_cached(dir_str: str, name: str) -> str:
     return normalize(_corpus_text_cached(dir_str, name))
-
-
 ```
 
 注册表与解析函数：
