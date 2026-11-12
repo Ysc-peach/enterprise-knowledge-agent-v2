@@ -19,17 +19,16 @@
    已随读取方迁移一起删掉。两条守卫**遍历注册表**而不是点名某个套件：
    集合名互不相同（两套件共用一个集合 = 上一套件的向量变成这一套件的孤儿，
    占 top_k 名额）、没有条目指向生产集合 —— 加套件时最容易忘的就是这两条。
-5. 漂移守卫 1 条（临时，到期即删）：还剩一个字段**在别处有老副本、而读取的那一头
-   还是老副本**（类别下限走 `test_eval_dataset.REQUIRED_CATEGORIES`，
-   `Suite.required_categories` 目前零读者）。在 Task 15 把读取方换成注册表之前，
-   往注册表这一侧改这个字段不会改变任何行为、也不会让任何测试变红。这条把窗口期
-   堵住：两处内容一漂移就红。**到期任务**写在它自己的 docstring 里，
-   到期那天把那条函数删掉而不是改它 —— 没写到期日的临时守卫是会活过自己使命的。
-   `milvus_collection` 那条**已在 Task 3 连同老副本 `harness.EVAL_COLLECTION` 一起
+5. 漂移守卫 0 条（最后一条已在 Task 15 到期删除）：类别下限那条
+   （`test_required_categories_still_matches_tier0_guard`）守的是窗口期 ——
+   Tier 0 守卫吃 `test_eval_dataset.REQUIRED_CATEGORIES` 老副本、
+   `Suite.required_categories` 零读者的那段时间。Task 15 把守卫逐套件参数化、
+   读取方换成注册表之后，老副本与该守卫一并删除：比较对象不存在了，
+   留着只会报 AttributeError，看起来像测试坏了而不是迁移做完了。
+   更早，`milvus_collection` 那条**已在 Task 3 连同老副本 `harness.EVAL_COLLECTION` 一起
    删掉**（接替它的是上面第 4 段），`superseded_by` / `retired` 那两条**已在 Task 2
-   连同老副本一起删掉**：读取方改吃注册表之后，比较对象 `harness.SUPERSEDED_BY` /
-   `RETIRED` / `EVAL_COLLECTION` 不存在了，留着只会报 AttributeError，
-   看起来像测试坏了而不是迁移做完了。
+   连同老副本一起删掉**。纪律不变：**到期那天把那条函数删掉而不是改它** ——
+   没写到期日的临时守卫是会活过自己使命的。
    只剩一份之后，守卫比的不再是"两份像不像"，而是"这一份对不对"。
 6. 缓存键的目录那一维：两个套件、两个目录、同一个文件名，各自读到自己那份正文。
 7. 基线 schema 2（Task 5）：v1 结构被拒绝而不是被静默迁移；`slim_results` 的形状；
@@ -231,29 +230,6 @@ def test_registry_never_points_at_the_production_collection():
     for name, s in dataset.SUITES.items():
         assert s.milvus_collection != settings.MILVUS_COLLECTION, name
         assert s.milvus_collection.startswith("document_chunks_eval"), name
-
-
-# ==================== 漂移守卫（临时，到期即删） ====================
-
-
-def test_required_categories_still_matches_tier0_guard():
-    """⏳ 临时守卫 —— **Task 15** 把 Tier 0 守卫逐套件化后删掉本函数。
-
-    Tier 0 现在吃的是 `tests/test_eval_dataset.py` 里那份 `REQUIRED_CATEGORIES`，
-    `Suite.required_categories` 目前**零读者**。往注册表加一个类别不会让任何守卫
-    要求它，反之亦然 —— 于是"注册表里有、守卫不读"的假字段可以长期存在。
-
-    这份常量来自第二次导入（`tests.test_eval_dataset` 与 pytest 收集的
-    `test_eval_dataset` 是两个模块对象）：比的是常量的值，不是模块身份，无所谓。
-    """
-    from tests import test_eval_dataset
-
-    assert dataset.suite("policy").required_categories == frozenset(
-        test_eval_dataset.REQUIRED_CATEGORIES
-    ), (
-        "注册表的 required_categories 与 test_eval_dataset.REQUIRED_CATEGORIES 漂移了："
-        "Task 15 之前两处必须一起改，Task 15 之后删掉本守卫"
-    )
 
 
 # ==================== 缓存键的目录那一维 ====================
