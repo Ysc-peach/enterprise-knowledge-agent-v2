@@ -33,7 +33,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from evaluation import dataset, harness
+from evaluation import dataset, difficulty, harness
 
 # 重新导出：CLI 层要能只接这一种失败并给出"可用套件"列表。
 # 不做别名就得在调用方写 `dataset.UnknownSuite`，那等于让 report 的用法错误
@@ -429,9 +429,12 @@ def _difficulty_cells(name: str, tiers: dict) -> tuple[str, str, str]:
     """hard / normal / hard − normal 三格。
 
     唯一的数据源是 Tier 1a 结果里的 `groups`（Task 13 的 `difficulty.split_groups`
-    经由 metrics 落进来的那个键）。这里**不去 import `evaluation.difficulty`**：
-    那个模块要到 Task 13 才存在，现在读它会让每一次 `python -m evaluation.report`
-    当场 ImportError；而"算了返回 0.0000"更坏 —— 那是一条与任何语料都无关的数字。
+    由 `harness.run_tier1a` 经 `metrics.evaluate` 落进来的那个键，
+    见 `harness._group_metrics`）。这一行**只转录、不计算**：本函数不调
+    `evaluation.difficulty` —— 分组要靠检索结果，而渲染层没有 `retrieved`，
+    在这里现算等于让"报告里的分组数"与"跑出来的分组数"可能来自两次不同的检索。
+    （重合率那一行正好相反：它静态到只需要语料与用例，所以它**才**由渲染层现算，
+      见 `_overlap_mean`。）
     """
     t1 = _tier_of(tiers, "tier1a")
     groups = t1.get("groups") if t1 else None
@@ -451,6 +454,26 @@ def _difficulty_cells(name: str, tiers: dict) -> tuple[str, str, str]:
     if _has_distractors(name) is False:
         return NOT_APPLICABLE, NOT_APPLICABLE, NOT_APPLICABLE
     return UNMEASURED, UNMEASURED, UNMEASURED
+
+
+def _overlap_mean(name: str) -> float | None:
+    """这一套件的问句-quote 重合率均值；读不出来 → None（渲染成"未测"）。
+
+    🔴 这张表里唯一一格由渲染层**现算**：它的生产者 `difficulty.suite_overlap`
+    只读语料与用例，不需要任何一档的检索结果，所以把它塞进 `tier1a` 再转录反而是
+    绕路（还要为它多跑一次档）。代价是这一档没跑的时候它照样有数 —— 那是
+    静态指标的定义，不是漏网；`test_the_overlap_row_is_filled_from_the_corpus_itself`
+    钉的就是"这一格逐字等于函数的返回值"。
+
+    三种读不出（套件没注册 / 用例文件没写 / 用例文件是坏 JSON）都归一成 None，
+    而不是让异常冒出去：未捕获异常 = 进程以 1 退出 = 冒充一次"非现行文档被召回"
+    （模块 docstring 的退出码契约），而 `0.0000` 会被读成"这套问句一句都没抄答案"
+    —— 那一格越低越难，0 是最好看的成绩，不是"没测"。
+    """
+    try:
+        return difficulty.suite_overlap(dataset.suite(name))
+    except (dataset.UnknownSuite, OSError, ValueError, KeyError):
+        return None
 
 
 def _cross_suite_lines(results: dict) -> list[str]:
@@ -503,7 +526,11 @@ def _cross_suite_lines(results: dict) -> list[str]:
                 else UNMEASURED
             )
         )),
-        row("问句-quote 重合率均值（越低越难）", [UNMEASURED] * len(names)),
+        row("问句-quote 重合率均值（越低越难）", per_suite(
+            # 🔴 这一格**不来自任何一档结果**：它是静态指标，生产者
+            # `difficulty.suite_overlap(s)` 读语料与用例本身（spec §7 第 3 条、§8 第 4 条）。
+            lambda name, _tiers: _cell(_overlap_mean(name))
+        )),
     ]
     hard, normal, delta = ([], [], [])
     for name in names:
@@ -519,12 +546,14 @@ def _cross_suite_lines(results: dict) -> list[str]:
     return lines
 
 
-# 🔴 "问句-quote 重合率"这一格为什么现在恒为"未测"：它的生产者是
-# `difficulty.suite_overlap(s)`（Task 14），而 `evaluation/difficulty.py` 这个文件
-# 要到 Task 13 才存在。这里刻意**不写取数代码**：现在 import 它 = 每次跑报告都
-# ImportError；`try/except` 兜一个数 = 一张永远好看、永远没来源的表。
-# hard/normal 两行的数据源同理挂在 Task 13 的 `groups` 上 —— 已经在
-# `_difficulty_cells` 里按"结果里有就转录、没有就未测"接好，等 Task 13 供数。
+# 🔴 难度两行的取数分工（Task 13/14 落地之后的状态，改之前先读完）：
+#   重合率行 → 渲染层现算（`_overlap_mean` → `difficulty.suite_overlap`），
+#              因为它只需要语料与用例，不需要任何一档的检索结果；
+#   hard/normal 行 → 只转录 Tier 1a 结果里的 `groups`
+#              （生产者是 `harness.run_tier1a` + `harness._group_metrics`），
+#              因为它要靠 `retrieved`，而渲染层没有、也不该再去检索一次。
+# 两种取数方式都**不许**在缺数时给出一个数字：`try/except` 兜一个 0.0000
+# = 一张永远好看、永远没来源的表，而这一列的 0 在两个指标里都是最好看的那个值。
 
 
 def _engine_lines(engine) -> list[str]:

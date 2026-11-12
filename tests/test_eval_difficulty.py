@@ -4,7 +4,7 @@
 判不了红绿的"难度"就是一句宣传语 —— 所以本文件最重要的用例不是"真语料现在是绿的"，
 而是"每一条都能被构造出红"（四条变异见 task-13-14 报告）。
 
-四段：
+五段：
 
 1. **合成套件**：三条判据（文档不存在 / 数值相同 / 取不到数值）都必须能用一份
    临时语料造出来。只在真语料上断言的守卫等于"当前标注没坏"的一次性快照，
@@ -21,6 +21,10 @@
    冒充一次门禁失败）。
 4. **hard 下限 20**：常量本身也被钉住 —— 把 `HARD_FLOOR` 调小来让缩减后的 hard 组过关，
    是这种守卫最省事的死法。
+5. **接线（Ruling 21）**：`groups` 必须由 `run_tier1a` 放进结果、由 `report._difficulty_cells`
+   读出来。这一段的用例两边同时判 —— 计划里没有任何一个任务负责把
+   `split_groups` 接到测得的结果上，而没接上的话"干扰项值多少分"这个数**永远不会存在**，
+   报告里那一格会永远写着"未测"，看上去像"还没人跑"。
 
 Task 14 的重合率是**软指标**（spec §7 第 3 条：不判红绿），但它有一个必须能红的断言：
 两套件的均值不相等。把分子写成"quote 和自己比"会让两套都是 1.0 —— 恒 1.0 的指标
@@ -31,7 +35,7 @@ import json
 
 import pytest
 
-from evaluation import dataset, difficulty
+from evaluation import dataset, difficulty, harness, report
 
 # ==================== 合成语料 ====================
 
@@ -469,3 +473,165 @@ def test_the_two_suites_overlap_means_are_reproducible_from_the_data():
     ]
     assert difficulty.suite_overlap(s) == pytest.approx(sum(values) / len(values))
     assert len(values) == sum(len(c.get("expect", [])) for c in s.cases())
+
+
+# ==================== 7. 接线：groups 必须真的落到测得的结果里（Ruling 21） ====================
+#
+# 这一段是本次相对 brief 的**唯一增量**，也是这五个任务里最容易整段漏掉的一件事：
+# 计划里 Task 13 只建 `split_groups`、Task 7 只让渲染层"结果里有就转录"，
+# 中间那一棒（谁把子集指标放进 `tier1a`）没有任何任务负责。
+# 漏掉的后果不是红，是一格永远写"未测"的报告 —— 而"未测"长得像"还没人跑"。
+
+
+@pytest.fixture(scope="module")
+def mfg_tier1a():
+    """真跑一次 manufacturing 的 Tier 1a（实测约 2 秒），下面四条共用。
+
+    为什么用真套件而不是合成夹具：接线要量的是**渲染层读的那几个键**，
+    而键名对不对只有真生产者说得准。合成语料里 hard 组排在 normal 组后面与否
+    由不得人，那种断言只会钉形状、钉不出"这一档真的分组了"。
+    """
+    return harness.run_tier1a(dataset.suite("manufacturing"), k=5)
+
+
+@pytest.fixture(scope="module")
+def policy_tier1a():
+    """policy 的那一档：hard 组是空集，它是"不适用"那句话的唯一真值来源。"""
+    return harness.run_tier1a(dataset.suite("policy"), k=5)
+
+
+def _row_cells(lines: list[str], prefix: str) -> list[str]:
+    """按行首标签取那一行的套件格子（丢掉行名列）。"""
+    row = next(ln for ln in lines if ln.startswith(f"| {prefix}"))
+    return [c.strip() for c in row.strip("|").split("|")][1:]
+
+
+def test_run_tier1a_publishes_groups(mfg_tier1a):
+    assert set(mfg_tier1a["groups"]) == {"hard", "normal"}
+    for label in ("hard", "normal"):
+        assert {"recall_at_1", "mrr", "samples"} <= set(mfg_tier1a["groups"][label]), label
+
+
+def test_the_group_keys_are_the_ones_the_renderer_reads(mfg_tier1a):
+    """🔴 生产者 ↔ 消费者的键名契约，一条用例同时判两边。
+
+    渲染层读的是 `groups.hard.recall_at_1`，brief 写的形状是
+    `{recall_at_1, mrr, samples}` —— 两边只要有一处改名，表格就安静地回到"未测"，
+    而那一格看起来像一个还没人跑的档。所以这条不许写成"结果里有 groups 这个键"，
+    必须让**渲染函数**吃这份真结果并吐出两个数来。
+    """
+    cells = report._difficulty_cells("manufacturing", {"tier1a": mfg_tier1a})
+    assert report.UNMEASURED not in cells, cells
+    assert report.NOT_APPLICABLE not in cells, cells
+    assert cells[0] != cells[1], f"hard 与 normal 印成了同一个数：{cells}"
+
+
+def test_groups_partition_the_graded_sample_exactly(mfg_tier1a):
+    """两组必须**不重不漏**地覆盖整档：分母对不上，差值就是在比两件事。
+
+    这条也顺手钉住"分组按标注、不按别的"：hard 条数必须等于 `split_groups` 的条数，
+    于是将来有人往分组里加"按类别筛"之类的第二种条件，这里当场红。
+    """
+    groups, s = mfg_tier1a["groups"], dataset.suite("manufacturing")
+    hard_cases, normal_cases = difficulty.split_groups(s)
+    assert groups["hard"]["samples"]["graded"] == len(hard_cases)
+    assert (groups["hard"]["samples"]["graded"] + groups["normal"]["samples"]["graded"]
+            == mfg_tier1a["samples"]["graded"])
+    assert (groups["hard"]["samples"]["refusal"] + groups["normal"]["samples"]["refusal"]
+            == mfg_tier1a["samples"]["refusal"])
+    assert len(hard_cases) + len(normal_cases) == len(s.cases())
+
+
+def test_grouping_costs_no_extra_retrieval(monkeypatch):
+    """🔴 分组不许多打一次检索。
+
+    `groups` 的定义就是"同一批 retrieved 换个用例子集再算一遍"
+    （`metrics.evaluate` 是纯函数，截前 k 名而已）。如果接线写成"再跑一次
+    run_tier1a / 每题重检一次"，Tier 1a 的时间翻倍、`--mysql` 下 embedding 请求也翻倍，
+    而报告里看不出任何区别 —— 于是下一个人会为了省时间把这一档关掉。
+    """
+    seen: list[str] = []
+    real = harness._retrieve
+
+    def counting(db, user, query, k):
+        seen.append(query)
+        return real(db, user, query, k)
+
+    monkeypatch.setattr(harness, "_retrieve", counting)
+    out = harness.run_tier1a(dataset.suite("manufacturing"), k=5)
+    assert len(seen) == len(dataset.suite("manufacturing").cases()), (
+        f"检索打了 {len(seen)} 次而用例只有 {len(dataset.suite('manufacturing').cases())} 条"
+        " —— 分组在重复取数"
+    )
+    assert out["groups"]["hard"]["samples"]["graded"] == 24
+
+
+def test_the_hard_group_is_measurably_harder(mfg_tier1a):
+    """接线之后那个差值必须**不是 0**（派发书 Ruling 21 的第三件事）。
+
+    这是结果层面的"干扰项不是摆设"：`check_distractors` 只保证标注在文字上不同值，
+    它管不了检索 —— 完全可能两份同族文档差别大到关键词路照样把正确那块排在第一。
+    现值：hard recall@1 0.2917（7/24）对 normal 0.4815（26/54），差 −0.1898。
+    ⚠️ 这条红了**不许动阈值、不许重切分组**：那是语料的活（spec §7 末段）。
+    """
+    hard, normal = mfg_tier1a["groups"]["hard"], mfg_tier1a["groups"]["normal"]
+    assert hard["recall_at_1"] is not None and normal["recall_at_1"] is not None
+    assert hard["recall_at_1"] < normal["recall_at_1"], (
+        f"hard 组 recall@1 {hard['recall_at_1']} 不低于 normal 组 {normal['recall_at_1']}："
+        "干扰项没有真的在伤检索，报告里那个差值就是空话 —— 回工语料"
+    )
+    assert normal["recall_at_1"] - hard["recall_at_1"] >= 0.05, (
+        "差值不足 0.05（hard 组一条题就是 1/24≈0.0417）：两条题以内的差"
+        "在 24 条样本上就是抖动，不足以支撑『干扰项值多少分』这句话"
+    )
+    assert hard["mrr"] < normal["mrr"]
+
+
+def test_policy_hard_group_is_empty_and_the_report_says_not_applicable(policy_tier1a):
+    """"不适用"必须由生产者给的形状推出来，不是渲染层写死套件名。
+
+    policy 的 hard 组是空集 → `metrics.evaluate` 的分母为 0 → recall@1 是 None 而不是 0.0
+    → 渲染层据此回落到 `_has_distractors()` 那句"不适用（该套件无干扰标注）"。
+    这一条同时防两个方向的错：把空集写成 0.0000（读起来像"policy 的干扰项全 0 分"），
+    以及有人给 policy 补标注（校准尺一旦有标注，Task 16 的"逐字段相同"当场作废）。
+    """
+    hard = policy_tier1a["groups"]["hard"]
+    assert hard["samples"]["graded"] == 0
+    assert hard["recall_at_1"] is None and hard["mrr"] is None
+    assert report._difficulty_cells("policy", {"tier1a": policy_tier1a}) == (
+        report.NOT_APPLICABLE,) * 3
+    assert policy_tier1a["groups"]["normal"]["recall_at_1"] is not None, (
+        "hard 空不等于整档没测：normal 组照样必须有数"
+    )
+
+
+def test_the_overlap_row_is_filled_from_the_corpus_itself(sample_results_two_suites):
+    """Task 14 的交付面（spec §8 第 4 条）：两套件的均值**同时出现**。
+
+    这一格是表里唯一**不来自任何一档结果**的：它读语料与用例本身，所以 tier1a
+    跑没跑它都有数 —— 也因此它必须逐字等于 `difficulty.suite_overlap` 的返回值
+    （渲染层只做格式化，不许再算一遍、更不许拿别处的近似值冒充）。
+    """
+    lines = report._cross_suite_lines(sample_results_two_suites())
+    cells = _row_cells(lines, "问句-quote 重合率")
+    expected = [
+        f"{difficulty.suite_overlap(dataset.suite(name)):.4f}"
+        for name in ("policy", "manufacturing")
+    ]
+    assert cells == expected, f"表格那一格与函数返回值不一致：{cells} vs {expected}"
+    assert cells[0] != cells[1], "两套均值相等 = 重合率根本没在区分两套语料"
+
+
+def test_the_overlap_row_is_untested_for_an_unregistered_suite(sample_results_two_suites):
+    """结果里出现注册表没有的名字（`--suite` 手误、第三套还没注册）→ 那一格"未测"。
+
+    为什么不许抛：未捕获异常 = 进程以 1 退出 = 冒充一次"非现行文档被召回"
+    （`report.py` 模块 docstring 的退出码契约）。也不许写 0.0000：
+    那一格低=难，0.0000 会被读成"这套问句一句都没抄答案"，是最好的成绩。
+    """
+    results = sample_results_two_suites()
+    results["suites"]["not-registered-yet"] = results["suites"].pop("manufacturing")
+    results["requested_suites"] = ["policy", "not-registered-yet"]
+    cells = _row_cells(report._cross_suite_lines(results), "问句-quote 重合率")
+    assert cells[1] == report.UNMEASURED, cells
+    assert cells[0] != report.UNMEASURED, "另一套件的数被一起带走了"

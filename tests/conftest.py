@@ -286,12 +286,21 @@ def _sample_tier1a(name: str, recall: float, *, groups: bool = False) -> dict:
         },
     }
     if groups:
-        # Task 13 的 `difficulty.split_groups` 落到 `metrics` 结果里的那个键。
+        # 🔴 逐字照 `harness.run_tier1a` → `harness._group_metrics` 的返回形状。
         # 只有 manufacturing 有干扰标注，所以 hard 组挂在这套上：policy 那两行
         # 要能渲染成"不适用"，而不是跟着有数字。
+        # 键名不是装饰：`report._difficulty_cells` 读的就是 `recall_at_1` 这一个键，
+        # 夹具与生产者形状一旦分叉，接线坏了渲染层照样"有数"（见 `_sample_tier1b`
+        # 上方那段同样的事故）。
         tier1a["groups"] = {
-            "hard": {"n": 20, "recall_at_1": recall - 0.20, "recall_at_k": recall - 0.10},
-            "normal": {"n": 40, "recall_at_1": recall, "recall_at_k": recall},
+            label: {
+                "n": n, "recall_at_1": at1, "recall_at_k": atk, "mrr": atk,
+                "samples": {"graded": n, "refusal": 0}, "retired_leak_count": 0,
+            }
+            for label, n, at1, atk in (
+                ("hard", 20, recall - 0.20, recall - 0.10),
+                ("normal", 40, recall, recall),
+            )
         }
     return tier1a
 

@@ -10,14 +10,16 @@
 1. **不许有空格子**：留空和 0 分在 markdown 里长得一样，这是本项目已经踩过一次的坑
    （`evaluation/report.py` 的 `_skipped` 与 `run_all` 的 docstring 都记着它）。
    未测一律渲染成显式的 `未测`，不适用一律写明为什么不适用。
-2. **一格都不能是编出来的**：拿不到的数字写 `未测`，不许用 `0.0000` 占位、
-   也不许去 import 一个还不存在的模块把平均值蒙出来（`difficulty.py` 是 Task 13/14 的
-   交付物 —— 现在读它 = 每次跑报告都 ImportError；蒙一个数 = 更坏）。
+2. **一格都不能是编出来的**：拿不到的数字写 `未测`，不许用 `0.0000` 占位。
+   Task 13/14 落地之后这条分成两种取数：重合率那一格由渲染层**现算**
+   （`difficulty.suite_overlap` 只读语料与用例，见 `report._overlap_mean`），
+   而 hard/normal 两行只**转录** Tier 1a 结果里的 `groups`（那一格要靠 `retrieved`，
+   渲染层没有）。两种都不许在缺数时兜出一个数来。
 3. **列 = 套件**：表格必须按结果里的套件生成列，而不是写死两列。
    只有一个套件的今天和有两个套件的 Task 9 之后，同一份代码要都对。
 """
 
-from evaluation import harness, report
+from evaluation import dataset, difficulty, harness, report
 
 # 行标签里那句"四臂"是个**可证伪的断言**，不是排版。
 _CN_NUMERALS = ("零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十")
@@ -227,13 +229,25 @@ def test_every_cell_of_an_all_unmeasured_result_is_untested_or_not_applicable(
     rows = [ln for ln in report._cross_suite_lines(results)
             if ln.startswith("|") and not ln.startswith("| 不变量") and "---" not in ln]
     assert len(rows) >= 8, f"跨套件表只剩 {len(rows)} 行了？"
-    for row in rows:
+    static = [ln for ln in rows if "问句-quote 重合率" in ln]
+    for row in [ln for ln in rows if ln not in static]:
         cells = [c.strip() for c in row.strip("|").split("|")][1:]
         assert cells, row
         for cell in cells:
             assert cell in (report.UNMEASURED, report.NOT_APPLICABLE), (
                 f"没有数字的一格必须写未测/不适用，实际写成 {cell!r}（{row}）"
             )
+    # ⚠️ 那一行是**显式豁免**，不是漏网：Task 14 之后它是表里唯一一格静态取数的
+    # （`report._overlap_mean` 读语料与用例，不读任何一档的结果），tier1a 没跑它照样
+    # 有数、而且应该有数 —— spec §8 第 4 条要的就是这个。豁免的代价是把那一行
+    # 单独钉三下，缺任何一下它就退化成"没人看的格子"：
+    assert len(static) == 1, f"重合率必须只有一行：{static}"
+    cells = [c.strip() for c in static[0].strip("|").split("|")][1:]
+    assert all(c not in (report.UNMEASURED, report.NOT_APPLICABLE) for c in cells), cells
+    assert all("0.0000" not in c for c in cells), (
+        f"静态指标不许兜成 0.0000（这一格越低越难，0 是最好看的成绩）：{cells}"
+    )
+    assert cells[0] != cells[1], f"两套均值一样 = 这个指标没在区分两套语料：{cells}"
 
 
 def test_the_difficulty_rows_are_pinned_by_row_label_and_column(
@@ -269,19 +283,29 @@ def test_policy_renders_not_applicable_for_the_distractor_rows(sample_results_tw
 def test_difficulty_rows_take_their_numbers_from_results_not_from_a_guess(
     sample_results_two_suites
 ):
-    """🔴 重合率与 hard/normal 的取数路径必须**还没接通**，并且因此写成"未测"。
+    """🔴 难度三行的取数方向：静态那行现算、要靠检索的那两行只转录。
 
-    为什么单开一条：Task 13/14 才建 `evaluation/difficulty.py`。如果现在的渲染层去
-    import 它，`python -m evaluation.report` 会当场 ImportError —— 那至少是响的。
-    真正危险的是另一种写法：`try: ... except Exception: return "0.0000"`，
-    它现在绿、以后"看起来有数字"，而那个数与任何语料都无关。
-    这条钉的是：**manufacturing 那一格必须是未测**（套件还没注册，标注无从判断），
-    而 policy 的必须是"不适用"（读得到 cases.jsonl，那是真的不适用，不是没测）。
+    原版钉的是"取数路径**还没接通**、因此写成未测"。那句话在 Task 13/14 之后
+    本身就成了一句假话，而留着它的代价不是"少测一件事"，是给下一个人发许可证：
+    他看到表格里有数、守卫却说"这里该没数"，最省事的修法是把取数代码删掉。
+    现在这条判三件事，每一件都还是"不许编数"：
+
+      1. 重合率那一格**逐字等于** `difficulty.suite_overlap()` 的返回值 ——
+         渲染层只做格式化，不许再算一遍、也不许拿别处的近似值冒充；
+      2. 结果里没有 `groups` 时 hard/normal 必须回到"未测"：这一格要靠
+         `retrieved`，而渲染层根本没有 —— 在这里现算等于用另一次检索的数字
+         冒充这一档的成绩（`harness.run_tier1a` 才是它的生产者）；
+      3. policy 那两格是"不适用"而不是未测：读得到 cases.jsonl，那是真的没有标注。
     """
     lines = report._cross_suite_lines(sample_results_two_suites())
-    overlap = next(ln for ln in lines if "问句-quote 重合率" in ln)
-    assert overlap.count("未测") == 2, overlap
-    assert "0.0000" not in overlap, overlap
+    assert _suite_cells(lines, "问句-quote 重合率") == [
+        f"{difficulty.suite_overlap(dataset.suite(n)):.4f}"
+        for n in ("policy", "manufacturing")
+    ], lines
+    assert _suite_cells(lines, "hard 组") == [report.NOT_APPLICABLE, report.UNMEASURED]
+    assert _suite_cells(lines, "normal 组") == [report.NOT_APPLICABLE, report.UNMEASURED]
+    assert _suite_cells(lines, "hard − normal") == [report.NOT_APPLICABLE, report.UNMEASURED]
+    assert "0.0000" not in "\n".join(lines), lines
 
 
 def test_tier1b_leak_warning_is_in_the_report_but_not_in_the_exit_code(

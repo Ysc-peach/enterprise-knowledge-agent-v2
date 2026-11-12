@@ -37,7 +37,7 @@ from app.rag import embedding, splitter, vector_store
 from app.rag.vector_store import ChunkVector
 from app.repositories import document_chunk_repository, document_repository
 from app.services import vector_service
-from evaluation import dataset, metrics
+from evaluation import dataset, difficulty, metrics
 
 EVAL_KB_NAME = "评测语料库"
 EVAL_USERNAME = "evalbot"
@@ -373,6 +373,34 @@ def _retrieve(db: Session, user: User, query: str, k: int) -> list[dict]:
     return out["results"]
 
 
+def _group_metrics(subset: list[dict], retrieved: dict, k: int, s: dataset.Suite) -> dict:
+    """一组用例的指标 —— **同一批检索结果**，只换子集，一次检索都不许多。
+
+    `recall_at_1` 不是新指标：`metrics.evaluate` 干的事就是把每条结果截到前 k 名
+    再找 quote，所以"前 1 名里有没有命中"就是把 k 换成 1 再判一遍。Tier 1b 的
+    `recall_by_k` 用的是同一个办法，两处口径必须同源，否则 @1 在两张表里不是同一个数。
+    （`k=1` 那一次调用不算泄漏：`metrics.evaluate` 的泄漏计数不看 k，两个 k 给的是同一个数，
+      门禁读的是档顶层那一个，见 `report._leak_verdict`。）
+
+    为什么报告读 @1 而不是 @5：manufacturing 139 块、k=5 只覆盖 3.6%，
+    而两套件的 recall@5 都是 1.0000 —— @5 在这一档没有鉴别力，
+    "干扰项值多少分"只能在 @1 上看（Task 10-11 实测：@5 全满分、@1 0.4231）。
+
+    空子集**不在这里短路**：`metrics.evaluate([])` 自己给 None（`metrics.py` 开头的
+    "分母为 0 → None，不是 0.0"），报告据此写"不适用"而不是 0.0000。
+    """
+    at_k = metrics.evaluate(subset, retrieved, k=k, non_current_docs=s.non_current_docs)
+    at_1 = metrics.evaluate(subset, retrieved, k=1)
+    return {
+        "n": len(subset),
+        "recall_at_1": at_1["recall_at_k"],
+        "recall_at_k": at_k["recall_at_k"],
+        "mrr": at_k["mrr"],
+        "samples": at_k["samples"],
+        "retired_leak_count": at_k["retired_leak_count"],
+    }
+
+
 def run_tier1a(s: dataset.Suite, k: int = 5, backend: str | None = None) -> dict:
     """跑 Tier 1a，返回 `metrics.evaluate` 的结果（外加几行自报家门）。
 
@@ -382,6 +410,13 @@ def run_tier1a(s: dataset.Suite, k: int = 5, backend: str | None = None) -> dict
 
     结果里带 `suite`：一份报告可以并排放好几个套件的数字，而"这个 1.0 是哪套语料的"
     没有这行就没人答得出来 —— 数字脱离了语料就没有口径。
+
+    结果里还带 `groups`（hard / normal 两组的 recall@1、@k、MRR、样本数）。
+    🔴 这个键是整份计划里"干扰项值多少分"那个数的唯一来源，而计划本身没有把
+    `difficulty.split_groups` 接到测得结果上的那一步（Task 13 只建函数、
+    Task 7 只让渲染层"结果里有就转录"）—— 不接的后果不是红，是那一格永远写"未测"。
+    接在这里而不是接在 report 里，是因为**这里已经有 `retrieved`**：
+    分组必须复用同一批检索结果（零额外成本），而渲染层根本没有、也不该再去检索一次。
     """
     cases = list(s.cases())
     with eval_database(backend, s) as factory:
@@ -405,6 +440,11 @@ def run_tier1a(s: dataset.Suite, k: int = 5, backend: str | None = None) -> dict
         "vector_path": "stub（本档只量关键词路）",
     }
     result["corpus_docs"] = len(s.corpus_names())
+    hard, normal = difficulty.split_groups(s)
+    result["groups"] = {
+        "hard": _group_metrics(hard, retrieved, k, s),
+        "normal": _group_metrics(normal, retrieved, k, s),
+    }
     return result
 
 
