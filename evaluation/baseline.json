@@ -12,16 +12,21 @@
           "refusal": 7
         }
       },
-      "tier1b": {
+      "tier1b": null,
+      "tier2": null
+    },
+    "manufacturing": {
+      "tier1a": {
         "recall_at_k": 1.0,
-        "mrr": 0.9408,
-        "recall_at_1": 0.8816,
+        "mrr": 0.6382,
+        "recall_at_1": null,
         "retired_leak_count": 0,
         "samples": {
-          "graded": 76,
-          "refusal": 7
+          "graded": 78,
+          "refusal": 5
         }
       },
+      "tier1b": null,
       "tier2": null
     }
   }
