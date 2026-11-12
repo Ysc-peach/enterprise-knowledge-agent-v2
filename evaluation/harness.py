@@ -50,7 +50,8 @@ EVAL_USERNAME = "evalbot"
 # `report.run_all`、`tier2.run_tier2`。区别在于形状：签名里一个默认值都没有，
 # 套件名是写死在调用点的字面量，grep `suite("policy")` 就能全部数清。
 # 🔴 Task 4 之后本文件只剩 `tier2.py:run_tier2` 那一处写死，而那是**计划决定的形状**：
-# Tier 2 每条用例都要打一次模型，整套跑一遍是 44 次真请求，本计划不让它进跨套件矩阵
+# Tier 2 每条用例都要打一次模型，跑一臂就是 policy 那 83 条 = 最多 83 次真请求，
+# 本计划不让它进跨套件矩阵
 # （要数字请直接调 `evaluation.tier2.run_tier2`）。判据仍然成立：`suite("policy")`
 # 只出现在调用点，不在任何签名里 —— 由
 # `tests/test_eval_suites.py::test_the_suite_parameter_never_gets_a_default` 守着。

@@ -5,7 +5,9 @@
 这里，共享模块（`harness.py`）不再持有其中任何一份副本 —— 两处各写一次，迟早出现
 "改了注册表没改 harness"那种只稀释门禁、不让任何测试变红的分叉。（Task 3 起
 `milvus_collection` 有了生产读者，`harness.EVAL_COLLECTION` 常量已删；
-`required_categories` 的读者在 Tier 0 守卫那边，Task 15 收。）
+`required_categories` 的读者也到位了 —— Tier 0 的类别守卫直接吃
+`suite(...).required_categories`，模块级 `REQUIRED_CATEGORIES` 老副本连同
+那条过渡期漂移守卫一起删掉了。）
 
 `normalize` 放在这里而不是 metrics 里，是因为 Tier 0 的"标注还在不在语料里"和
 Tier 1 的"召回有没有命中"**必须用同一个归一规则** —— 两边各写一份，迟早出现
@@ -185,9 +187,10 @@ SUITES: dict[str, Suite] = {
     # 空转门禁（graded==0 或 verdict None → 退出码 3）——那是正确行为，但意味着
     # "只注册、不供用例"的提交方式根本不可能绿。所以这一条与用例文件同一次落地。
     #
-    # 时效名单的**名字以 task-8-fix-report §1 为准**，不是计划书 5 周前写的
-    # `hazmat-handling-old` / `tooling-register-v1`（那两份从未落地，Ruling 12：
-    # 语料是 25 份 / 137+ 块的既有事实，改数字不改语料）。`test_every_non_current_document_actually_exists_in_the_corpus`
+    # 时效名单的**名字以 task-8-fix-report §1 为准**，不是计划书 Task 9 里写的那两个
+    # （`hazmat-handling-old` / `tooling-register-v1` 从未落地，Ruling 12：
+    # 语料是 25 份 / 139 块的既有事实，改数字不改语料 —— 139 里含 Task 10 加注入探针
+    # 长出来的那 2 块，Task 8 收尾时是 137）。`test_every_non_current_document_actually_exists_in_the_corpus`
     # 会当场红给一个不存在的名字——这条守卫就是为这一步准备的：名单里每一个名字
     # 都在 `corpus_mfg/` 里、正文完整可读，泄漏门禁量的才是真东西。
     # 5 对取代 + 1 份到期废止 = 6 份非现行文档，与 policy 的 7 份同量级，
