@@ -10,11 +10,17 @@
 3. **写入**：一轮落两条（user 问题 + assistant 答案）。
 4. **撤权之后历史不能变成后门**：撤销某个库的授权后，引用了已无权库的答案
    · 回放时**整条隐藏**（`load_messages_for_display`），
-   · 拼进下一轮提示词时**整轮丢弃**（`load_history`）。
-   两件都得做，而且**判据只能有一份**（`_touched_revoked_kb`）。只做前者的话，
+   · 拼进下一轮提示词时**整轮丢弃**（`load_history`），
+   · **会话摘要整段不拼**（`summary_section_for_prompt`）—— 摘要是撤权之前由同一批
+     轮次压出来的一段话，正文里没有 kb id 可判，只能回查它覆盖的消息范围。
+     摘要的**写入侧**同样筛（`_drop_revoked_turns_for_summary`），否则下一次刷新
+     会把被撤的原文重新折进摘要，读侧的压制就会 decay 成"摘要永久失效"。
+   三件都得做，而且**判据只能有一份**（`_touched_revoked_kb`）。只做回放那一件的话，
    用户在界面上看到"内容已隐藏"，在同一段会话里再说一句"把刚才那段再列一遍"，
    原文就顺着历史回了模型 —— 而这一轮新答案的 `sources` 只含本轮资料，
    回放那层防线看不见这次泄漏（2026-11-13 评审抓到的旁路）。
+   只做前两件、漏掉摘要，症状一模一样，只是换个层：历史干净了，摘要还在 system 里
+   逐轮供着同一批被撤内容（同批评审的下一层发现，`a257403` 留下的那一半）。
 
 事务边界在调用方（rag_service / agent_service）：本模块只 flush。
 这样 LLM 调用失败时未提交的会话会自动消失，不会留下一堆"新会话"空壳。
@@ -22,7 +28,8 @@
 
 import logging
 
-from sqlalchemy.orm import Session
+from sqlalchemy import select
+from sqlalchemy.orm import Session, load_only
 
 from app.config import settings
 from app.core.exceptions import AppException
@@ -271,6 +278,11 @@ def summary_section(conv: Conversation) -> str:
 
     与记忆段同一个口径：**开关只管"拼不拼进提示词"，不管库里的数据**。
     这样关掉开关时行为与上一阶段逐字一致，也便于做开/关对比。
+
+    ⚠️ **不要直接用它拼提示词**：这里没有任何权限判定，撤权后照供旧摘要。
+    提示词侧一律走 `summary_section_for_prompt(db, conv, user)`（它只做一件事 ——
+    在本函数之上加一道覆盖范围的回查）。留这个纯函数版本是因为它也是
+    "开关 + 预算截断"这套格式的唯一实现，判定不该把它复制一份。
     """
     if not settings.CONVERSATION_SUMMARY_ENABLED:
         return ""
@@ -279,8 +291,107 @@ def summary_section(conv: Conversation) -> str:
     )
 
 
-def _pair_turns(messages: list[Message]) -> list[tuple[str, str]]:
+def _scan_covered_range_for_revoked_turn(
+    db: Session, conv: Conversation, allowed: list[int] | None
+) -> tuple[bool, int]:
+    """摘要覆盖范围（`id <= summary_upto_id`）里，有没有哪条答案触碰了此刻无权的库。
+
+    返回 `(有没有命中, 实际扫了几条)`。
+
+    🔴 这条判定挂在**每个请求**上，所以三条界限都是硬要求：
+      · SQL 侧就把范围压到 **assistant + id 上界**（一轮 = 2 条，只取 assistant 直接减半）；
+      · 只取判据要读的列（`load_only`）—— 答案正文是这张表里最大的一列，
+        而"这条答案引用了哪个库"全在 `sources` / `meta` 里，正文对判定毫无用处；
+      · **命中第一条就停**：按 id 正序惰性迭代，`return` 出循环即不再拉游标。
+        代价上限因此是"覆盖范围内的 assistant 条数"（干净会话 = 扫满 ≈ 摘要轮数），
+        而不是会话总长。
+
+    取 `Message` 对象而不是 `(id, sources, meta)` 三元组：判据 `_touched_revoked_kb`
+    吃的就是 Message，为省两列把它改成鸭子类型，省下的那点字节换不起"判据只有一份"。
+
+    ⚠️ 因此这些对象上的 `content` 是**延迟加载**的：这里只读 `sources` / `meta`。
+    一旦有人顺手访问 `.content`（比如把扫描结果当历史返回出去），SQLAlchemy 会给
+    **每一行补一条 SELECT** —— 有界扫描当场退化成 N+1，而且不报错。
+    """
+    stmt = (
+        select(Message)
+        .where(
+            Message.conversation_id == conv.id,
+            Message.role == ROLE_ASSISTANT,
+            Message.id <= conv.summary_upto_id,
+        )
+        .order_by(Message.id)
+        .options(load_only(Message.id, Message.sources, Message.meta))
+    )
+    scanned = 0
+    for msg in db.scalars(stmt):
+        scanned += 1
+        if _touched_revoked_kb(msg, allowed):
+            return True, scanned
+    return False, scanned
+
+
+def summary_section_for_prompt(db: Session, conv: Conversation, user: User) -> str:
+    """**提示词侧唯一入口**：有权时才返回摘要段，撤过权就返回空串。
+
+    为什么摘要要单独判（历史那条路已经堵了）：摘要正文是**撤权之前**由那几轮压出来的
+    一段话，本身不含任何 kb id —— 判不了"这段话出自哪个库"，只能回查它**覆盖的消息范围**
+    （`summary_upto_id`）：范围内有一条答案触碰此刻无权的库，整段就不拼。
+
+    🔴 只压制，**绝不改写 `conv.summary`**：与回放侧同一条理由
+    （`load_messages_for_display` 宁可返回 dict 也不动 ORM 对象）。这里手里就有 db，
+    写一下 `conv.summary = ""` 会在下一次 flush 把脱敏结果**永久落库** ——
+    撤权是可逆的，数据丢失不是。压制是**读侧决定**：权限放回来，摘要立刻重新可用
+    （`test_suppression_never_rewrites_the_stored_summary` 钉的就是这条线）。
+
+    代价纪律：没有摘要（`summary` 空 / `summary_upto_id` 为 None）时**一条查询都不许多**，
+    在碰 db 之前就短路；`allowed is None`（管理员）也不扫描 —— 把 None 当空集合
+    会让所有管理员会话的摘要永久失效。
+
+    ⚠️ 四处**接受的不完美**（是"不加列、不改摘要正文"这个决定的必然代价，不是漏的）：
+      · **按范围判，不是按出处判**，所以是整段连坐：覆盖范围里留着一条被撤的轮次，
+        即使后来重压出来的摘要材料是干净的（写侧已筛，见 `_drop_revoked_turns_for_summary`），
+        整段也不会被拼上 —— 保守侧多丢一些上下文，换"不写库、不加列"。
+      · 反过来，那条被撤的轮次被 `_trim_messages` **永久删掉**之后，范围里再找不到证据，
+        撤权前压出来的旧摘要会重新拼上。真正兜住这件事的只有写侧筛选 +
+        "权限变更时重摘要"（没做：没有调度器，也没有变更事件）。
+      · `_summarize` 会把**已有摘要**一起喂给模型合并，所以"合并后的新摘要"仍然可能
+        携带被撤的表述 —— 写侧保证的是"被撤的那一轮不再作为原材料折进去"，
+        不是"重算出来的摘要一定不含撤权前的措辞"。摘要正文没有出处，后者判不了。
+      · **存量摘要没有记录覆盖面**，只能靠这次扫描回答：结论正确，但老会话每请求
+        多一条有界查询（上限 = 覆盖范围内的 assistant 条数，见扫描函数）。
+        彻底免掉它得给摘要加 kb id 列，那是本次刻意不做的迁移。
+    """
+    section = summary_section(conv)
+    if not section:
+        return ""      # 开关关 / 还没有摘要：常态，绝不多发一条查询
+    if conv.summary_upto_id is None:
+        # 有正文却不知道自己覆盖了哪些消息 = 判不出来源。方向与撤权时一致：
+        # 少一段上下文，不喂一段来路不明的正文。（正常写入总是两个字段一起落，
+        # 这个形状只可能来自手工改库或更早的数据。）
+        return ""
+
+    allowed = knowledge_service.get_accessible_kb_ids(db, user)
+    if allowed is None:
+        return section      # 管理员不受限，也不必扫
+
+    revoked, scanned = _scan_covered_range_for_revoked_turn(db, conv, allowed)
+    if not revoked:
+        return section
+    # 只报会话 id 与扫描条数：摘要正文本身就是文档正文，进了日志等于换个出口继续给旁人看
+    logger.warning(
+        "撤权后摘要不再拼进提示词：conv=%s 覆盖范围内扫描 %s 条即命中（摘要正文保留在库中未改写）",
+        conv.id, scanned,
+    )
+    return ""
+
+
+def _pair_message_turns(messages: list[Message]) -> list[tuple[Message, Message]]:
     """按相邻的 (user, assistant) 配成轮次，落单的丢掉。
+
+    返回**消息对象**而不是正文：`maybe_refresh_summary` 要在配对之后按 `sources`/`meta`
+    判撤权，判完才知道哪几轮不该进摘要 —— 早一步把内容抽成字符串，出处就丢了，
+    而"整轮丢"必须同时丢问题（配对纪律），半截轮次不能只删答案那一头。
 
     与 `load_history` 共享的是**配对规则**（一条没有对应问题的孤立答案对模型是噪声），
     但**刻意不共享「过滤无依据轮次」那一条** —— `load_history` 会丢掉
@@ -299,22 +410,61 @@ def _pair_turns(messages: list[Message]) -> list[tuple[str, str]]:
     ② 若 pending 里的轮次全被筛光，`maybe_refresh_summary` 会因"攒不够 trigger"而
     **永不推进** `summary_upto_id`，每个请求都重复扫同一批（见该函数）。
 
-    ⚠️ `load_history` 这次新加的**「撤权轮次不进 Prompt」同样没有共享到这里，也不是漏的**：
-    摘要正文里不留 kb id，撤权发生时 `summary` 早已是一段判不出来源的概述 ——
-    按输入筛只在写入时刻有意义，而撤权在那之后。所以"旧轮次先进了摘要、摘要又拼进后面
-    每一轮的 system"是**同一条旁路剩下的那一半**：要修得在权限变更时触发重摘要，
-    或"覆盖范围内任一条触碰撤权库就整段不拼摘要"，不是这里的三行能解决的。
+    ✅ 「撤权轮次不进摘要」这一条**是共享的**（`_drop_revoked_turns_for_summary`）：
+    写入时刻筛一次并不能挡住撤权本身（撤权发生在摘要生成之后），但**不筛**会让防线 decay ——
+    下一次刷新把被撤的那轮原文重新折进摘要，而读侧只能"整段不拼"，症状就从"漏一段
+    上下文"升级成"这段会话的摘要永久失效"。`_has_evidence` 与撤权判定的分工就在这里：
+    前者管"这轮配不配当事实"，后者管"这轮还归不归你"。
     """
-    turns: list[tuple[str, str]] = []
+    turns: list[tuple[Message, Message]] = []
     i = 0
     while i + 1 < len(messages):
         first, second = messages[i], messages[i + 1]
         if first.role == ROLE_USER and second.role == ROLE_ASSISTANT:
-            turns.append((first.content, second.content))
+            turns.append((first, second))
             i += 2
         else:
             i += 1
     return turns
+
+
+def _drop_revoked_turns_for_summary(
+    db: Session, conv: Conversation, turns: list[tuple[Message, Message]]
+) -> tuple[list[tuple[Message, Message]], int] | None:
+    """摘要输入侧的撤权筛选：把触碰此刻无权库的**整轮**从待压缩材料里剔掉。
+
+    返回 `(留下的轮次, 剔除了几轮)`；**返回 None 表示"判不了"**（会话属主已不存在），
+    调用方据此跳过这次刷新 —— 字段原样留着，下一轮还会再试。
+    这不是偷懒的降级：把"没有权限口径可用"折叠成"全都还有权"会让被撤的内容照样折进摘要，
+    折叠成"全都无权"又会把整批材料静默遗忘；两种都比"这次不做"更难归因。
+
+    判据仍是唯一那份（`_touched_revoked_kb`），所以三条条件规则（旧 FAQ 的单元素
+    `searched_kb_ids`、旧清单的"范围即引用"、普通 RAG 不许按范围连坐）在这里同样成立 ——
+    摘要侧一旦另写一套，就会出现"历史里丢了、摘要里还在"这种两处判反的形状。
+
+    为什么按**会话属主**判而不是按当前用户：摘要属于这条会话，服务的是属主之后的提示词；
+    而刷新既可能发生在请求 session 里（`append_turn`，此时当前用户就是属主，
+    `get_owned` 已经校验过），也可能发生在流式收尾的**新 session** 里
+    （`maintain_after_stream` 只有 conversation_id，压根没有"当前用户"可取）。
+    属主因此是唯一稳定、也不会漏判的口径。
+
+    剔除是**输入侧**的：`summary_upto_id` 照旧推进到整批末尾（见调用方），
+    被撤的那几轮于是**永久**不再进入任何一次重摘要 —— 不推进的话，每一批新滑出的
+    轮次都会把它们重扫一遍，撤权的代价就会随会话长度复利。
+    """
+    owner = db.get(User, conv.user_id)
+    if owner is None:
+        logger.warning(
+            "摘要刷新跳过：会话属主已不存在 conv=%s user_id=%s", conv.id, conv.user_id
+        )
+        return None
+
+    allowed = knowledge_service.get_accessible_kb_ids(db, owner)
+    if allowed is None:
+        return turns, 0      # 管理员属主：不受限，也不必逐条判
+
+    kept = [pair for pair in turns if not _touched_revoked_kb(pair[1], allowed)]
+    return kept, len(turns) - len(kept)
 
 
 def _summarize(conv_id: int, previous: str, new_turns: str) -> str | None:
@@ -344,10 +494,12 @@ def maybe_refresh_summary(db: Session, conv: Conversation) -> None:
     **机会式**而不是定时任务：项目没有调度器；而且摘要在语义上就该"又攒够一批旧轮次时
     顺手做掉"，挂在写入路径上最自然（与 agent_logs 的过期清理同一思路）。
 
-    三条判据，缺一不可：
+    四条判据，缺一不可：
       · **攒够** `CONVERSATION_SUMMARY_TRIGGER_TURNS` 轮才做 —— 否则每轮都要多调一次模型；
       · **只做增量**：处理 `summary_upto_id` 之后、最近窗口之前的那一段。
         不重头总结的原因很实际：每轮把整段对话重喂一遍，token 会随轮数平方级上涨；
+      · **喂进去的材料先过撤权判据**（`_drop_revoked_turns_for_summary`）—— 撤权之后
+        还照原样把整批轮次压进摘要，读侧的压制就会 decay 成"这段会话再没有摘要可用"；
       · **失败不动字段**：`summary` / `summary_upto_id` 原样留着，下一轮还会再试，不丢内容。
     """
     if not settings.CONVERSATION_SUMMARY_ENABLED:
@@ -367,20 +519,41 @@ def maybe_refresh_summary(db: Session, conv: Conversation) -> None:
     pending = message_repository.list_between(
         db, conv.id, conv.summary_upto_id or 0, boundary
     )
-    turns = _pair_turns(pending)
+    turns = _pair_message_turns(pending)
     if len(turns) < settings.CONVERSATION_SUMMARY_TRIGGER_TURNS:
         return
 
-    new_text = "\n".join(f"问：{q}\n答：{a}" for q, a in turns)
-    summary = _summarize(conv.id, conv.summary or "", new_text)
-    if summary is None:
-        return  # 失败：字段原样留着，下一轮再试
+    # 撤权筛选放在"已经决定要压"之后：它要读会话属主的权限（两次查询），
+    # 而"没攒够轮数"才是常态 —— 常态一次都不该多付。
+    screened = _drop_revoked_turns_for_summary(db, conv, turns)
+    if screened is None:
+        # 判不了来源（会话属主已不存在，函数里已经 warning）：字段原样留着、
+        # 覆盖位置也不推进 —— 与"摘要模型挂了"同一个降级方向，下一轮还会再试。
+        return
+    turns, dropped = screened
+    if dropped:
+        # 只报条数不报内容：待压缩的材料就是文档正文，进了日志等于换个出口继续给旁人看
+        logger.warning(
+            "摘要输入已剔除触碰撤权库的轮次 conv=%s 剔除 %s 轮（整轮剔除：问题一并）",
+            conv.id, dropped,
+        )
+
+    if turns:
+        new_text = "\n".join(f"问：{q.content}\n答：{a.content}" for q, a in turns)
+        summary = _summarize(conv.id, conv.summary or "", new_text)
+        if summary is None:
+            return  # 失败：字段原样留着，下一轮再试
+    else:
+        # 整批都被剔除了：不调模型（没有可合并的新内容），但**照旧推进覆盖位置** ——
+        # 不推进就会每批新滑出的轮次都把这批被撤的重扫一遍，正是 `_pair_message_turns`
+        # 里点过的那个"永不推进、每个请求重复扫同一批"的老坑。
+        summary = conv.summary
 
     conv.summary = summary
     conv.summary_upto_id = pending[-1].id
     logger.info(
-        "对话摘要已更新 conv=%s 本次覆盖 %s 条 / %s 轮 摘要长度=%s",
-        conv.id, len(pending), len(turns), len(summary),
+        "对话摘要已更新 conv=%s 本次覆盖 %s 条 / %s 轮（撤权剔除 %s 轮）摘要长度=%s",
+        conv.id, len(pending), len(turns), dropped, len(summary or ""),
     )
 
 
@@ -489,7 +662,13 @@ def _touched_revoked_kb(msg: Message, allowed: list[int] | None) -> bool:
         拿它判会把"三库搜一中一、另两个后来撤权"的答案误连坐。
 
     复制两份的代价不是重复代码，是**漂移**：改一条忘一条，症状恰好是"一条路径隐藏、
-    另一条路径照喂" —— 也就是 `load_history` 那条旁路本来的样子。
+    另一条路径照喂" —— 也就是 `load_history` 那条旁路本来的样子（摘要侧
+    `summary_section_for_prompt` 回查覆盖范围时用的也是这里，一处判据、三处防线）。
+
+    ⚠️ 旧 FAQ 那条回退读的是 `len(searched_kb_ids) == 1`：这个"恒为单元素"是
+    **faq_service 写入侧**保证的，不是判据自己能保证的。哪天写入侧改成多库检索
+    （或历史里真出现多元素的旧 FAQ 行），这条回退就会静默失效 —— 三处防线同时看不见
+    那一轮，而且不会报错。要改 faq_service 的 `searched_kb_ids` 形状，先来看这里。
     """
     meta = msg.meta or {}
     faq_kb_id = meta.get("faq_kb_id")

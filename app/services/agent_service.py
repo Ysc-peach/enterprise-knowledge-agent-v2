@@ -143,7 +143,9 @@ def answer(
         "kb_ids": kb_ids,
         "top_k": top_k or settings.RAG_TOP_K,
         "history": history,
-        "summary": conversation_service.summary_section(conv),
+        # ⚠️ 摘要走带权限判定的入口（同 `rag_service._prepare`）：图谱的 generate 节点
+        # 把它原样拼进 system，历史侧整轮丢弃挡不住摘要里那段撤权前的正文。
+        "summary": conversation_service.summary_section_for_prompt(db, conv, user),
         "retrieved": [],
         "iterations": 0,
         "fetched": False,
@@ -360,7 +362,9 @@ def _agent_stream_events(
             "kb_ids": kb_ids,
             "top_k": top_k or settings.RAG_TOP_K,
             "history": history,
-            "summary": conversation_service.summary_section(conv),
+            # 流式这条路用的是**新 session** 上的 conv/user，判定入口与 `answer()` 同一个：
+            # 少接一个点，摘要就从这一条路继续逐轮供被撤内容（而且响应头已发出）。
+            "summary": conversation_service.summary_section_for_prompt(db, conv, user),
             "retrieved": [],
             "iterations": 0,
             "steps": [],

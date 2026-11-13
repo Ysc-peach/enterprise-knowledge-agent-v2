@@ -159,7 +159,10 @@ def _prepare(
     # 长期记忆（Phase 11）与对话摘要（Phase 12）都在**这里**才取：
     # 没命中、没上下文的路径都不该白查一次库。
     memory = memory_service.section_for_prompt(db, user)
-    summary = conversation_service.summary_section(conv)
+    # ⚠️ 摘要走的是**带权限判定**的那个入口（`db` + `user` 就是为它要的）：
+    # 摘要是撤权之前压出来的一段话，历史侧整轮丢弃管不到它，
+    # 直接 `summary_section(conv)` 就等于在被撤的原文上再供一轮又一轮。
+    summary = conversation_service.summary_section_for_prompt(db, conv, user)
     return Prepared(
         conv=conv,
         history=history,
