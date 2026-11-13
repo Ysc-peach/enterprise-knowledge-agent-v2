@@ -8,8 +8,13 @@
 2. **历史拼装**：把最近 N 轮问答对取出来喂给模型。只取**完整轮次**（user 开头），
    截断点落在中间时把孤立的 assistant 丢掉 —— 一条没有对应问题的答案对模型是噪声。
 3. **写入**：一轮落两条（user 问题 + assistant 答案）。
-4. **回放脱敏**：撤销某个库的授权之后，历史会话不能变成绕开撤销的后门 ——
-   引用了已无权库的答案在回放时整条隐藏（见 `load_messages_for_display`）。
+4. **撤权之后历史不能变成后门**：撤销某个库的授权后，引用了已无权库的答案
+   · 回放时**整条隐藏**（`load_messages_for_display`），
+   · 拼进下一轮提示词时**整轮丢弃**（`load_history`）。
+   两件都得做，而且**判据只能有一份**（`_touched_revoked_kb`）。只做前者的话，
+   用户在界面上看到"内容已隐藏"，在同一段会话里再说一句"把刚才那段再列一遍"，
+   原文就顺着历史回了模型 —— 而这一轮新答案的 `sources` 只含本轮资料，
+   回放那层防线看不见这次泄漏（2026-11-13 评审抓到的旁路）。
 
 事务边界在调用方（rag_service / agent_service）：本模块只 flush。
 这样 LLM 调用失败时未提交的会话会自动消失，不会留下一堆"新会话"空壳。
@@ -123,40 +128,60 @@ def _has_evidence(msg: Message) -> bool:
     return (msg.meta or {}).get("hit") is not False
 
 
-def load_history(db: Session, conversation_id: int) -> list[tuple[str, str]]:
-    """取最近 `CONVERSATION_MAX_HISTORY_TURNS` 轮**有依据的**问答对，供拼进 Prompt。
+def load_history(db: Session, user: User, conversation_id: int) -> list[tuple[str, str]]:
+    """取最近 `CONVERSATION_MAX_HISTORY_TURNS` 轮**有依据、且此刻仍有权**的问答对，供拼进 Prompt。
 
     返回 `[("user", …), ("assistant", …), …]`，时间正序。
 
-    做法是"多取 → 从后往前按对聚合 → 丢掉无依据的轮次"，两个细节都不能省：
+    做法是"多取 → 从后往前按对聚合 → 丢掉不该进 Prompt 的轮次"，两个细节都不能省：
 
       · **成对丢**：只丢 assistant 会留下一条没有答案的孤立问题，对模型同样是噪声；
         而 `recent()` 只保证取到最近的 N 条，不保证轮次完整（截断点会落在轮次中间）。
-      · **多取**：筛掉无依据的轮次后，只取 turns*2 条会凑不满 turns 轮，
+      · **多取**：筛掉不该进 Prompt 的轮次后，只取 turns*2 条会凑不满 turns 轮，
         等于悄悄把用户配的历史轮数打了折。
+
+    🔴 撤权的判据与回放侧**共用 `_touched_revoked_kb`**（那条判据里有三条条件规则，
+    复制一份必然和原件漂移；漂移的症状就是"一条路径隐藏、另一条路径照喂"）。
+    与回放的不同之处只在**处置方式**：回置换成 `REDACTED_ANSWER` 给用户看，
+    这里是**整轮丢掉、不替换**。理由是形态 —— 那句脱敏话术是**以 assistant 身份
+    进入提示词的文本**，模型不会把它读成"这里没有内容"，而会当成一段答案接着往下编，
+    甚至原样回吐给用户看成"答案就是这句话"。丢掉同时消掉泄漏面和这种误读，
+    而且和 `_has_evidence` 一样是"这轮不配当事实"，口径一致、配对纪律也一致。
+
+    丢弃只打条数不打内容：答案正文就是文档正文，进了日志等于换个出口继续给有权以外的人看。
     """
     turns = max(0, settings.CONVERSATION_MAX_HISTORY_TURNS)
     if turns == 0:
         return []
 
+    allowed = knowledge_service.get_accessible_kb_ids(db, user)
     rows = message_repository.recent(
         db, conversation_id, limit=turns * 2 * _HISTORY_OVERFETCH
     )
     kept: list[tuple[str, str]] = []
+    blocked = 0   # 被撤权判定挡在提示词外的轮数（只计数，绝不带上内容）
     i = len(rows) - 1
     while i >= 1 and len(kept) < turns * 2:
         question, answer = rows[i - 1], rows[i]
         if question.role == ROLE_USER and answer.role == ROLE_ASSISTANT:
             if _has_evidence(answer):
-                # 从头部插入：这样 kept 始终是时间正序（先问先答）
-                kept[:0] = [
-                    (question.role, question.content),
-                    (answer.role, answer.content),
-                ]
+                if _touched_revoked_kb(answer, allowed):
+                    blocked += 1   # 整轮丢弃：问题跟着答案一起走，不留半截
+                else:
+                    # 从头部插入：这样 kept 始终是时间正序（先问先答）
+                    kept[:0] = [
+                        (question.role, question.content),
+                        (answer.role, answer.content),
+                    ]
             i -= 2
         else:
             # 落单的消息（理论上不该出现）：跳过它，保证配对的永远是相邻的问答
             i -= 1
+    if blocked:
+        logger.warning(
+            "撤权后历史回灌已拦截：conv=%s 丢弃 %s 轮（答案引用了此刻无权的知识库）",
+            conversation_id, blocked,
+        )
     return kept
 
 
@@ -273,6 +298,12 @@ def _pair_turns(messages: list[Message]) -> list[tuple[str, str]]:
     ① 窗口外的无依据轮次会**既不进摘要、又被 `_trim_messages` 删掉** = 永久遗忘；
     ② 若 pending 里的轮次全被筛光，`maybe_refresh_summary` 会因"攒不够 trigger"而
     **永不推进** `summary_upto_id`，每个请求都重复扫同一批（见该函数）。
+
+    ⚠️ `load_history` 这次新加的**「撤权轮次不进 Prompt」同样没有共享到这里，也不是漏的**：
+    摘要正文里不留 kb id，撤权发生时 `summary` 早已是一段判不出来源的概述 ——
+    按输入筛只在写入时刻有意义，而撤权在那之后。所以"旧轮次先进了摘要、摘要又拼进后面
+    每一轮的 system"是**同一条旁路剩下的那一半**：要修得在权限变更时触发重摘要，
+    或"覆盖范围内任一条触碰撤权库就整段不拼摘要"，不是这里的三行能解决的。
     """
     turns: list[tuple[str, str]] = []
     i = 0
@@ -426,6 +457,9 @@ def _cites_revoked_kb(
 
     `allowed is None` 表示系统管理员不受限（见 knowledge_service.get_accessible_kb_ids），
     绝不能把它当空集合 —— 那会把管理员的引用全部抹掉。
+
+    ⚠️ 别直接调它：`catalog_kb_ids` / `faq_kb_id` 这两个参数要靠旧数据的回退读取才填得对，
+    那部分逻辑只有一份，在 `_touched_revoked_kb` 里。调用方一律走那个。
     """
     if allowed is None:
         return False
@@ -439,6 +473,36 @@ def _cites_revoked_kb(
     if faq_kb_id is not None and faq_kb_id not in allowed:
         return True
     return False
+
+
+def _touched_revoked_kb(msg: Message, allowed: list[int] | None) -> bool:
+    """这条 assistant 消息有没有触碰「此刻已无权」的库 —— 撤权判定的**唯一入口**。
+
+    回放（`load_messages_for_display`）与历史回灌（`load_history`）**必须都走这里**，
+    而且不许有第二份实现：下面这段回退读取不是一句 `meta.get(...)`，是三条条件规则 ——
+
+      · **旧 FAQ**（2026-10-15 修复之前落的库）：meta 里没有 `faq_kb_id`，
+        但 `searched_kb_ids` 恒为单元素 [faq.kb_id]（faq_service 一直这么写），故可当引用；
+      · **旧清单**：没有 `catalog_kb_ids`，而 `searched_kb_ids` 就是 list_docs 的检索范围，
+        清单列的正是 scope 内全部 completed 文档 —— 对 catalog 而言**范围即引用**；
+      · **普通 RAG 绝不能这么回退**：它的 `searched_kb_ids` 是纯检索范围，
+        拿它判会把"三库搜一中一、另两个后来撤权"的答案误连坐。
+
+    复制两份的代价不是重复代码，是**漂移**：改一条忘一条，症状恰好是"一条路径隐藏、
+    另一条路径照喂" —— 也就是 `load_history` 那条旁路本来的样子。
+    """
+    meta = msg.meta or {}
+    faq_kb_id = meta.get("faq_kb_id")
+    if faq_kb_id is None and meta.get("answer_mode") == "faq":
+        old = meta.get("searched_kb_ids")
+        if isinstance(old, list) and len(old) == 1:
+            faq_kb_id = old[0]
+    catalog_kb_ids = meta.get("catalog_kb_ids")
+    if catalog_kb_ids is None and meta.get("answer_mode") == "catalog":
+        old = meta.get("searched_kb_ids")
+        if isinstance(old, list):
+            catalog_kb_ids = old
+    return _cites_revoked_kb(msg.sources, allowed, catalog_kb_ids, faq_kb_id)
 
 
 def load_messages_for_display(
@@ -481,26 +545,10 @@ def load_messages_for_display(
     for msg in rows:
         meta = msg.meta or {}
         if msg.role == ROLE_ASSISTANT:
-            # ---- 历史消息兼容（2026-10-15 修复之前落的库）----
-            # 修复前 FAQ / 清单消息的 meta 里**没有** faq_kb_id / catalog_kb_ids，
-            # 只按新键判的话这批历史消息会永久绕过撤权脱敏（评审实锤：真库有样本）。
-            # 回退读取，且只对这两类：
-            #   · FAQ：`searched_kb_ids` 恒为单元素 [faq.kb_id]（faq_service 一直这么写）；
-            #   · catalog：`searched_kb_ids` 是 list_docs 的检索范围，而清单列的就是
-            #     scope 内全部 completed 文档 —— **范围即引用**。
-            # ⚠️ 普通 RAG 消息不能这么回退：它的 searched_kb_ids 是纯"检索范围"，
-            # 拿它判会把"三库搜一中一、另两个后来撤权"的答案误连坐。
-            faq_kb_id = meta.get("faq_kb_id")
-            if faq_kb_id is None and meta.get("answer_mode") == "faq":
-                old = meta.get("searched_kb_ids")
-                if isinstance(old, list) and len(old) == 1:
-                    faq_kb_id = old[0]
-            catalog_kb_ids = meta.get("catalog_kb_ids")
-            if catalog_kb_ids is None and meta.get("answer_mode") == "catalog":
-                old = meta.get("searched_kb_ids")
-                if isinstance(old, list):
-                    catalog_kb_ids = old
-            if _cites_revoked_kb(msg.sources, allowed, catalog_kb_ids, faq_kb_id):
+            # 判据与 `load_history` 同一份（含旧数据回退读取的三条条件规则），
+            # 理由见 `_touched_revoked_kb`：两处各写一遍迟早判反，而"回放隐藏了、
+            # 提示词还在喂"就是这条防线被旁路时的样子。
+            if _touched_revoked_kb(msg, allowed):
                 out.append({
                     "id": msg.id,
                     "role": msg.role,

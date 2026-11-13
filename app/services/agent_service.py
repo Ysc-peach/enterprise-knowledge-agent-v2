@@ -135,7 +135,7 @@ def answer(
     # 会话与历史。放在调用图**之前**：归属校验失败就该立刻 404，
     # 而不是白跑一整轮多步推理（那可能是好几次 LLM 调用）。
     conv = conversation_service.ensure_conversation(db, user, conversation_id, query)
-    history = conversation_service.load_history(db, conv.id)
+    history = conversation_service.load_history(db, user, conv.id)
 
     graph = build_graph(db, user, kb_ids, top_k)
     initial = {
@@ -352,7 +352,7 @@ def _agent_stream_events(
             return
 
         conv = conversation_service.ensure_conversation(db, user, conversation_id, query)
-        history = conversation_service.load_history(db, conv.id)
+        history = conversation_service.load_history(db, user, conv.id)
 
         graph = build_graph(db, user, kb_ids, top_k)
         initial = {

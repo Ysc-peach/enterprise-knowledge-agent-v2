@@ -128,7 +128,7 @@ def _prepare(
     # 会话与历史要在检索**之前**准备好：拿了别人的 conversation_id 就该立刻 404，
     # 不该先白花一次检索和一次生成的价钱。
     conv = conversation_service.ensure_conversation(db, user, conversation_id, query)
-    history = conversation_service.load_history(db, conv.id)
+    history = conversation_service.load_history(db, user, conv.id)
 
     # rerank=True：问答这一侧默认走「多召回 + 精排」（Phase 7）。
     # 是否真的重排还取决于 settings.RAG_RERANK_ENABLED，且重排失败会自动降级 ——
