@@ -56,6 +56,7 @@ def test_none_is_not_current():
 # 都会一起暴露 —— 手工 import 迁移文件去调 upgrade() 反而验不到这些。
 
 _PREVIOUS_REVISION = "d9e4f1a2b3c5"   # 时效迁移之前那个 head（FULLTEXT ngram 那条）
+_THIS_REVISION = "a7f1c93d5b28"       # 时效迁移自己
 
 _NEW_COLUMNS = {"effective_date", "version_tag", "superseded_by_id", "retired_at"}
 
@@ -98,8 +99,13 @@ def _alembic_config():
     return cfg
 
 
-def _migrate_to_head(tmp_path, monkeypatch):
-    """建一张"时效之前"的 documents，然后让 alembic 把它升到 head。返回 engine。"""
+def _migrate_to_freshness(tmp_path, monkeypatch):
+    """建一张"时效之前"的 documents，然后让 alembic 把它升到**时效那一版**。返回 engine。
+
+    ⚠️ 目标不是 `head`：这个临时库里只有 documents 一张表，而 head 会随后续迁移前移
+    （例如 conversations 的摘要覆盖面列）。写 head 等于让本文件被任何一条无关的新迁移
+    连带挂掉 —— 它要验的只有时效这一条，所以目标写死成它自己的 revision。
+    """
     from alembic import command
     from sqlalchemy import create_engine
 
@@ -115,12 +121,12 @@ def _migrate_to_head(tmp_path, monkeypatch):
 
     cfg = _alembic_config()
     command.stamp(cfg, _PREVIOUS_REVISION)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, _THIS_REVISION)
     return create_engine(url)
 
 
 def test_migration_adds_the_four_columns_and_the_index(tmp_path, monkeypatch):
-    engine = _migrate_to_head(tmp_path, monkeypatch)
+    engine = _migrate_to_freshness(tmp_path, monkeypatch)
     with engine.connect() as conn:
         cols = {c["name"] for c in inspect(conn).get_columns("documents")}
         indexes = {r[1] for r in conn.exec_driver_sql("PRAGMA index_list('documents')")}
@@ -136,7 +142,7 @@ def test_migration_downgrade_removes_everything_it_added(tmp_path, monkeypatch):
     """downgrade 必须能干净回退 —— 迁移不可逆等于没有 downgrade。"""
     from alembic import command
 
-    engine = _migrate_to_head(tmp_path, monkeypatch)
+    engine = _migrate_to_freshness(tmp_path, monkeypatch)
     command.downgrade(_alembic_config(), _PREVIOUS_REVISION)
     with engine.connect() as conn:
         cols = {c["name"] for c in inspect(conn).get_columns("documents")}
@@ -151,7 +157,7 @@ def test_new_columns_are_nullable_so_existing_rows_survive(tmp_path, monkeypatch
     这条钉的是一个很容易做反的决定 —— 一旦给它们 NOT NULL 或默认值语义，
     升级就会要求回填历史数据，而回填脚本迟早和 is_current() 的口径不一致。
     """
-    engine = _migrate_to_head(tmp_path, monkeypatch)
+    engine = _migrate_to_freshness(tmp_path, monkeypatch)
     with engine.connect() as conn:
         meta = {c["name"]: c for c in inspect(conn).get_columns("documents")}
     engine.dispose()

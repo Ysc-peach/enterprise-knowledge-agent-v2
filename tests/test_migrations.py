@@ -9,7 +9,8 @@
 **哪些要连真实 MySQL**：需要建/读库的那两条（drift 比对、版本前置检查）默认跳过 ——
 测试库是 SQLite，类型反射规则不同，拿它做比对会得到一堆假差异。
 口径与另外两个集成用例一致：`RUN_MYSQL_INTEGRATION=1` 才跑。
-纯逻辑的两条（迁移链、缺表报错）不需要数据库，**永远跑**。
+不需要真 MySQL 的那些（迁移链、缺表报错、以及末尾那两条**临时 SQLite 库上真跑 alembic**
+的覆盖面迁移用例）永远跑。
 """
 
 import os
@@ -23,9 +24,21 @@ requires_mysql = pytest.mark.skipif(
 
 
 def _alembic_config():
+    """不带 ini 的 Config。
+
+    两个理由：① `env.py` 会对 `config_file_name` 调 `fileConfig()`，那会把 pytest 的
+    日志捕获整个换掉；② `Config("alembic.ini")` 依赖当前工作目录，从别处跑 pytest 就找不到。
+    `script_location` 自己指过去就够了（与 `tests/test_freshness.py` 同一口径）。
+    """
+    from pathlib import Path
+
     from alembic.config import Config
 
-    return Config("alembic.ini")
+    cfg = Config()
+    cfg.set_main_option(
+        "script_location", str(Path(__file__).resolve().parents[1] / "migrations")
+    )
+    return cfg
 
 
 def test_migration_chain_has_single_head():
@@ -152,3 +165,87 @@ def test_models_and_migrations_are_in_sync():
         "模型与数据库结构不一致（改了模型却没生成迁移？）:\n"
         + "\n".join(f"  - {d}" for d in diff)
     )
+
+
+# ==================== 摘要覆盖面列：能加上、能撤销、存量行不被猜 ====================
+#
+# 与 tests/test_freshness.py 同一套做法：真走 alembic 执行路径（stamp 到上一版 →
+# upgrade 到目标版），临时库是 SQLite 文件 —— 连 down_revision 挂错都会一起暴露。
+# 上面那条 drift 检查被 @requires_mysql 挡着，默认套件里"新迁移到底做了什么"就靠这里。
+
+_BEFORE_COVERAGE = "a7f1c93d5b28"      # 覆盖面迁移之前那个 head（文档时效那条）
+_COVERAGE_REVISION = "e8a1c4f7b902"
+
+# 覆盖面列之前 conversations 长什么样。刻意用裸 DDL 而不是 create_all ——
+# 后者会把新列一起建出来，"迁移到底加了什么"这条检查就成了空转。
+_CONVERSATIONS_BEFORE = """
+CREATE TABLE conversations (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    title VARCHAR(60) NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    summary TEXT,
+    summary_upto_id INTEGER
+)
+"""
+
+
+def _migrate_to_coverage(tmp_path, monkeypatch):
+    """建一张"覆盖面之前"的 conversations（带一行存量摘要），升到覆盖面那一版。"""
+    from alembic import command
+    from sqlalchemy import create_engine
+
+    from app.config import Settings
+
+    url = f"sqlite:///{tmp_path / 'coverage.db'}"
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(_CONVERSATIONS_BEFORE)
+        conn.exec_driver_sql(
+            "INSERT INTO conversations (user_id, title, summary, summary_upto_id) "
+            "VALUES (1, '存量会话', '此前聊过销售提成', 12)"
+        )
+    engine.dispose()
+
+    monkeypatch.setattr(Settings, "mysql_url", property(lambda self: url))
+    cfg = _alembic_config()
+    command.stamp(cfg, _BEFORE_COVERAGE)
+    command.upgrade(cfg, _COVERAGE_REVISION)
+    return create_engine(url)
+
+
+def test_coverage_migration_adds_a_nullable_column(tmp_path, monkeypatch):
+    """列必须可空，且**存量行保持 NULL** —— NULL 是"覆盖面未知"，不是"干净"。
+
+    一旦给它 NOT NULL 或默认值（尤其默认 `[]`），升级就会把存量摘要一律猜成
+    "不触碰任何库"，读侧从此照拼 —— 这一列要堵的泄漏反而被迁移打开了。
+    """
+    from sqlalchemy import inspect, text
+
+    engine = _migrate_to_coverage(tmp_path, monkeypatch)
+    with engine.connect() as conn:
+        cols = {c["name"]: c for c in inspect(conn).get_columns("conversations")}
+        row = conn.execute(text("SELECT summary, summary_kb_ids FROM conversations")).one()
+    engine.dispose()
+
+    assert "summary_kb_ids" in cols, "迁移没把覆盖面列加上"
+    assert cols["summary_kb_ids"]["nullable"] is True, "覆盖面列不该是 NOT NULL"
+    assert row[0] == "此前聊过销售提成", "迁移改动了摘要正文"
+    assert row[1] is None, "存量行的覆盖面被猜成了已知（NULL 才表示未知）"
+
+
+def test_coverage_migration_downgrades_cleanly(tmp_path, monkeypatch):
+    """downgrade 必须能干净回退，且不碰摘要正文（SQLite 走 batch 模式）。"""
+    from alembic import command
+    from sqlalchemy import inspect, text
+
+    engine = _migrate_to_coverage(tmp_path, monkeypatch)
+    command.downgrade(_alembic_config(), _BEFORE_COVERAGE)
+    with engine.connect() as conn:
+        cols = {c["name"] for c in inspect(conn).get_columns("conversations")}
+        row = conn.execute(text("SELECT summary, summary_upto_id FROM conversations")).one()
+    engine.dispose()
+
+    assert "summary_kb_ids" not in cols, "downgrade 没删掉覆盖面列"
+    assert row == ("此前聊过销售提成", 12), "downgrade 把摘要本身弄丢了"

@@ -581,10 +581,17 @@ def test_summary_refresh_after_revocation_skips_the_withdrawn_turn(
         assert conv.summary_upto_id is not None, (
             "覆盖位置没推进：同一批被撤的轮次每次刷新都会被重扫一遍"
         )
+        assert conv.summary_kb_ids == [KB_Y], (
+            "被剔除的那一轮的库不该留在覆盖面上（它的正文没进摘要）"
+        )
 
-    # 读侧仍按覆盖范围保守拦着 —— 摘要正文没有 kb id，判不了来源只能整段不拼
+    # 覆盖面记下之后，这段摘要**可以照拼**：它的内容只由有权的轮次压出来，
+    # 判据不再依赖"被撤的那几行消息还在不在"。从前这里只能整段不拼（按范围连坐），
+    # 代价是这段会话的摘要永久失效 —— 那正是加覆盖面列要换掉的东西。
     _ask(client, emp, "第6问", conversation_id=conv_id)
-    assert prompt.SUMMARY_HEADER not in _last_system(chat_env)
+    system = _last_system(chat_env)
+    assert prompt.SUMMARY_HEADER in system, "覆盖面干净的摘要被一律不拼了"
+    assert SECRET not in system, "拼上的摘要里仍带着被撤权的原文"
 
 
 def test_summary_refresh_with_intact_access_still_folds_the_turn_in(
@@ -639,3 +646,243 @@ def test_summary_refresh_skipped_when_owner_cannot_be_resolved(
         assert conv.summary_upto_id is None, (
             "覆盖位置被推进 = 这批轮次永久不再进入任何摘要（静默遗忘）"
         )
+
+
+# ==================== 覆盖面列：把"摘要出自哪些库"记下来 ====================
+#
+# 上面那批用例走的是**存量形状**（`summary_kb_ids is None`）：读侧只能回查覆盖范围。
+# 那条路有两个改不掉的洞，都是"证据会消失"造成的：
+#   · `_trim_messages` 把被撤的那一轮**永久删掉**之后，范围里再找不到证据 ⇒ 旧摘要重新拼上；
+#   · `_summarize` 把旧摘要当原料合并 ⇒ 撤权前的表述跟着新摘要一直活下去。
+# 下面这批钉的是记了覆盖面之后的形状：判定不再依赖消息行还在不在，
+# 且**已知覆盖面时一条扫描都不许发**（`_no_scan` 把扫描换成会炸的替身）。
+
+
+def _no_scan(monkeypatch) -> None:
+    """覆盖面已知时，覆盖范围扫描一次都不该被调用。"""
+    def _boom(*args, **kwargs):
+        raise AssertionError("覆盖面已记在 summary_kb_ids 上，不该再扫消息表")
+
+    monkeypatch.setattr(
+        conversation_service, "_scan_covered_range_for_revoked_turn", _boom
+    )
+
+
+def _ask_until_summary(client, user, conv_id, box: dict, *, count: int) -> None:
+    """接着问到攒出第 `count` 段摘要为止。
+
+    窗口 1 轮 / 触发 2 轮时，一次刷新要再问 3 句（第 1 句滑出的还不够触发）。
+    写死问几句会把用例绑在阈值上，红了说不清是判据坏了还是时机没到。
+    """
+    for _ in range(12):
+        if len(box["summaries"]) >= count:
+            return
+        _ask(client, user, "再问一句", conversation_id=conv_id)
+    raise AssertionError("问了 12 句仍没攒出第 %d 段摘要：窗口/触发阈值变了" % count)
+
+
+def test_known_coverage_suppresses_without_scanning(
+    client, make_user, chat_env, session_factory, monkeypatch
+):
+    """🔴 覆盖面里挂着被撤的库 ⇒ 整段不拼，**而且不扫消息表**。"""
+    emp = make_user()
+    _summary_on(monkeypatch, window=1, trigger=2)
+    conv_id = _seed_sliding_window(session_factory, emp["id"])
+    _revoke(monkeypatch, allow=(KB_X, KB_Y))
+    chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
+    _ask_until_summary(client, emp, conv_id, chat_env, count=1)
+
+    with session_factory() as db:
+        assert db.get(Conversation, conv_id).summary_kb_ids == [KB_X, KB_Y], (
+            "写侧没把覆盖面记下来（读侧就只能继续依赖消息行还在不在）"
+        )
+
+    _revoke(monkeypatch)
+    _no_scan(monkeypatch)
+    _ask(client, emp, "再问一句", conversation_id=conv_id)
+    assert prompt.SUMMARY_HEADER not in _last_system(chat_env), "已撤权的内容经摘要段进了 system"
+
+
+def test_known_clean_coverage_is_injected_without_scanning(
+    client, make_user, chat_env, session_factory, monkeypatch
+):
+    """🔴 正向搭档：覆盖面全是有权的库 ⇒ 照拼，同样不扫。
+
+    少了这条，上一条会因为"摘要段根本不拼"而恒绿。
+    """
+    emp = make_user()
+    _summary_on(monkeypatch, window=1, trigger=2)
+    conv_id = _seed(session_factory, emp["id"], [_y_turn()] * 4, summary=None)
+    _revoke(monkeypatch)          # X 从头到尾没给过权
+    chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
+    _ask_until_summary(client, emp, conv_id, chat_env, count=1)
+
+    with session_factory() as db:
+        assert db.get(Conversation, conv_id).summary_kb_ids == [KB_Y]
+
+    _no_scan(monkeypatch)
+    _ask(client, emp, "再问一句", conversation_id=conv_id)
+    assert prompt.SUMMARY_HEADER in _last_system(chat_env), "干净的摘要被一律不拼了"
+
+
+def test_coverage_survives_the_trim_that_deletes_its_evidence(
+    client, make_user, chat_env, session_factory, monkeypatch
+):
+    """🔴 证据行被**永久删掉**之后，覆盖面仍然判得住 —— 这是加列要修的第一个洞。
+
+    走真实的 `_trim_messages`（不是手工删行）：上限 8 条 ⇒ 最旧的那一轮（引用 X 的
+    一问一答）被删。按范围回查的老路在这里会找不到证据，于是撤权前压出来的旧摘要
+    重新拼进 system —— 防线自己 decay，而且一条报错都没有。
+    """
+    emp = make_user()
+    _summary_on(monkeypatch, window=1, trigger=2)
+    conv_id = _seed_sliding_window(session_factory, emp["id"])
+    _revoke(monkeypatch, allow=(KB_X, KB_Y))
+    chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
+    _ask_until_summary(client, emp, conv_id, chat_env, count=1)
+
+    monkeypatch.setattr(settings, "CONVERSATION_MAX_MESSAGES", 8)
+    with session_factory() as db:
+        conversation_service._trim_messages(db, db.get(Conversation, conv_id))
+        db.commit()
+    with session_factory() as db:
+        msgs = db.get(Conversation, conv_id).messages
+        assert len(msgs) == 8, "裁剪没真删（这条用例的前提没了）"
+        assert all(
+            KB_X not in [s.get("knowledge_base_id") for s in (m.sources or [])]
+            for m in msgs
+        ), "引用 X 的证据行还在：这条用例要审的正是它被删掉之后"
+
+    _revoke(monkeypatch)
+    _no_scan(monkeypatch)
+    _ask(client, emp, "再问一句", conversation_id=conv_id)
+    assert prompt.SUMMARY_HEADER not in _last_system(chat_env), (
+        "证据行被裁剪删掉后，撤权前的旧摘要又拼上了（覆盖面没跟着摘要活下来）"
+    )
+
+
+def test_legacy_coverage_is_backfilled_and_then_needs_no_scan(
+    client, make_user, chat_env, session_factory, monkeypatch
+):
+    """存量行（`summary_kb_ids is None`）：下一次刷新时把旧覆盖面**回填**出来。
+
+    不回填就会漏：新批次只碰 Y，若直接把覆盖面写成 [Y]，旧摘要里 X 的表述
+    就从此判不出来 —— 加列反而给存量会话开了一个新洞。
+    """
+    emp = make_user()
+    _summary_on(monkeypatch, window=1, trigger=2)
+    conv_id = _seed(session_factory, emp["id"],
+                    [_x_turn(), _y_turn(), _y_turn(), _y_turn()])   # 存量：有正文、无覆盖面
+    _revoke(monkeypatch, allow=(KB_X, KB_Y))
+    chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
+    _ask_until_summary(client, emp, conv_id, chat_env, count=1)
+
+    assert SUMMARY in chat_env["summaries"][0], "有权时旧摘要不该被丢弃"
+    with session_factory() as db:
+        assert db.get(Conversation, conv_id).summary_kb_ids == [KB_X, KB_Y], (
+            "旧覆盖范围里的 X 没被回填进覆盖面"
+        )
+
+    _revoke(monkeypatch)
+    _no_scan(monkeypatch)
+    _ask(client, emp, "再问一句", conversation_id=conv_id)
+    assert prompt.SUMMARY_HEADER not in _last_system(chat_env), "回填之后仍判不住撤权"
+
+
+def test_empty_coverage_is_known_not_unknown(
+    client, make_user, chat_env, session_factory, monkeypatch
+):
+    """🔴 `[]` 是"查过、不触碰任何库"，不是"没查过" —— 空覆盖面照样拼、照样不扫。
+
+    把 `[]` 当未知（`if not conv.summary_kb_ids:`）会让所有"库里没有"轮次压出来的
+    摘要永久退回扫描路；写成 `None` 更糟：整段不拼。
+    顺带钉住写侧同一条口径：`searched_kb_ids` 是检索范围，**不是引用**。
+    """
+    emp = make_user()
+    _summary_on(monkeypatch, window=1, trigger=2)
+    no_evidence = (
+        "库里有没有提成制度", "知识库中没有找到相关内容。", [],
+        {"answer_mode": "no_evidence", "hit": False, "searched_kb_ids": [KB_X, KB_Y]},
+    )
+    conv_id = _seed(session_factory, emp["id"], [no_evidence] * 4, summary=None)
+    _revoke(monkeypatch)
+    chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
+    _ask_until_summary(client, emp, conv_id, chat_env, count=1)
+
+    with session_factory() as db:
+        assert db.get(Conversation, conv_id).summary_kb_ids == [], (
+            "没引用任何库的轮次被记成了「搜过的库」"
+        )
+
+    _no_scan(monkeypatch)
+    _ask(client, emp, "再问一句", conversation_id=conv_id)
+    assert prompt.SUMMARY_HEADER in _last_system(chat_env), "空覆盖面被当成未知/无权了"
+
+
+def test_suppressed_previous_summary_is_not_fed_back_into_the_merge(
+    client, make_user, chat_env, session_factory, monkeypatch
+):
+    """🔴 旧摘要此刻该被压制 ⇒ **不许当 `previous` 喂回模型**，改为从筛过的轮次重建。
+
+    这是加列要修的第二个洞：`_summarize` 会把已有摘要一起合并，所以只筛新轮次的话，
+    撤权前的表述会跟着每一次合并活下去 —— 而新摘要的覆盖面是干净的，读侧从此再也拦不住。
+    """
+    emp = make_user()
+    _summary_on(monkeypatch, window=1, trigger=2)
+    conv_id = _seed_sliding_window(session_factory, emp["id"])
+    _revoke(monkeypatch, allow=(KB_X, KB_Y))
+    chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
+    _ask_until_summary(client, emp, conv_id, chat_env, count=1)
+
+    _revoke(monkeypatch)                       # 撤 X：上一段摘要此刻对属主已该被压制
+    _ask_until_summary(client, emp, conv_id, chat_env, count=2)
+
+    second = chat_env["summaries"][1]
+    assert "已有摘要" not in second, "被抑制的旧摘要又当合并原料喂回去了"
+    assert "摘要 v1" not in second, "旧摘要正文进了合并输入"
+    assert "再问一句" in second, "重建时把有权的新轮次也一起丢了"
+    with session_factory() as db:
+        assert db.get(Conversation, conv_id).summary_kb_ids == [KB_Y], (
+            "新摘要不再含旧摘要的内容，覆盖面却还挂着旧摘要的 X"
+        )
+
+
+def test_intact_previous_summary_is_still_merged_and_coverage_kept(
+    client, make_user, chat_env, session_factory, monkeypatch
+):
+    """🔴 正向搭档：权限没变时旧摘要照旧合并，覆盖面取**并集**而不是被新批次替换。
+
+    少了这条，上一条会因为"写侧一律丢弃旧摘要"而假绿 —— 那症状是摘要每批都从头重压，
+    早期内容凭空消失；并集写成替换则是另一个方向的假绿：旧覆盖面被悄悄抹掉。
+    """
+    emp = make_user()
+    _summary_on(monkeypatch, window=1, trigger=2)
+    conv_id = _seed_sliding_window(session_factory, emp["id"])
+    _revoke(monkeypatch, allow=(KB_X, KB_Y))
+    chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
+    _ask_until_summary(client, emp, conv_id, chat_env, count=1)
+    _ask_until_summary(client, emp, conv_id, chat_env, count=2)
+
+    second = chat_env["summaries"][1]
+    assert "已有摘要" in second and "摘要 v1" in second, "有权时旧摘要没被合并进去"
+    with session_factory() as db:
+        assert db.get(Conversation, conv_id).summary_kb_ids == [KB_X, KB_Y], (
+            "新批次只碰 Y，覆盖面就被替换成 [Y] 了（旧摘要里的 X 从此判不出来）"
+        )
+
+
+def test_admin_owner_still_records_coverage(
+    client, make_user, chat_env, session_factory, monkeypatch
+):
+    """管理员属主（`allowed is None`）也要记覆盖面 —— 否则日后降权时它是空白。
+
+    不受限只意味着"此刻不必判"，不意味着"这段摘要没有出处"。
+    """
+    admin = make_user("admin")
+    _summary_on(monkeypatch, window=1, trigger=2)
+    conv_id = _seed_sliding_window(session_factory, admin["id"])
+    chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
+    _ask_until_summary(client, admin, conv_id, chat_env, count=1)
+
+    with session_factory() as db:
+        assert db.get(Conversation, conv_id).summary_kb_ids == [KB_X, KB_Y]

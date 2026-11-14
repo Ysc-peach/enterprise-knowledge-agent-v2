@@ -598,7 +598,7 @@ def build_graph(db: Session, user: User, kb_ids: list[int] | None = None, top_k:
             "searched_kb_ids": got.get("searched_kb_ids"),
             # 清单正文带着【库名】+《文件名》，但 sources 是空的（目录不是引用）——
             # 把"涉及哪些库"显式记下来，撤权后的回放脱敏才有判据可用
-            # （见 conversation_service._cites_revoked_kb；没有它 = 撤权后清单原样可见）。
+            # （见 conversation_service._touched_revoked_kb；没有它 = 撤权后清单原样可见）。
             "catalog_kb_ids": sorted({item["knowledge_base_id"] for item in items}),
             "steps": state.get("steps", []) + [_step("list_docs", started, **detail)],
         }

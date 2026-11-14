@@ -247,7 +247,7 @@ def answer(
             "steps": steps,
             # 文档清单涉及的库（仅 LIST 路径有值，其余为 None）—— 清单正文带
             # 【库名】+《文件名》而没有 sources，撤权后的回放脱敏靠它判定
-            # （见 conversation_service._cites_revoked_kb）。
+            # （见 conversation_service._touched_revoked_kb）。
             "catalog_kb_ids": final.get("catalog_kb_ids"),
         },
     )
