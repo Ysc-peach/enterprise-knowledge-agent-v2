@@ -121,6 +121,11 @@ def build_mysql_engine():
     🔴 这里挡的是"评测库名 == 业务库名"：`ingest` 灌二十几份假文档、
     `purge_eval_rows` 按评测账号删行，两件事一旦作用在业务 schema 上，
     丢的是真实数据。默认值已经分开，这一层挡的是有人把它改回去。
+
+    连不上（服务没起 / 端口指错 / 密码错 / schema 不存在）也在这里收口：
+    `check_eval_schema` 那几条 typed 判据都要先连上才判得到，连接失败发生在
+    `read_schema_state` 的第一句 `engine.connect()`，不收口就会绕过全部 typed 分支
+    冒出 `main` —— 一次服务没起被报成一次硬门禁失败（退出码 1）。
     """
     if settings.EVAL_MYSQL_DATABASE == settings.MYSQL_DATABASE:
         raise EvalBackendError(
@@ -128,7 +133,19 @@ def build_mysql_engine():
             "评测会灌语料、再按评测账号删自己名下的行，两个库名撞上一次就会作用在业务库上。"
             "把 EVAL_MYSQL_DATABASE 改回独立的评测 schema（默认 enterprise_kb_eval）。"
         )
-    return create_engine(settings.eval_mysql_url, pool_pre_ping=True)
+    engine = create_engine(settings.eval_mysql_url, pool_pre_ping=True)
+    try:
+        with engine.connect():
+            pass
+    except SQLAlchemyError as exc:
+        # 只印 exc.orig（驱动原话）而不是 URL：URL 里带着密码
+        raise EvalBackendError(
+            f"连不上评测库 {settings.EVAL_MYSQL_DATABASE!r}"
+            f"（{settings.MYSQL_HOST}:{settings.MYSQL_PORT}）：{exc.orig}。"
+            "先确认 MySQL 服务/容器在跑、MYSQL_HOST 与 MYSQL_PORT 指的就是它、"
+            "以及这个 schema 已经建出来。"
+        ) from exc
+    return engine
 
 
 def read_schema_state(engine) -> tuple[str | None, bool]:

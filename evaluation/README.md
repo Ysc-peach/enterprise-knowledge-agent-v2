@@ -395,10 +395,14 @@ A/B 的"加固前"是靠 patch 关掉围栏实现的，**产品代码里没有�
 超过容差 / `3` 该跑的档没跑起来。
 
 `3` 包含**后端配错**：评测库名撞业务库、评测库没升到代码的迁移 head、缺 FULLTEXT 索引、
-连上的方言与 `--mysql` 不符、后端名不认识 —— 五种都由 `main` 接住 `EvalBackendError`
-翻成 3，并把那句能照做的提示（例如 `MYSQL_DATABASE=… alembic upgrade head`）原样印出来。
-不让它冒成未捕获异常：那样进程以 **1** 退出，一次配置问题就冒充了一次"给了错依据"。
+连上的方言与 `--mysql` 不符、后端名不认识，以及**根本连不上**（MySQL 服务/容器没起、
+`MYSQL_HOST`/`MYSQL_PORT` 指错、密码错、schema 不存在）—— 六种都由 `main` 接住
+`EvalBackendError` 翻成 3，并把那句能照做的提示（例如 `MYSQL_DATABASE=… alembic upgrade head`）
+原样印出来。不让它冒成未捕获异常：那样进程以 **1** 退出，一次配置问题就冒充了一次"给了错依据"。
 ⚠️ 每加一条迁移，代码 head 就往前走一格，而评测库要人手动升 —— `--mysql` 前先看这一句。
+⚠️ "连不上"这一种是 2026-11-16 实测补的：前五种判据都要先连上才判得到，连接失败发生在
+`read_schema_state` 的第一句 `engine.connect()`，会绕过全部 typed 分支。现在它在
+`build_mysql_engine` 里收口（`tests/test_eval_mysql_backend.py::test_an_unreachable_eval_database_exits_3_not_1`）。
 
 ## 一条不许绕过的规矩
 

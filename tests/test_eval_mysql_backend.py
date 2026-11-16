@@ -15,10 +15,13 @@
   跑完库里不残留评测行。
 
 ⚠️ 除了标了 `requires_mysql` 的那条，这个文件**不会**去连 MySQL，
-所以默认套件在 MySQL 没起的时候照样全绿。
+所以默认套件在 MySQL 没起的时候照样全绿。唯一一次真实 socket 连接是
+`test_an_unreachable_eval_database_exits_3_not_1` 打到一个 bind 了但**没 listen**
+的回环端口 —— 那是要造真的连接失败，对面没有也不需要 MySQL。
 """
 
 import os
+import socket
 
 import pytest
 from sqlalchemy import create_engine, select
@@ -666,6 +669,39 @@ def test_an_unexpected_crash_is_not_disguised_as_a_missing_dependency(monkeypatc
 
     with pytest.raises(RuntimeError, match="run_all 里的真 bug"):
         report.main([])
+
+
+def test_an_unreachable_eval_database_exits_3_not_1(monkeypatch, tmp_path, capsys):
+    """🔴 库**连不上**也是"这次没跑起来"（3），不许以未捕获异常冒充硬门禁失败（1）。
+
+    上一条挡的是"连上了但结构不对"，这一条挡的是"根本没连上"：五种 typed 配错
+    都在 `read_schema_state` **之后**才判得到，而连接失败发生在它里面第一句
+    `engine.connect()` —— 于是 `OperationalError` 绕过全部 typed 分支直接冒出 `main`。
+    2026-11-16 实测撞到：本机 `MySQL80` 服务是 Stopped，`--mysql` 以 **1** 退出，
+    而 1 在这份工具里的意思是"非现行文档被召回"。一次服务没起，报成一次质量事故。
+
+    造的是**真错误**而不是替身抛异常：回环上 bind 一个端口但**不 listen**，
+    操作系统对它的 connect 一律回 10061，pymysql 翻成 2003。socket 全程握着，
+    所以不存在"端口被别人抢走"的竞态，也不需要本机真的装着 MySQL。
+    """
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        monkeypatch.setattr(settings, "MYSQL_HOST", "127.0.0.1")
+        monkeypatch.setattr(settings, "MYSQL_PORT", port)
+        monkeypatch.setattr(settings, "MYSQL_PASSWORD", "sentinel-do-not-print")
+        monkeypatch.setattr(report, "BASELINE_FILE", tmp_path / "baseline.json")
+        monkeypatch.setattr(report, "DOCS_DIR", tmp_path / "docs")
+        monkeypatch.setattr(report, "RESULTS_DIR", tmp_path / "results")
+
+        assert report.main(["--mysql", "--suite", "policy"]) == 3
+
+    printed = capsys.readouterr().out
+    assert str(port) in printed, f"得说清连的是哪个端口，否则人不知道该去看谁：{printed}"
+    assert settings.EVAL_MYSQL_DATABASE in printed, "得说清是哪个评测 schema"
+    assert "sentinel-do-not-print" not in printed, "报错把数据库密码印出来了"
+    assert not (tmp_path / "results").exists(), "一次没跑起来的运行不该留下结果文件"
+    assert not (tmp_path / "docs").exists(), "同上，报告也不写"
 
 
 def _slim() -> dict:
