@@ -600,6 +600,74 @@ def test_main_wires_the_command_into_run_all(monkeypatch, tmp_path):
     assert captured["suites"] == ("policy",), captured
 
 
+def test_a_stale_eval_schema_exits_3_not_1(monkeypatch, tmp_path, capsys):
+    """🔴 后端配错要说"这次没跑起来"（3），不许以未捕获异常冒充硬门禁失败（1）。
+
+    走的是**真实报错点**而不是替身抛异常：`--mysql` + 评测库还停在上一版迁移。
+    本分支自己加了 `e8a1c4f7b902`，于是"代码 head 往前走、评测库没升"是下一次
+    `--mysql` 就会撞上的形状（Task 17 的第一步），不是假想的边角。
+    `check_eval_schema` 抛 `EvalBackendError`，穿过 `eval_database` 与 `run_all`；
+    `main` 接不住时进程以 **1** 退出，而 1 在这份工具里的意思是"非现行文档被召回"。
+    """
+    ingest_calls: list = []
+    monkeypatch.setattr(harness, "build_mysql_engine", lambda: FakeEngine("mysql"))
+    monkeypatch.setattr(
+        harness, "read_schema_state", lambda engine: ("a7f1c93d5b28", True)
+    )
+    monkeypatch.setattr(
+        harness, "run_tier1b", lambda s, k=5, backend=None: {"skipped": "x"}
+    )
+    monkeypatch.setattr(harness, "ingest", lambda *a, **k: ingest_calls.append(a))
+    monkeypatch.setattr(report, "BASELINE_FILE", tmp_path / "baseline.json")
+    monkeypatch.setattr(report, "DOCS_DIR", tmp_path / "docs")
+    monkeypatch.setattr(report, "RESULTS_DIR", tmp_path / "results")
+
+    assert report.main(["--mysql", "--suite", "policy"]) == 3
+    printed = capsys.readouterr().out
+    # 报错里那句能照做的提示必须原样到人眼前，而不是换成一句"后端错误"
+    assert "alembic upgrade head" in printed, printed
+    assert ingest_calls == [], "后端还没验就把语料灌了"
+    assert not (tmp_path / "results").exists(), "一次没跑起来的运行不该留下结果文件"
+    assert not (tmp_path / "docs").exists(), "同上，报告也不写"
+
+
+def test_a_real_leak_still_exits_1_through_the_same_entry(monkeypatch, tmp_path):
+    """上一条的**正面对照**：真泄漏仍必须是 1。
+
+    接后端错误的 handler 若写成 `except Exception`、或顺手把它翻成 3，
+    这条会红 —— 两种失败不许共用一个红色信号，也不许互相吞掉。
+    """
+    leaked = {**_slim(), "retired_leak_count": 1}
+    monkeypatch.setattr(
+        report, "run_all",
+        lambda **kw: _two_layer(harness.EVAL_MYSQL, tier1a=leaked),
+    )
+    monkeypatch.setattr(report, "BASELINE_FILE", tmp_path / "baseline.json")
+    monkeypatch.setattr(report, "DOCS_DIR", tmp_path / "docs")
+    monkeypatch.setattr(report, "RESULTS_DIR", tmp_path / "results")
+
+    assert report.main(["--mysql"]) == 1
+
+
+def test_an_unexpected_crash_is_not_disguised_as_a_missing_dependency(monkeypatch, tmp_path):
+    """上一条 handler 接的是**类型**，不是"任何异常"。
+
+    放宽成 `except Exception` 的话，`run_all` 里的真 bug 会被翻成 3
+    （"依赖缺失 / 后端配错，没跑起来"）—— 一句关于原因的假话，而且 traceback 没了，
+    修的人连栈都看不到。3 只留给"这次运行 / 这台机器配错了"，真 bug 要响。
+    """
+    def boom(**kw):
+        raise RuntimeError("run_all 里的真 bug")
+
+    monkeypatch.setattr(report, "run_all", boom)
+    monkeypatch.setattr(report, "BASELINE_FILE", tmp_path / "baseline.json")
+    monkeypatch.setattr(report, "DOCS_DIR", tmp_path / "docs")
+    monkeypatch.setattr(report, "RESULTS_DIR", tmp_path / "results")
+
+    with pytest.raises(RuntimeError, match="run_all 里的真 bug"):
+        report.main([])
+
+
 def _slim() -> dict:
     """一个够 `report` 用的 Tier 1a 返回体。"""
     return {

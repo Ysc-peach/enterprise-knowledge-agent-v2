@@ -4,13 +4,14 @@
   0  达标
   1  🔴 硬门禁失败（**任一**套件的非现行文档被召回）—— 不是"质量差"，是"给了错依据"
   2  指标相对基线退步超过容差（差异文案带套件前缀，见 `compare_with_baseline`）
-  3  该跑的档没跑起来（依赖缺失）或基线文件读不出可用结构，报告里会是 null
+  3  该跑的档没跑起来（依赖缺失 / 后端配错）或基线文件读不出可用结构，报告里会是 null
      —— 别把"没测"当"过了"
 
 🔴 1 与 3 的边界是这份工具的契约：**任何**读失败、写失败之外的用法错误都不许
 冒到未捕获异常那条路上（未捕获异常 = 进程以 1 退出 = 冒充一次硬门禁失败）。
 所以基线的三种坏法各自有类型（`BaselineSchemaMismatch` / `BaselineUnreadable`），
-`--suite` 的两种坏法统一成 `UnknownSuite`，全部由 `main` 接住并翻成 3。
+`--suite` 的两种坏法统一成 `UnknownSuite`，`--mysql` 的五种后端配错统一成
+`harness.EvalBackendError`，全部由 `main` 接住并翻成 3。
 
 基线不合格时 `--update-baseline` 是**指定**出路，而且是能用的一条：基线在跑评测
 之前就读，带 `--update-baseline` 时不合格不致命（重生成、覆盖旧数字、把这件事打进
@@ -949,9 +950,20 @@ def main(argv: list[str]) -> int:
         discarded = f"旧基线已作废、由本次结果覆盖：{exc}"
         print(f"  [!] {discarded}")
 
-    results = run_all(
-        backend=backend, with_vector_tier=vector_tier_requested(argv), suites=suites
-    )
+    try:
+        results = run_all(
+            backend=backend, with_vector_tier=vector_tier_requested(argv), suites=suites
+        )
+    except harness.EvalBackendError as exc:
+        # 后端配错（库名撞业务库 / 评测库没升到 head / 缺 FULLTEXT / 方言不符 / 后端名不认识）
+        # 是"该跑的档没跑起来"= 3，不是"给了错依据"= 1。放它冒出去就是未捕获异常，
+        # 进程以 1 退出 —— 一次配置问题冒充一次硬门禁失败，正是本文件最反对的
+        # "两种失败共用一个红色信号"。消息本身已经是一句能照做的提示，原样印出来。
+        #
+        # 这不是假想的边角：本仓库每加一条迁移，`migration_head()` 就往前走一格，
+        # 而评测库要人手动 `alembic upgrade head` —— 下一次 `--mysql` 就会撞。
+        print(f"  [X] {exc}")
+        return 3
     by_suite = _tiers_by_suite(results)
 
     # 🔴 与基线比的是**瘦身后的**结果，见 `compare_with_baseline` 的 docstring：
