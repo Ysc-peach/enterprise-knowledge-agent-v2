@@ -58,9 +58,10 @@ class Conversation(Base):
         Integer, nullable=True, comment="摘要已覆盖到的消息 id；比它旧的消息都不必再喂给摘要模型"
     )
     # 摘要正文是压出来的一段话，本身不带 kb id —— 判"这段话出自哪个库"只能靠这一列。
-    # 为什么不回查 `summary_upto_id` 范围内的消息就够：那些行会被 `_trim_messages`
+    # 为什么不能回查 `summary_upto_id` 范围内的消息：那些行会被 `_trim_messages`
     # **永久删掉**，证据一没，撤权前压出来的旧摘要就重新可拼了（防线自己 decay）。
-    # `None` = 存量行、覆盖面未知（读侧退回范围扫描，写侧下次刷新时回填）；
+    # `None` = 存量行、出处**不可证明**（覆盖范围的起点从来没记过）：读侧一律不拼，
+    #          写侧下次刷新时从筛过的轮次重建 —— 不扫描也不回填，那只会把"未知"猜成"干净"；
     # `[]` = 查过、不触碰任何库（例如整段都是"库里没有"的轮次）—— 两者语义不同，别合并。
     summary_kb_ids: Mapped[list | None] = mapped_column(
         JSON, nullable=True, comment="摘要内容触及的知识库 id（撤权判定用；NULL=存量未知）"

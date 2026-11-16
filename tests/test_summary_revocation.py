@@ -33,7 +33,7 @@ import pytest
 from app.agent import graph as graph_mod
 from app.config import settings
 from app.db import session as db_session
-from app.models import Conversation, Message
+from app.models import Conversation, Message, User
 from app.rag import llm as llm_module
 from app.rag import prompt
 from app.services import conversation_service, knowledge_service, rag_service, vector_service
@@ -175,15 +175,23 @@ def _last_system(box: dict) -> str:
     return box["calls"][-1]["system"]
 
 
-def _seed(session_factory, user_id: int, turns: list[tuple], *, summary: str | None = SUMMARY) -> int:
+def _seed(
+    session_factory, user_id: int, turns: list[tuple], *,
+    summary: str | None = SUMMARY, coverage: list[int] | None = None,
+) -> int:
     """落一批消息，并把「撤权之前生成好的摘要」写进会话。
 
     `summary_upto_id` 取最后一条 assistant 的 id —— 即**全部**这些轮次都已折进摘要，
     这正是出事的那个状态：摘要覆盖了引用 X 的轮次，而摘要正文里没有 kb id 可判。
 
+    `coverage` 是写侧本该随摘要一起记下的覆盖面（`summary_kb_ids`）。**默认 None =
+    存量行**（这一列还没值），读侧一律不拼；要审"按覆盖面判"的用例必须显式给一个
+    **手写字面量**（`[KB_X]` / `[KB_Y]` / `[]`）—— 拿 `_touched_kb_ids` 算出来的期望
+    去喂同一份判据，等于让被测代码自己出题自己答，判据写反了也全绿。
+
     为什么绕开真实的摘要生成流程：本文件要审的是"摘要已经存在、权限已经变了"这一刻，
     靠聊够轮数把它压出来会让每条用例都依赖窗口/触发阈值，红了说不清是判据坏了还是
-    时机没到（写侧那两条用例例外 —— 它们审的就是时机，走的是真流程）。
+    时机没到（写侧那几条用例例外 —— 它们审的就是时机与判据本身，走的是真流程）。
     """
     with session_factory() as db:
         conv = Conversation(user_id=user_id, title=turns[0][0][:20])
@@ -199,8 +207,9 @@ def _seed(session_factory, user_id: int, turns: list[tuple], *, summary: str | N
             db.add(last_assistant)
         db.flush()
         conv.summary = summary
-        # 没有摘要时也不该留覆盖位置：那种状态读侧要按"判不了来源"处理
+        # 没有摘要时也不该留覆盖位置/覆盖面：那种状态读侧要按"判不了来源"处理
         conv.summary_upto_id = last_assistant.id if summary else None
+        conv.summary_kb_ids = coverage if summary else None
         db.commit()
         return conv.id
 
@@ -214,6 +223,24 @@ def _x_turn() -> tuple:
 def _y_turn() -> tuple:
     return ("奖金怎么发", KEPT, [_source(KB_Y)],
             {"answer_mode": "grounded", "hit": True, "searched_kb_ids": [KB_Y]})
+
+
+def _no_evidence_turn() -> tuple:
+    """「搜过 X 和 Y、但库里没有」的一轮：不触碰任何库，覆盖面该是 `[]`。"""
+    return ("库里有没有提成制度", "知识库中没有找到相关内容。", [],
+            {"answer_mode": "no_evidence", "hit": False, "searched_kb_ids": [KB_X, KB_Y]})
+
+
+class _NoDatabase:
+    """碰一下就炸的假 session —— 判定声称"不查库"，那就让它一条都查不成。
+
+    比"把某个扫描函数换成会炸的替身"硬：替身只挡得住那一个函数，这个挡得住**任何**
+    一次属性访问（顺手读消息表、读权限表、甚至 lazy load 一个关系都算）。
+    权限那一步由 `_revoke` 替成不碰 db 的 lambda，所以判定真要做到零查询才过得去。
+    """
+
+    def __getattr__(self, name):
+        raise AssertionError("摘要判定碰了数据库：.%s" % name)
 
 
 def _stream(client, emp, conv_id) -> None:
@@ -237,7 +264,7 @@ def test_revoked_summary_is_not_spliced_into_system_prompt(
     """
     emp = make_user()
     _summary_on(monkeypatch)
-    conv_id = _seed(session_factory, emp["id"], [_x_turn()])
+    conv_id = _seed(session_factory, emp["id"], [_x_turn()], coverage=[KB_X])
     _revoke(monkeypatch)
 
     chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
@@ -259,7 +286,7 @@ def test_summary_still_injected_while_access_is_intact(
     """
     emp = make_user()
     _summary_on(monkeypatch)
-    conv_id = _seed(session_factory, emp["id"], [_x_turn()])
+    conv_id = _seed(session_factory, emp["id"], [_x_turn()], coverage=[KB_X])
     _revoke(monkeypatch, allow=(KB_X, KB_Y))     # X 没被撤
 
     chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
@@ -278,7 +305,7 @@ def test_admin_keeps_the_summary_section(client, make_user, chat_env, session_fa
     """
     admin = make_user("admin")
     _summary_on(monkeypatch)
-    conv_id = _seed(session_factory, admin["id"], [_x_turn()])
+    conv_id = _seed(session_factory, admin["id"], [_x_turn()], coverage=[KB_X])
 
     chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
     _ask(client, admin, "再问一句", conversation_id=conv_id)
@@ -291,22 +318,32 @@ def test_summary_covering_legacy_faq_turn_is_suppressed(
 ):
     """旧 FAQ 轮次（meta 里没有 faq_kb_id，只有 searched_kb_ids=[X]）同样能判住摘要。
 
-    摘要侧不许自己发明判据：它扫的是覆盖范围内的消息，判定必须走 `_touched_revoked_kb`
-    —— 那三条条件规则（旧 FAQ 的单元素 searched_kb_ids、旧清单的范围即引用）
-    在回放/历史两侧都已经生效，摘要侧漏一条就是"两处判反"。
+    摘要侧不许自己发明判据：覆盖面由 `_touched_kb_ids` 从轮次里提取，那三条条件规则
+    （旧 FAQ 的单元素 searched_kb_ids、旧清单的范围即引用）在回放/历史两侧都已生效，
+    摘要侧漏一条就是"两处判反"。
+
+    走**真实写侧**而不是手写一个 `coverage=[X]`：手写覆盖面只测得到读侧那半句，
+    提取规则写反了照样绿 —— 这条用例要审的正是提取。
     """
     emp = make_user()
-    _summary_on(monkeypatch)
-    conv_id = _seed(session_factory, emp["id"], [(
+    _summary_on(monkeypatch, window=1, trigger=2)
+    faq_turn = (
         "年假几天", "满一年 5 天，另可申请无薪假期。", [],
         {"answer_mode": "faq", "hit": True, "searched_kb_ids": [KB_X]},
-    )])
-    _revoke(monkeypatch)
-
+    )
+    conv_id = _seed(session_factory, emp["id"], [faq_turn] * 4, summary=None)
+    _revoke(monkeypatch, allow=(KB_X, KB_Y))
     chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
-    _ask(client, emp, "再问一句", conversation_id=conv_id)
+    _ask_until_summary(client, emp, conv_id, chat_env, count=1)
 
-    assert SUMMARY not in _last_system(chat_env), "旧形状 FAQ 轮次没被摘要侧判住"
+    with session_factory() as db:
+        assert db.get(Conversation, conv_id).summary_kb_ids == [KB_X], (
+            "旧形状 FAQ 轮次的库没被提取进覆盖面（摘要侧自己发明了判据）"
+        )
+
+    _revoke(monkeypatch)
+    _ask(client, emp, "再问一句", conversation_id=conv_id)
+    assert prompt.SUMMARY_HEADER not in _last_system(chat_env), "旧形状 FAQ 轮次没被摘要侧判住"
 
 
 def test_summary_covering_scope_only_rag_turn_is_still_injected(
@@ -317,112 +354,109 @@ def test_summary_covering_scope_only_rag_turn_is_still_injected(
     判据里最容易被写坏的一条就是它：拿检索范围判撤权，会把"三库搜一中一、
     另两个后来撤权"的答案连带屏蔽。摘要侧一旦这么写，用户看到的就是
     "会话越聊越短、摘要莫名消失"，而且日志里一条报错都没有。
+
+    同样走真实写侧：覆盖面必须是 `[Y]` 而不是 `[X, Y]` —— 这一步写错了，
+    读侧再对也白搭（手写覆盖面就测不到这一步）。
     """
     emp = make_user()
-    _summary_on(monkeypatch)
-    conv_id = _seed(session_factory, emp["id"], [(
+    _summary_on(monkeypatch, window=1, trigger=2)
+    scope_only = (
         "奖金怎么发", KEPT, [_source(KB_Y)],
         {"answer_mode": "grounded", "hit": True, "searched_kb_ids": [KB_X, KB_Y]},
-    )])
-    _revoke(monkeypatch)
-
+    )
+    conv_id = _seed(session_factory, emp["id"], [scope_only] * 4, summary=None)
+    _revoke(monkeypatch, allow=(KB_X, KB_Y))
     chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
+    _ask_until_summary(client, emp, conv_id, chat_env, count=1)
+
+    with session_factory() as db:
+        assert db.get(Conversation, conv_id).summary_kb_ids == [KB_Y], (
+            "检索范围被当成了引用：搜过 X 就把 X 记进覆盖面"
+        )
+
+    _revoke(monkeypatch)          # 撤 X
     _ask(client, emp, "再问一句", conversation_id=conv_id)
-
-    assert SUMMARY in _last_system(chat_env), "只命中 Y 的轮次因为「搜过 X」把整段摘要连坐了"
-
-
-# ==================== 读侧的代价：不许把判定做成每请求全表扫 ====================
+    assert prompt.SUMMARY_HEADER in _last_system(chat_env), (
+        "只命中 Y 的轮次因为「搜过 X」把整段摘要连坐了"
+    )
 
 
-def test_conversation_without_summary_costs_no_scan(
-    client, make_user, chat_env, session_factory, monkeypatch
+# ==================== 读侧的代价：判定不许碰数据库 ====================
+#
+# 这条判定挂在**每个请求**上。覆盖面记在会话行上之后，判定要读的东西全在手里
+# （conv 的几个字段 + 一次权限查询），所以"零查询"能硬断言：传一个碰一下就炸的
+# 假 session（`_NoDatabase`），判定真去查库就当场红。权限那一步由 `_revoke` 替成
+# 不碰 db 的 lambda —— 替掉的只是外部依赖，被测的仍是真的 `summary_section_for_prompt`。
+
+
+def test_conversation_without_summary_needs_no_database(
+    make_user, session_factory, monkeypatch
 ):
-    """没有摘要 ⇒ 一条查询都不许多。
+    """没有摘要 ⇒ 一条查询都不许多，短路必须发生在碰 db 之前。
 
-    这条判定挂在**每个请求**上，而"没有摘要"是绝大多数会话的常态（开关默认关、
-    而且要攒够触发轮数才有一段）。短路必须发生在碰数据库之前 —— 否则一个安全 fix
-    顺手把每个请求的成本抬高一条查询，是披着防线的绩效 bug。
-    这里直接把扫描函数换成会炸的版本：没被调用才算对。
+    "没有摘要"是绝大多数会话的常态（开关默认关，而且要攒够触发轮数才有一段）。
+    一个安全 fix 顺手把每个请求的成本抬高一条查询，是披着防线的绩效 bug。
     """
-    def _boom(*args, **kwargs):
-        raise AssertionError("没有摘要的会话不该发出覆盖范围扫描")
-
     emp = make_user()
     _summary_on(monkeypatch)
-    monkeypatch.setattr(conversation_service, "_scan_covered_range_for_revoked_turn", _boom)
     conv_id = _seed(session_factory, emp["id"], [_x_turn()], summary=None)
 
-    chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
-    _ask(client, emp, "再问一句", conversation_id=conv_id)
+    with session_factory() as db:
+        conv = db.get(Conversation, conv_id)
+        user = db.get(User, emp["id"])
+        assert conversation_service.summary_section_for_prompt(_NoDatabase(), conv, user) == ""
 
-    assert prompt.SUMMARY_HEADER not in _last_system(chat_env)
 
-
-def test_summary_without_coverage_marker_is_not_injected(
-    client, make_user, chat_env, session_factory, monkeypatch
+def test_summary_without_coverage_marker_needs_no_database(
+    make_user, session_factory, monkeypatch
 ):
-    """有正文但没有 `summary_upto_id` ⇒ 覆盖范围未知 ⇒ 整段不拼（同样不扫库）。
+    """有正文但没有 `summary_upto_id` ⇒ 判不出来源 ⇒ 整段不拼，同样不查库。
 
-    判不出来源的摘要不能拼进 system —— 这条路径的取舍方向和撤权时一致：
-    少一段上下文，不多喂一段来路不明的正文。
+    判不出来源的摘要不能拼进 system —— 取舍方向与撤权时一致：少一段上下文，
+    不多喂一段来路不明的正文。这里连权限那一步都不该走到（短路在它之前）。
     """
-    def _boom(*args, **kwargs):
-        raise AssertionError("覆盖范围未知的摘要不该去扫库")
-
     emp = make_user()
     _summary_on(monkeypatch)
-    monkeypatch.setattr(conversation_service, "_scan_covered_range_for_revoked_turn", _boom)
-    conv_id = _seed(session_factory, emp["id"], [_x_turn()])
+    conv_id = _seed(session_factory, emp["id"], [_x_turn()], coverage=[KB_X])
     with session_factory() as db:
         db.get(Conversation, conv_id).summary_upto_id = None
         db.commit()
-    _revoke(monkeypatch)
 
-    chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
-    _ask(client, emp, "再问一句", conversation_id=conv_id)
+    with session_factory() as db:
+        conv = db.get(Conversation, conv_id)
+        user = db.get(User, emp["id"])
+        assert conversation_service.summary_section_for_prompt(_NoDatabase(), conv, user) == ""
 
-    assert SUMMARY not in _last_system(chat_env), "判不出来源的摘要仍被拼进 system"
 
-
-def test_covered_range_scan_stops_at_first_hit(
-    client, make_user, chat_env, session_factory, monkeypatch, caplog
+@pytest.mark.parametrize("turns, summary, coverage, injected", [
+    ([_x_turn()], SUMMARY, [KB_X], False),                    # 覆盖面里有被撤的库
+    ([_y_turn()], "此前聊过奖金：" + KEPT, [KB_Y], True),      # 覆盖面全是有权的库
+    ([_no_evidence_turn()], "此前问过提成制度，库里没有。", [], True),   # 查过、不触碰任何库
+])
+def test_known_coverage_needs_no_database(
+    make_user, session_factory, monkeypatch, turns, summary, coverage, injected
 ):
-    """扫描的代价必须是**有界**的：命中第一条就停，且日志只报条数不报正文。
+    """🔴 覆盖面已知 ⇒ 判定只读会话行上那一列，**消息表一次都不碰**。
 
-    两段用例各钉一个数：10 轮覆盖范围里被撤的那轮排第一 ⇒ 只扫 1 行；
-    排在最后 ⇒ 扫 10 行（这也是"干净会话"每请求要扫的行数 —— 摘要侧的成本上限）。
+    三种形状各钉一遍：被撤 / 干净 / 空覆盖面。少了后两种，"摘要一律不拼"也能全绿；
+    少了第一种，这条就只是在测格式函数。覆盖面与摘要正文在这里是**配套的手写字面量**
+    （引用 X 的轮次配含 X 原句的正文），不是拿判据算出来的。
     """
     emp = make_user()
     _summary_on(monkeypatch)
-    turns = [_x_turn()] + [
-        ("第%d问" % i, "第%d答" % i, [_source(KB_Y)],
-         {"answer_mode": "grounded", "hit": True, "searched_kb_ids": [KB_Y]})
-        for i in range(2, 11)
-    ]
-    conv_id = _seed(session_factory, emp["id"], turns)      # 被撤的那一轮在最前
-    _revoke(monkeypatch)
-    chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
+    conv_id = _seed(session_factory, emp["id"], turns, summary=summary, coverage=coverage)
+    _revoke(monkeypatch)          # 撤 X
 
-    with caplog.at_level(logging.WARNING, logger="app.services.conversation_service"):
-        _ask(client, emp, "再问一句", conversation_id=conv_id)
+    with session_factory() as db:
+        conv = db.get(Conversation, conv_id)
+        user = db.get(User, emp["id"])
+        out = conversation_service.summary_section_for_prompt(_NoDatabase(), conv, user)
 
-    lines = [r.getMessage() for r in caplog.records if "conv=%s" % conv_id in r.getMessage()]
-    assert any("扫描 1 条" in ln for ln in lines), (
-        "命中第一条就停没生效（应只扫 1 行）：%s" % lines
-    )
-    for r in caplog.records:
-        assert SECRET not in r.getMessage(), "被撤权的原文进了日志 —— 换个出口继续泄漏"
-
-    # 被撤的那一轮挪到最后一条 ⇒ 扫满 10 行：这就是"干净会话"每请求的实际扫描行数
-    caplog.clear()
-    conv_id2 = _seed(session_factory, emp["id"], list(reversed(turns)))
-    with caplog.at_level(logging.WARNING, logger="app.services.conversation_service"):
-        _ask(client, emp, "再问一句", conversation_id=conv_id2)
-    lines2 = [r.getMessage() for r in caplog.records if "conv=%s" % conv_id2 in r.getMessage()]
-    assert any("扫描 10 条" in ln for ln in lines2), (
-        "覆盖 10 轮的会话应当最多扫 10 行：%s" % lines2
-    )
+    assert (prompt.SUMMARY_HEADER in out) is injected
+    if injected:
+        assert summary in out
+    else:
+        assert out == ""
 
 
 # ==================== 读侧只做压制，绝不改写库里的摘要 ====================
@@ -440,7 +474,7 @@ def test_suppression_never_rewrites_the_stored_summary(
     """
     emp = make_user()
     _summary_on(monkeypatch)
-    conv_id = _seed(session_factory, emp["id"], [_x_turn()])
+    conv_id = _seed(session_factory, emp["id"], [_x_turn()], coverage=[KB_X])
     _revoke(monkeypatch)
 
     chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
@@ -492,7 +526,7 @@ def test_rag_paths_screen_the_summary(
     _summary_on(monkeypatch)
 
     def seeded() -> int:
-        return _seed(session_factory, emp["id"], [_x_turn(), _y_turn()])
+        return _seed(session_factory, emp["id"], [_x_turn(), _y_turn()], coverage=[KB_X, KB_Y])
 
     for allow_summary, where in ((False, "撤权"), (True, "有权")):
         _revoke(monkeypatch, allow=(KB_X, KB_Y) if allow_summary else (KB_Y,))
@@ -519,7 +553,7 @@ def test_agent_paths_screen_the_summary(
     _summary_on(monkeypatch)
 
     def seeded() -> int:
-        return _seed(session_factory, emp["id"], [_x_turn(), _y_turn()])
+        return _seed(session_factory, emp["id"], [_x_turn(), _y_turn()], coverage=[KB_X, KB_Y])
 
     for allow_summary, where in ((False, "撤权"), (True, "有权")):
         _revoke(monkeypatch, allow=(KB_X, KB_Y) if allow_summary else (KB_Y,))
@@ -650,22 +684,12 @@ def test_summary_refresh_skipped_when_owner_cannot_be_resolved(
 
 # ==================== 覆盖面列：把"摘要出自哪些库"记下来 ====================
 #
-# 上面那批用例走的是**存量形状**（`summary_kb_ids is None`）：读侧只能回查覆盖范围。
-# 那条路有两个改不掉的洞，都是"证据会消失"造成的：
-#   · `_trim_messages` 把被撤的那一轮**永久删掉**之后，范围里再找不到证据 ⇒ 旧摘要重新拼上；
-#   · `_summarize` 把旧摘要当原料合并 ⇒ 撤权前的表述跟着新摘要一直活下去。
-# 下面这批钉的是记了覆盖面之后的形状：判定不再依赖消息行还在不在，
-# 且**已知覆盖面时一条扫描都不许发**（`_no_scan` 把扫描换成会炸的替身）。
-
-
-def _no_scan(monkeypatch) -> None:
-    """覆盖面已知时，覆盖范围扫描一次都不该被调用。"""
-    def _boom(*args, **kwargs):
-        raise AssertionError("覆盖面已记在 summary_kb_ids 上，不该再扫消息表")
-
-    monkeypatch.setattr(
-        conversation_service, "_scan_covered_range_for_revoked_turn", _boom
-    )
+# 上面那批读侧用例给的是**手写字面量**覆盖面（审的是"拿到覆盖面之后怎么判"）。
+# 下面这批走真实写侧，审的是"覆盖面怎么来的、以及它能不能活过证据消失"：
+#   · `_trim_messages` 把被撤的那一轮**永久删掉**之后，判定仍然成立（覆盖面存在会话行上）；
+#   · `_summarize` 把旧摘要当原料合并时，被抑制的旧摘要不许进去（否则表述一直活下去）；
+#   · 并集而不是替换、`[]` 是已知而不是未知、管理员属主也要记。
+# 判定"零查询"那条纪律归上面 `_NoDatabase` 那一节，这里只断言提示词与库里的字段。
 
 
 def _ask_until_summary(client, user, conv_id, box: dict, *, count: int) -> None:
@@ -681,10 +705,10 @@ def _ask_until_summary(client, user, conv_id, box: dict, *, count: int) -> None:
     raise AssertionError("问了 12 句仍没攒出第 %d 段摘要：窗口/触发阈值变了" % count)
 
 
-def test_known_coverage_suppresses_without_scanning(
+def test_known_coverage_is_suppressed_after_revocation(
     client, make_user, chat_env, session_factory, monkeypatch
 ):
-    """🔴 覆盖面里挂着被撤的库 ⇒ 整段不拼，**而且不扫消息表**。"""
+    """🔴 覆盖面里挂着被撤的库 ⇒ 整段不拼（走完整请求路径，端到端）。"""
     emp = make_user()
     _summary_on(monkeypatch, window=1, trigger=2)
     conv_id = _seed_sliding_window(session_factory, emp["id"])
@@ -694,19 +718,18 @@ def test_known_coverage_suppresses_without_scanning(
 
     with session_factory() as db:
         assert db.get(Conversation, conv_id).summary_kb_ids == [KB_X, KB_Y], (
-            "写侧没把覆盖面记下来（读侧就只能继续依赖消息行还在不在）"
+            "写侧没把覆盖面记下来（读侧只能把它当存量行整段不拼）"
         )
 
     _revoke(monkeypatch)
-    _no_scan(monkeypatch)
     _ask(client, emp, "再问一句", conversation_id=conv_id)
     assert prompt.SUMMARY_HEADER not in _last_system(chat_env), "已撤权的内容经摘要段进了 system"
 
 
-def test_known_clean_coverage_is_injected_without_scanning(
+def test_known_clean_coverage_is_injected_after_revocation(
     client, make_user, chat_env, session_factory, monkeypatch
 ):
-    """🔴 正向搭档：覆盖面全是有权的库 ⇒ 照拼，同样不扫。
+    """🔴 正向搭档：覆盖面全是有权的库 ⇒ 照拼。
 
     少了这条，上一条会因为"摘要段根本不拼"而恒绿。
     """
@@ -720,7 +743,6 @@ def test_known_clean_coverage_is_injected_without_scanning(
     with session_factory() as db:
         assert db.get(Conversation, conv_id).summary_kb_ids == [KB_Y]
 
-    _no_scan(monkeypatch)
     _ask(client, emp, "再问一句", conversation_id=conv_id)
     assert prompt.SUMMARY_HEADER in _last_system(chat_env), "干净的摘要被一律不拼了"
 
@@ -754,57 +776,24 @@ def test_coverage_survives_the_trim_that_deletes_its_evidence(
         ), "引用 X 的证据行还在：这条用例要审的正是它被删掉之后"
 
     _revoke(monkeypatch)
-    _no_scan(monkeypatch)
     _ask(client, emp, "再问一句", conversation_id=conv_id)
     assert prompt.SUMMARY_HEADER not in _last_system(chat_env), (
         "证据行被裁剪删掉后，撤权前的旧摘要又拼上了（覆盖面没跟着摘要活下来）"
     )
 
 
-def test_legacy_coverage_is_backfilled_and_then_needs_no_scan(
-    client, make_user, chat_env, session_factory, monkeypatch
-):
-    """存量行（`summary_kb_ids is None`）：下一次刷新时把旧覆盖面**回填**出来。
-
-    不回填就会漏：新批次只碰 Y，若直接把覆盖面写成 [Y]，旧摘要里 X 的表述
-    就从此判不出来 —— 加列反而给存量会话开了一个新洞。
-    """
-    emp = make_user()
-    _summary_on(monkeypatch, window=1, trigger=2)
-    conv_id = _seed(session_factory, emp["id"],
-                    [_x_turn(), _y_turn(), _y_turn(), _y_turn()])   # 存量：有正文、无覆盖面
-    _revoke(monkeypatch, allow=(KB_X, KB_Y))
-    chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
-    _ask_until_summary(client, emp, conv_id, chat_env, count=1)
-
-    assert SUMMARY in chat_env["summaries"][0], "有权时旧摘要不该被丢弃"
-    with session_factory() as db:
-        assert db.get(Conversation, conv_id).summary_kb_ids == [KB_X, KB_Y], (
-            "旧覆盖范围里的 X 没被回填进覆盖面"
-        )
-
-    _revoke(monkeypatch)
-    _no_scan(monkeypatch)
-    _ask(client, emp, "再问一句", conversation_id=conv_id)
-    assert prompt.SUMMARY_HEADER not in _last_system(chat_env), "回填之后仍判不住撤权"
-
-
 def test_empty_coverage_is_known_not_unknown(
     client, make_user, chat_env, session_factory, monkeypatch
 ):
-    """🔴 `[]` 是"查过、不触碰任何库"，不是"没查过" —— 空覆盖面照样拼、照样不扫。
+    """🔴 `[]` 是"查过、不触碰任何库"，不是"没查过" —— 空覆盖面照样拼。
 
     把 `[]` 当未知（`if not conv.summary_kb_ids:`）会让所有"库里没有"轮次压出来的
-    摘要永久退回扫描路；写成 `None` 更糟：整段不拼。
+    摘要被当成存量行整段不拼 —— 症状是这类会话永远没有摘要可用。
     顺带钉住写侧同一条口径：`searched_kb_ids` 是检索范围，**不是引用**。
     """
     emp = make_user()
     _summary_on(monkeypatch, window=1, trigger=2)
-    no_evidence = (
-        "库里有没有提成制度", "知识库中没有找到相关内容。", [],
-        {"answer_mode": "no_evidence", "hit": False, "searched_kb_ids": [KB_X, KB_Y]},
-    )
-    conv_id = _seed(session_factory, emp["id"], [no_evidence] * 4, summary=None)
+    conv_id = _seed(session_factory, emp["id"], [_no_evidence_turn()] * 4, summary=None)
     _revoke(monkeypatch)
     chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
     _ask_until_summary(client, emp, conv_id, chat_env, count=1)
@@ -814,7 +803,6 @@ def test_empty_coverage_is_known_not_unknown(
             "没引用任何库的轮次被记成了「搜过的库」"
         )
 
-    _no_scan(monkeypatch)
     _ask(client, emp, "再问一句", conversation_id=conv_id)
     assert prompt.SUMMARY_HEADER in _last_system(chat_env), "空覆盖面被当成未知/无权了"
 
@@ -886,3 +874,97 @@ def test_admin_owner_still_records_coverage(
 
     with session_factory() as db:
         assert db.get(Conversation, conv_id).summary_kb_ids == [KB_X, KB_Y]
+
+
+# ==================== 存量行：证据已经没了，"回填"回填不出真相 ====================
+#
+# 评审（2026-11-14）实测复现的形状：存量摘要 + 引用 X 的那一轮**已被裁剪永久删掉** + 撤权。
+# **修正前**的行为：回退扫描在范围里找不到证据 ⇒ 判"干净" ⇒ 撤权前的原文照旧进 system；
+# 而下一次刷新的"懒回填"把这个错误结论写成 summary_kb_ids=[Y]，从此连扫描都不再发生 ——
+# 回填不是修好这个洞，是把它**固化**。迁移拒绝做全表 UPDATE 的理由（"把未知猜成干净"）
+# 在这里一字不差地成立。
+#
+# 结论：存量正文的出处**不可证明**（起点没记过，删掉的行不会回来）。
+# 所以读侧一律不拼、写侧一律不当合并原料 —— 少一段上下文，不喂一段来路不明的正文。
+
+
+def test_legacy_summary_whose_evidence_was_trimmed_is_not_injected(
+    client, make_user, chat_env, session_factory, monkeypatch
+):
+    """🔴 存量摘要 + 证据行已被永久删掉 + 撤权 ⇒ 整段不拼（扫描找不到证据不算"干净"）。"""
+    emp = make_user()
+    _summary_on(monkeypatch, window=1, trigger=2)
+    conv_id = _seed(session_factory, emp["id"],
+                    [_x_turn(), _y_turn(), _y_turn(), _y_turn()])   # 存量：有正文、无覆盖面
+
+    monkeypatch.setattr(settings, "CONVERSATION_MAX_MESSAGES", 6)
+    with session_factory() as db:
+        conversation_service._trim_messages(db, db.get(Conversation, conv_id))
+        db.commit()
+    with session_factory() as db:
+        conv = db.get(Conversation, conv_id)
+        assert conv.summary_kb_ids is None, "这条用例审的就是存量行（覆盖面未知）"
+        assert len(conv.messages) == 6, "裁剪没真删（前提没了）"
+        assert all(
+            KB_X not in [s.get("knowledge_base_id") for s in (m.sources or [])]
+            for m in conv.messages
+        ), "引用 X 的证据行还在：这条用例要审的正是它被删掉之后"
+
+    _revoke(monkeypatch)          # 撤 X
+    _ask(client, emp, "再问一句", conversation_id=conv_id)
+    assert prompt.SUMMARY_HEADER not in _last_system(chat_env), (
+        "证据行被删光后，存量摘要里 X 的原文又进了 system —— 扫描判不出≠干净"
+    )
+
+
+def test_legacy_previous_is_rebuilt_rather_than_merged(
+    client, make_user, chat_env, session_factory, monkeypatch
+):
+    """🔴 存量正文不许当 `previous` 合并：出处不可证明，只能从筛过的轮次重建。
+
+    与上一条同一枚硬币的两面：读侧不拼是**当下**不泄露，写侧不合并是**以后**不泄露 ——
+    只做读侧的话，下一次刷新会把来路不明的正文折进一段"覆盖面已知且干净"的新摘要，
+    读侧从此再也拦不住（这正是回填固化错误结论的那条路）。
+    """
+    emp = make_user()
+    _summary_on(monkeypatch, window=1, trigger=2)
+    # 存活轮次全是 Y，而存量正文里带着 X 的原句 —— 即"证据已不在"的那个状态
+    conv_id = _seed(session_factory, emp["id"], [_y_turn()] * 4)
+    _revoke(monkeypatch, allow=(KB_X, KB_Y))      # 权限没变：这不是撤权触发的重建
+    chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
+    _ask_until_summary(client, emp, conv_id, chat_env, count=1)
+
+    first = chat_env["summaries"][0]
+    assert "已有摘要" not in first, "存量正文被当合并原料喂回去了"
+    assert SECRET not in first, "来路不明的原句进了合并输入"
+    with session_factory() as db:
+        conv = db.get(Conversation, conv_id)
+        assert conv.summary_kb_ids == [KB_Y], "重建后的覆盖面该只含本批轮次触及的库"
+        assert SECRET not in (conv.summary or ""), "重建后的摘要正文仍带着旧原句"
+
+    # 代价只付一次：重建之后覆盖面已知且干净，摘要重新可拼（不是"存量会话永久没摘要"）
+    _ask(client, emp, "再问一句", conversation_id=conv_id)
+    assert prompt.SUMMARY_HEADER in _last_system(chat_env), "重建之后摘要仍被一律不拼"
+
+
+def test_legacy_summary_is_suppressed_even_while_access_is_intact(
+    client, make_user, chat_env, session_factory, monkeypatch
+):
+    """存量正文的出处不可证明 ⇒ **权限没变也不拼**（接受的一次性代价）。
+
+    为什么连"有权"都不拼：覆盖范围的**起点从来没记过**，而被裁剪删掉的行不会回来。
+    范围里找不到 X 的证据，既可能是"真没引用过 X"，也可能是"证据已经没了" ——
+    两者分不开，就只能按来路不明处理（与 `summary_upto_id is None` 同一个方向）。
+
+    这条与上面两条是一件事的三个面：读侧当下不拼、写侧不当合并原料、代价只付一次。
+    """
+    emp = make_user()
+    _summary_on(monkeypatch)
+    conv_id = _seed(session_factory, emp["id"], [_x_turn()])   # 存量：有正文、无覆盖面
+    _revoke(monkeypatch, allow=(KB_X, KB_Y))                   # 一个库都没撤
+
+    chat_env["results"] = [_hit(KB_Y, PUBLIC, chunk_id=2)]
+    _ask(client, emp, "再问一句", conversation_id=conv_id)
+    assert prompt.SUMMARY_HEADER not in _last_system(chat_env), (
+        "存量摘要的出处判不出来，却照旧拼进了 system"
+    )

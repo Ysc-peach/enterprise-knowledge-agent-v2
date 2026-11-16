@@ -33,6 +33,10 @@ class AgentLog(Base):
     )
 
     query: Mapped[str] = mapped_column(String(1000), nullable=False, comment="用户问题")
+    # ⚠️ 这一列是文档正文的又一份副本（另外几份：messages.content / sources / 会话摘要）。
+    #    现在**只写不读**（没有接口暴露它），所以撤权判定没接进来。一旦要暴露 ——
+    #    哪怕只是给管理员看排障详情 —— 必须先过 `conversation_service._touched_revoked_kb`：
+    #    回放/历史/摘要三层都堵了，日志这层照供原文的话，防线就是多一条旁路而已。
     answer: Mapped[str | None] = mapped_column(Text, nullable=True, comment="最终答案（便于复盘）")
     hit: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="0", nullable=False,
