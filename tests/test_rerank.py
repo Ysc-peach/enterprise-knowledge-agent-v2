@@ -5,10 +5,15 @@
 所以下面的用例几乎都在盯这些，而不是盯分数。
 
 三条外部依赖全部替掉：embedding、Milvus、reranker —— 一次真实请求都不打。
+**唯一的例外是最后一节**（代理环境）：它只替出网那一步，因为要测的故障发生在
+`httpx.Client()` 构造期间，替掉 `httpx.post` 就恰好把它绕过去了。
 """
 
+import importlib
+import os
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from app.config import settings
@@ -447,3 +452,120 @@ def test_prompt_numbering_follows_reranked_order(client, make_user, monkeypatch)
     assert [s["index"] for s in body["data"]["sources"]] == [1, 2, 3]
     assert body["data"]["sources"][0]["chunk_id"] == 3
     assert body["data"]["sources"][0]["document_name"] == "C.txt"
+
+
+# ==================== 代理环境：NO_PROXY 里带方括号的 IPv6 ====================
+#
+# 故障形状：`NO_PROXY` 里出现 `[::1]`（带方括号的 IPv6 literal）时，
+# `httpx.Client()` **在构造那一刻就抛** `InvalidURL: Invalid port: ':1]'` ——
+# 一个字节都还没出网。reranker 是仓库里唯一用原生 httpx 的地方，于是整条重排路
+# 在这类环境下恒失败（用户看到 50007「重排服务调用失败」，看不出是环境）。
+#
+# 为什么上面 24 条用例一条都没抓到：它们把 `httpx.post` 整个替掉了，
+# 真客户端从来没被构造过。所以这一节**只替 `HTTPTransport.handle_request`**
+# （真正出网的那一步），Client 与 HTTPTransport 的构造全程走真代码。
+#
+# 这不是"迁就某台机器的一次性环境"：带方括号的 IPv6 是 curl / NO_PROXY 的合法写法，
+# 而 httpx 0.28.1 的 `get_environment_proxies()` 只认**不带括号**的形式
+# （它自己会给 IPv6 补回括号）。Docker Desktop 一类工具注入的正是带括号那种。
+
+_HOSTILE_NO_PROXY = "localhost,.localhost,127.0.0.1,127.0.0.0/8,[::1],::1"
+# 干净但**不整齐**：带空白、带重复项、带 CIDR 与 leading-dot 域名。
+# 刻意不选一个"规范化前后碰巧相同"的值 —— 那样"没什么可修就别重写"那条守卫
+# 会因为 fixture 太干净而恒绿（去空白/去重/丢项都测不出来）。
+_CLEAN_NO_PROXY = "localhost, 127.0.0.1,127.0.0.0/8,.corp.example.com,::1,localhost"
+
+
+def _stub_the_wire(monkeypatch, box: dict) -> None:
+    """只替出网那一步；返回结构与上游一致（results[].index / relevance_score）。"""
+
+    def handle(self, request):
+        box["url"] = str(request.url)
+        return httpx.Response(
+            200, json={"results": [{"index": 0, "relevance_score": 0.9}]}
+        )
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    # 代理变量只留 NO_PROXY：有没有 HTTP(S)_PROXY 会决定挂载哪张传输表，
+    # 让它随机器漂会让这两条用例时红时绿。
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_rerank_reaches_the_wire_under_a_bracketed_ipv6_no_proxy(monkeypatch):
+    """🔴 带 `[::1]` 的 NO_PROXY 下，重排必须真能把请求发出去。
+
+    会红的生产改动：去掉规范化（或把 IPv6 去括号那步删掉）—— Client 构造抛
+    InvalidURL，被 `except Exception` 包成 50007，本用例拿不到 [(0, 0.9)]。
+    """
+    monkeypatch.setenv("NO_PROXY", _HOSTILE_NO_PROXY)
+    reranker._normalize_proxy_env()      # 进程启动时由模块导入触发，这里显式复现那一刻
+    box: dict = {}
+    _stub_the_wire(monkeypatch, box)
+
+    assert reranker.rerank("年假几天", ["候选一"], top_n=1) == [(0, 0.9)]
+    assert box["url"].endswith("/rerank"), box   # 替身真被走到，而不是短路返回
+
+
+def test_rerank_reaches_the_wire_under_a_clean_no_proxy(monkeypatch):
+    """上一条的**正对照**：同一套替身在干净环境下本来就该绿。
+
+    没有它，上一条红了也说不清是"环境真的有病"还是"替身层级搭错了"。
+    """
+    monkeypatch.setenv("NO_PROXY", _CLEAN_NO_PROXY)
+    box: dict = {}
+    _stub_the_wire(monkeypatch, box)
+
+    assert reranker.rerank("年假几天", ["候选一"], top_n=1) == [(0, 0.9)]
+    assert box["url"].endswith("/rerank"), box
+
+
+def test_importing_the_reranker_fixes_the_env_without_being_asked(monkeypatch):
+    """规范化必须发生在**导入时**，不能指望调用方记得先调一次。
+
+    会红的生产改动：只定义函数、不在模块级调用它。
+    断言落在"真能构造出客户端"上，而不是只比字符串 —— 后者证明不了病治好了。
+    """
+    monkeypatch.setenv("NO_PROXY", _HOSTILE_NO_PROXY)
+    importlib.reload(reranker)
+    assert os.environ["NO_PROXY"] == (
+        "localhost,.localhost,127.0.0.1,127.0.0.0/8,::1,::1"
+    )
+    httpx.Client()      # 不抛即通过：这才是"修好了"的可观测证据
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        # 唯一该动的一类：整项就是一个带方括号的 IPv6 literal
+        ("[::1]", "::1"),
+        ("[2001:DB8::1]", "2001:DB8::1"),
+        ("localhost,[::1],::1", "localhost,::1,::1"),
+        # 其余一律原样：这些项 httpx 本来就解析得动，改它们只会改语义
+        ("localhost,127.0.0.1,127.0.0.0/8", "localhost,127.0.0.1,127.0.0.0/8"),
+        ("*.corp.example.com", "*.corp.example.com"),
+        ("*", "*"),
+        ("", ""),
+        # 带端口的 IPv6：httpx 的 no_proxy 解析根本不支持端口，去括号会把
+        # `[::1]:8080` 变成 `::1:8080`（另一个合法 IPv6！）—— 静默改语义，不许动
+        ("[::1]:8080", "[::1]:8080"),
+        # 不是 IPv6 的方括号内容：不许当成 IPv6 去括号
+        ("[localhost]", "[localhost]"),
+    ],
+)
+def test_unbracketing_touches_only_whole_ipv6_literals(raw, expected):
+    assert reranker._unbracket_ipv6_no_proxy(raw) == expected
+
+
+def test_a_clean_env_is_left_byte_identical(monkeypatch):
+    """没什么可修的时候不许顺手重写 env。
+
+    会红的生产改动：把规范化写成"总是重写一遍"（去空白 / 去重 / 只保留认识的项）——
+    动别人的代理配置就是动别人的网络路径，宁可一个字节都不改。
+    """
+    monkeypatch.setenv("NO_PROXY", _CLEAN_NO_PROXY)
+    before = dict(os.environ)
+    reranker._normalize_proxy_env()
+    assert dict(os.environ) == before

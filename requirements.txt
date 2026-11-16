@@ -97,52 +97,46 @@ pymilvus==3.0.2
 #   It used to live only in requirements-dev.txt, which meant a clean install
 #   from this file alone would hit ImportError on the first rerank call
 #   (the dev file pulls this one in, so tests never caught it).
-#   KNOWN GAP - OWNER: tracker task #52 "fix the reranker's proxy-environment fragility"
-#   (2026-11-11; it is a Task 12 leftover, filed for exactly this). Read that task before
-#   believing, extending or deleting this note.
-#     TRIGGER: a `NO_PROXY` that lists an IPv6 literal (same session-injected variable as
-#       the embedding section above - per-session state, not machine-level), so a box with
-#       no such variable never sees this: this pin is not shipping a broken rerank path by
-#       default, it is shipping a path that one environment variable breaks.
-#     SYMPTOM: plain httpx raises `Invalid port: ':1]'` inside Client.__init__, while turning
-#       that variable into proxy mount patterns - before any network I/O.
-#       app/rag/reranker.py:79-80 catches Exception and re-raises it as
-#       AppException(ErrorCode.EMBEDDING_ERROR), so the function-level symptom is error code
-#       50007 with the rerank-failed message - NOT an uncaught traceback. Measured here on
-#       2026-11-11: rerank() -> AppException code 50007, cause InvalidURL.
-#       Do not read that as "the caller sees 50007": reranker.rerank has exactly one call site
-#       in app/ (app/services/vector_service.py:319), and the code around it
-#       (app/services/vector_service.py:318-322) catches this AppException and degrades to
-#       rerank_skipped_reason="failed" - so /api/search and /api/chat answer code 0 with
-#       reranked=false and the vector-score ordering kept. That is the documented contract
-#       ("rerank is a bonus; a rerank blip must never make the answer fail", spelled out at
-#       app/services/vector_service.py:301-316 with its rationale for treating embedding
-#       failures the opposite way), and it is the same silent-degradation shape this repo
-#       already documents elsewhere: the only trace is one logger.warning line.
-#       No test can turn this red, and that is mechanical rather than coincidental. Of the 24
-#       tests in tests/test_rerank.py: 16 replace reranker.rerank wholesale before httpx is
-#       reached (15 through the env fixture at tests/test_rerank.py:77, plus the end-to-end
-#       case at tests/test_rerank.py:421), 6 stub reranker.httpx.post itself so no Client is
-#       ever constructed (tests/test_rerank.py:200 :222 :234 :252 :263 :283), and the last 2
-#       never enter the rerank path at all (tests/test_rerank.py:291 is config validation,
-#       :302 stubs vector_service.search). So not one test builds a real httpx client on this
-#       path. The API-level tests do not close the gap either: Starlette's TestClient carries
-#       its own transport and does not read the env proxies. Task #52's acceptance
-#       guard (build a Client under an IPv6-literal NO_PROXY and expect no failure) is what
-#       makes it visible to CI; until #52 lands, nothing in this suite retires this note.
-#     MITIGATION (verified 2026-11-11, no code change): unset that variable for the session,
-#       or rewrite it without the IPv6 literal entry, e.g. `NO_PROXY=localhost,127.0.0.1`.
-#       Check with `python -c "import httpx; httpx.Client()"`, which raises only while the
-#       trigger is set. With the rewritten value that probe builds a Client AND a real
-#       rerank call leaves the machine and comes back answered by the provider (whatever the
-#       answer is, a non-200 goes through the same handler, app/rag/reranker.py:83-84, and is
-#       wrapped as 50007) - so the failing part is the environment variable, not this pin.
+#   FIXED 2026-11-14 (tracker task #52, a Task 12 leftover). The fix is in code, not here:
+#   app/rag/reranker.py normalizes NO_PROXY once at import (`_normalize_proxy_env`), and
+#   tests/test_rerank.py's last section guards it. Do not re-file this as an open gap.
+#     TRIGGER (corrected by measurement on 2026-11-14): a `NO_PROXY` entry that is a
+#       **bracketed** IPv6 literal, e.g. `[::1]`. The unbracketed form `::1` is accepted -
+#       the earlier wording here ("lists an IPv6 literal") was too broad. Probed one entry
+#       at a time: `localhost,127.0.0.1` OK, `::1` OK, `127.0.0.0/8` OK, `[::1]` raises.
+#       The variable is per-session state (injected into the process, absent from the
+#       User/Machine registry), but the bracketed form is a legitimate curl-style spelling
+#       that Docker Desktop and similar tools inject - so this is not one box's quirk.
+#     WHY IT BROKE: httpx 0.28.1 `get_environment_proxies()` only recognizes the unbracketed
+#       form (`is_ipv6_hostname`); `[::1]` falls through to the wildcard branch, builds the
+#       mount pattern `all://*[::1]`, and the URL parser reads `::1]` as a port ->
+#       `InvalidURL: Invalid port: ':1]'` inside Client.__init__, before any network I/O.
+#     WHY UNBRACKETING IS NOT A SEMANTIC CHANGE: httpx itself re-adds the brackets for an
+#       unbracketed IPv6 (`mounts[f"all://[{hostname}]"]`), so `[::1]` and `::1` name the
+#       same bypass host and only the latter is parseable. Entries that are not a whole
+#       bracketed IPv6 literal are left byte-identical - notably `[::1]:8080`, whose
+#       unbracketed form `::1:8080` is a *different* valid IPv6 address.
 #     WHY A PIN HERE CANNOT FIX IT: the tolerant parser lives in the *other* package
 #       (httpx2 >= 2.14.0, see the embedding section), which reranker.py does not import.
 #       As of 2026-11-11 this index's newest httpx is 0.28.1 (no 1.x published), and the two
-#       0.x builds probed here (0.27.2, 0.28.1) both raise. That last clause is a dated
-#       local observation, not a permanent property of the 0.x line: if a future release
-#       tolerates an IPv6 literal, the one-liner above shows it and task #52 closes this gap.
+#       0.x builds probed here (0.27.2, 0.28.1) both raise. Dated local observation, not a
+#       permanent property of the 0.x line: if a future release tolerates the bracketed
+#       form, `python -c "import httpx; httpx.Client()"` under that NO_PROXY shows it and
+#       the normalization becomes redundant (its guard tests will still pass).
+#     WHAT THE FAILURE LOOKED LIKE FROM THE API (still the contract, unchanged): rerank()
+#       wrapped the InvalidURL as AppException(ErrorCode.EMBEDDING_ERROR) = code 50007, and
+#       its single call site (app/services/vector_service.py:318-322) catches that and
+#       degrades to rerank_skipped_reason="failed" - so /api/search and /api/chat answered
+#       code 0 with reranked=false and vector-score ordering kept, with one logger.warning
+#       as the only trace. "Rerank is a bonus; a rerank blip must never fail the answer"
+#       (rationale at app/services/vector_service.py:301-316). That is why this gap survived
+#       24 green tests: 16 replaced reranker.rerank wholesale, 6 stubbed reranker.httpx.post
+#       so no Client was ever constructed, 2 never entered the path; Starlette's TestClient
+#       carries its own transport and does not read env proxies either.
+#     HOW THE GUARD DIFFERS: the new tests stub only `HTTPTransport.handle_request` (the
+#       actual network I/O), leaving Client and transport construction real. Four mutations
+#       were verified red on exactly the intended tests: no-op transform, missing
+#       import-time call, strip-all-brackets, and "tidy the env anyway".
 httpx==0.28.1
 
 # agent / state machine (Phase 8)

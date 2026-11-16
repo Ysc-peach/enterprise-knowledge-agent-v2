@@ -18,7 +18,9 @@
     与我们「HTTP 恒 200、真实码在 body」的约定相反 → 必须显式判 status_code
 """
 
+import ipaddress
 import logging
+import os
 
 import httpx
 
@@ -27,6 +29,62 @@ from app.core.exceptions import AppException
 from app.core.response import ErrorCode
 
 logger = logging.getLogger(__name__)
+
+
+def _unbracket_ipv6_no_proxy(value: str) -> str:
+    """把 `NO_PROXY` 里**整项就是带方括号 IPv6** 的条目去掉方括号，其余原样。
+
+    为什么去括号是等价的、而不是"改配置"：httpx 的 `get_environment_proxies()`
+    对 IPv6 期望的就是不带括号的形式（它自己再补回 `all://[<addr>]` 挂载）。
+    带括号时 `is_ipv6_hostname("[::1]")` 为假，落到通配分支拼出 `all://*[::1]`，
+    URL 解析器把 `::1]` 当端口 → `InvalidURL: Invalid port: ':1]'`。
+    所以 `[::1]` 与 `::1` 指的是同一个 bypass 主机，只有后者 httpx 认。
+
+    ⚠️ 只动"整项"：`[::1]:8080` 去括号会变成 `::1:8080` —— 那是**另一个合法 IPv6**，
+    等于静默改掉别人的网络路径。httpx 的 no_proxy 解析本来就不支持端口，这种项留着不动。
+    """
+    items = []
+    for item in value.split(","):
+        stripped = item.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            try:
+                ipaddress.IPv6Address(stripped[1:-1])
+            except ValueError:
+                items.append(item)      # 不是 IPv6（例如 `[localhost]`），不许碰
+                continue
+            items.append(item.replace("[", "", 1).replace("]", "", 1))
+        else:
+            items.append(item)
+    return ",".join(items)
+
+
+def _normalize_proxy_env() -> None:
+    """进程启动时把 `NO_PROXY` 规范化一次；没什么可修就一个字节都不写。
+
+    为什么在**导入时**做：故障发生在 `httpx.Client()` 构造期间（env → 代理挂载表），
+    在任何网络 I/O 之前，而 `httpx.post` 每次调用都新建 Client —— 等到调用时再修
+    就得多一条"记得先调"的约定。env 是进程启动时继承的，导入时改一次就够。
+
+    为什么改 env 而不是 `trust_env=False`：后者会把 HTTP(S)_PROXY 一起丢掉，
+    需要走代理才能出网的环境（公司内网）直接连不上上游 —— 那是拿一个故障换另一个。
+    本模块是仓库里唯一用原生 httpx 的地方（embedding/llm 走 openai SDK 的 httpx2，
+    已在 requirements.txt 里钉到修好解析的版本），所以规范化只挂在这里。
+    """
+    for var in ("NO_PROXY", "no_proxy"):
+        raw = os.environ.get(var)
+        if raw is None:
+            continue
+        fixed = _unbracket_ipv6_no_proxy(raw)
+        if fixed != raw:
+            os.environ[var] = fixed
+            # 只报变量名：NO_PROXY 的值是内网主机清单，进日志等于换个地方泄露拓扑
+            logger.warning(
+                "%s 里带方括号的 IPv6 已去括号（httpx 只认不带括号的形式，"
+                "否则重排客户端建不起来）", var,
+            )
+
+
+_normalize_proxy_env()
 
 
 def _endpoint() -> str:
