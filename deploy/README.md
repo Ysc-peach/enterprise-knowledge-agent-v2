@@ -34,13 +34,21 @@ Milvus 从 19530 让到 19531，MinIO 保持 9000/9001 但改绑 `127.0.0.1` 且
 这台机器上另有 `hospital-demo-ai` 那一栈在听 `19530`。两个栈抢同一个宿主端口时，后起来的
 那个只会绑定失败，而端口写死时唯一的修法是去关别人的进程 —— 所以本项目让到 **19531**，
 并做成可覆盖的（`deploy/docker-compose.yml` 里那条是
-`"127.0.0.1:${MILVUS_HOST_PORT:-19531}:19530"`）。避让时**只改这一个变量**，两个 compose
-文件都读它：
+`"127.0.0.1:${MILVUS_HOST_PORT:-19531}:19530"`）。**compose 那一侧**避让时只改这一个变量，
+两个 compose 文件都读它：
 
 ```bash
 MILVUS_HOST_PORT=19532 docker compose -f deploy/docker-compose.yml up -d
 MILVUS_HOST_PORT=19532 docker compose --env-file .env -f deploy/docker-compose.app.yml up -d --build
 ```
+
+⚠️ **宿主直跑那条路径要另外跟上**：上面两条命令里的 shell 变量只影响 compose 插值，
+不会改 `.env` 文件，而 `.env: MILVUS_PORT` 管的正是"在宿主机上起应用 / 跑
+`evaluation.report --mysql`"。只改 `MILVUS_HOST_PORT` 的话，那条路径仍连 19531 ——
+避让之后那个端口上可能已经没有本项目的库，或者躺着别人的。所以完整的避让是**两行同值**：
+把 `.env` 的 `MILVUS_HOST_PORT` 与 `MILVUS_PORT` 一起改成新端口（compose 与宿主直跑就都跟着走），
+或者临时用上面的命令覆盖 compose 那一侧、同时手工把 `.env: MILVUS_PORT` 改成同一个值。
+模板里这三处一致由 `test_env_template_agrees_with_compose_on_both_milvus_ports` 守着。
 
 **绑 127.0.0.1 不是风格问题**：上游那份写的是裸 `"19530:19530"`，Docker 把它绑到 `0.0.0.0`，
 而 standalone 默认不开鉴权 —— 内网里任何一台机器都能直连它读走全部向量。贵的那笔是这条路径

@@ -31,6 +31,7 @@ Task 14 的重合率是**软指标**（spec §7 第 3 条：不判红绿），�
 比没有指标更坏，因为它看起来像一个结论。
 """
 
+import itertools
 import json
 
 import pytest
@@ -382,6 +383,50 @@ def test_hard_group_distractors_are_all_current_documents():
         if c.get("distractor_doc") and f"{c['distractor_doc']}.md" in MFG.non_current_docs
     ]
     assert not illegal, f"这些用例拿废止文档当干扰项，hard 名额被白占：{illegal}"
+
+
+# 跨文档公共段（仅 manufacturing）。设计意图是"两份文档不共享一段可抄的正文"：
+# 共享段让干扰项与答案句长得一样，recall 的差别就不再来自检索而来自排版。
+# 唯一刻意保留的一处是**同一张卡号**在两版里都出现（Q/ABC-JX-064 Rev.）——
+# 那不是正文，是文件编号，改不掉也不该改。
+SHARED_RUN = 12
+DELIBERATE_SHARED_PAIRS = {("cnc-turning-revB", "cnc-turning-revC")}
+
+
+def _shared_doc_pairs(s: dataset.Suite, min_run: int = SHARED_RUN) -> set[tuple[str, str]]:
+    """归一化后共享 >=min_run 字连续段的文档对。
+
+    用 12-gram 集合求交而不是逐对字符 DP：25 份文档两两 DP 是几十亿次比较，
+    而集合求交是线性的。归一化走 `dataset.normalize`（与抄句守卫同一套），
+    否则一个全角逗号就能把一段公共正文拆成两截、守卫当场失明。
+    """
+    grams: dict[str, set[str]] = {}
+    for path in s.corpus_files():
+        norm = dataset.normalize(path.read_text(encoding="utf-8"))
+        grams[path.stem] = {
+            norm[i:i + min_run] for i in range(len(norm) - min_run + 1)
+        }
+    return {
+        (a, b) for a, b in itertools.combinations(sorted(grams), 2)
+        if grams[a] & grams[b]
+    }
+
+
+def test_manufacturing_documents_share_no_prose_except_the_recorded_pair():
+    """🔴 公共段只许有**记录在案的那一对**，多一对少一对都红。
+
+    为什么是等号而不是"不超过一处"：这条不变量此前只活在一份报告 prose 里，
+    而 Task 10 追加注入探针句时就在两份文档里各写了一句"…没有书面变更，第 6 节仍按原…"
+    （归一化后 12 字），prose 没跟着改、也没有任何用例会红 —— 一句"只有一处刻意保留"
+    就这样变成了假话。判不了红绿的洁癖不是标准。
+
+    刻意不 gate policy：那套语料是制度汇编，"本办法自 2025 年…施行"这类样板句
+    在 220 对文档之间共享，是体裁而不是缺陷；拿同一把尺子量它只会得到一条恒红的守卫。
+    """
+    assert _shared_doc_pairs(MFG) == DELIBERATE_SHARED_PAIRS, (
+        "跨文档公共段与记录在案的那一对不一致：多出来的是新写的重复正文，"
+        "少掉的是有人改动了刻意保留的卡号 —— 两种都要改语料或改这份记录，不许静默"
+    )
 
 
 # ==================== 6. 重合率（Task 14：软指标，但它得有一个会红的断言） ====================

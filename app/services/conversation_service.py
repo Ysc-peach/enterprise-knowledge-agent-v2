@@ -659,6 +659,12 @@ def _touched_kb_ids(msg: Message) -> set[int]:
     返回**集合**而不是 bool：撤权判定（`_touched_revoked_kb`）问的是"有没有无权的"，
     摘要覆盖面（`Conversation.summary_kb_ids`）问的是"都有哪些" —— 同一份出处、两种问法。
     各写一遍必然漂移，症状就是"一条路径隐藏、另一条路径照喂"。
+
+    ⚠️ 对"判不了出处"的处置，这里与覆盖面那一列**方向刻意相反**：这里丢弃
+    （`ids.discard(None)`，fail-open），而 `summary_kb_ids IS NULL` 是一律不拼（fail-closed）。
+    不是不一致 —— 一条消息有三条独立线索，缺库 id 的那条引用之外还有别的线索能判；
+    一段存量摘要正文却**没有任何**出处线索，"查不到"与"没引用过"分不开，只能按不可证明处置。
+    写入侧总会给 sources 填库 id，所以这里的丢弃只影响手改过或极老的畸形行。
     """
     meta = msg.meta or {}
     faq_kb_id = meta.get("faq_kb_id")

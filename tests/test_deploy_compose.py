@@ -26,6 +26,7 @@ DOCKERFILE = ROOT / "deploy" / "Dockerfile"
 WEB_DOCKERFILE = ROOT / "deploy" / "Dockerfile.web"
 ENTRYPOINT = ROOT / "deploy" / "docker-entrypoint.sh"
 DOCKERIGNORE = ROOT / ".dockerignore"
+ENV_EXAMPLE = ROOT / ".env.example"
 
 
 def _compose() -> dict:
@@ -496,4 +497,39 @@ def test_app_and_milvus_stack_agree_on_the_default_milvus_port():
     )
     assert app_default == "19531", (
         f"默认端口不再是 19531。19530 让给了 hospital-demo-ai，改这里要连 README 一起改"
+    )
+
+
+def _env_example_value(key: str) -> str:
+    """从 `.env.example` 取一个键的值（注释行不算）。取不到就失败，不回落默认值。"""
+    for line in ENV_EXAMPLE.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith(f"{key}="):
+            return stripped.split("=", 1)[1].strip()
+    raise AssertionError(f".env.example 里没有 {key} —— 模板缺这一行，抄它的人就少一处配置")
+
+
+def test_env_template_agrees_with_compose_on_both_milvus_ports():
+    """🔴 模板里的两行端口必须与 compose 的默认值**三方一致**。
+
+    上面那条守卫比的是两个 compose 文件，这条把第三处纳进来：人抄走的模板。
+    `MILVUS_HOST_PORT` 只给 compose 插值用；`MILVUS_PORT` 管的是**宿主直跑**那条路径
+    （在宿主机上起应用、跑 `evaluation.report --mysql`）。避让时只改前者，后者就还指着
+    旧端口 —— 而旧端口上躺着另一个项目的 Milvus：表征不是连不上，是连上了一个健康的、
+    不属于本项目的库，健康检查与评测照样绿。
+
+    比的是解析出来的值，不是"三处都写了 19531"：成对改继续绿，单边改必红。
+    """
+    published = _published_for(_milvus_stack()["services"]["standalone"], "19530")
+    stack_default = _interpolation(_published_parts(published)[1])[1]
+    host_port = _env_example_value("MILVUS_HOST_PORT")
+    client_port = _env_example_value("MILVUS_PORT")
+
+    assert host_port == stack_default, (
+        f"模板的宿主发布端口（{host_port}）与向量库栈的默认值（{stack_default}）不一致："
+        "照模板抄的人会让 compose 发布在一个端口、而模板自己声明的是另一个"
+    )
+    assert client_port == host_port, (
+        f"模板的 MILVUS_PORT（{client_port}）与 MILVUS_HOST_PORT（{host_port}）不一致："
+        "宿主直跑应用 / 跑 evaluation.report --mysql 时会去连旧端口上**别人的** Milvus"
     )
