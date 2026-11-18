@@ -172,6 +172,8 @@ def suite(name: str) -> Suite: ...     # 名字不认识 → 报错并列出可�
 
 > **Task 18 回填（2026-11-12，SQLite + 关键词路）**：上表 `待测` 那一列的 Tier 1a 已经落地——manufacturing `recall@5 1.0000 / MRR 0.6382 / 泄漏 0`；四臂那一行与"重排收益"两行**两套都是 `未测`**（`baseline.json` 的 `tier1b` 两套均为 `null`，理由见 `evaluation/README.md`）；三行难度对照 policy 侧渲染成 `不适用（该套件无干扰标注）` 而不是 0。数字的唯一权威落点是 `evaluation/README.md` 的状态表与跨套件表说明，本表只留形状，避免两处各写一份、改一处漂一处。
 
+> **Task 17 回填（2026-11-16，真 MySQL + 真 Milvus）**：上一条里"两套都是 `未测`"的四臂与重排收益**现已落地**——`baseline.json` 两套的 `tier1b` 都已回填，退步门禁生效；manufacturing 主臂 `recall@1 0.6795 / MRR 0.8024 / recall@5 0.9872 / 泄漏 0`，重排收益 **+0.2692**（policy 是 −0.0131，两套反号）。硬门禁也做了实捕：变异生产者侧的 `mark_superseded`/`mark_retired`，manufacturing 泄漏 88/71、exit 1。数字与口径仍以 `evaluation/README.md` 为唯一权威，本表只留形状。
+
 ## 5. 第二套语料规格
 
 ### 5.1 形态与文档清单（18–22 份 → 实测 25 份，见 §5.4）
