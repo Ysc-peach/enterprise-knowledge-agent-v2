@@ -762,10 +762,37 @@ def load_messages_for_display(
             "role": msg.role,
             "content": msg.content,
             "sources": msg.sources,
-            "meta": msg.meta,
+            # 回显前把"检索范围"收窄到当前有权库：消息没被整条隐藏（范围不是引用，
+            # 见 `_touched_kb_ids`），但前端会显示"检索范围：X、Y"——已撤的库不能
+            # 借这个字段漏出去。只改返回的这份 dict，**绝不改 msg.meta**（改了会被
+            # flush 写回库，永久毁掉"当时搜过哪些库"的原始证据）。
+            "meta": _scrub_display_scope(meta, allowed),
             "created_at": msg.created_at,
         })
     return out, has_more
+
+
+def _scrub_display_scope(meta: dict, allowed: list[int] | None) -> dict:
+    """把回显用 meta 里的 `searched_kb_ids` 收窄到当前可访问库。
+
+    🔴 与 `_touched_revoked_kb` 的判据**刻意不同**：那里绝不能拿 searched_kb_ids
+    连坐整条消息（范围 ≠ 引用，"搜了两个库只命中一个"是常态）；这里只把它当
+    **展示信息**过滤 —— 用户看到的范围不该包含已经无权访问的库。
+
+    · `allowed is None`（管理员不受限）→ 原样返回，一个不少；
+    · `searched_kb_ids is None`（当时的"全部库"）→ 保持 None，不写成 []；
+    · 其余字段（answer_mode / usage / hit …）一律不动；
+    · 返回**浅拷贝**，不改传入的 dict（它可能是 ORM 对象的 meta，改了会被写回库）。
+    """
+    scope = meta.get("searched_kb_ids")
+    if allowed is None or not isinstance(scope, list):
+        return meta
+    allowed_set = set(allowed)
+    if all(kb_id in allowed_set for kb_id in scope):
+        return meta   # 没有要收窄的，省一次拷贝
+    scrubbed = dict(meta)
+    scrubbed["searched_kb_ids"] = [kb_id for kb_id in scope if kb_id in allowed_set]
+    return scrubbed
 
 
 def delete_conversation(db: Session, user: User, conversation_id: int) -> None:
