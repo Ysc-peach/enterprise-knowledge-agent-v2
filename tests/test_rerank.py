@@ -569,3 +569,60 @@ def test_a_clean_env_is_left_byte_identical(monkeypatch):
     before = dict(os.environ)
     reranker._normalize_proxy_env()
     assert dict(os.environ) == before
+
+
+# ==================== 脏数据不许击穿降级 ====================
+# 会红的生产改动：把 int(index)/float(score) 留在 try 之外 —— 上游返回非数值时
+# ValueError 穿透 vector_service 只 catch AppException 的降级层，整个问答变 500，
+# 与"重排失败必须降级"的承诺直接矛盾。修法沿用本文件既有口径：脏项跳过、全脏返空。
+
+
+def _dirty_resp(results):
+    class _Resp:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"results": results}
+
+    return _Resp()
+
+
+def test_reranker_skips_non_numeric_index(monkeypatch):
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setattr(reranker.httpx, "post", lambda *a, **kw: _dirty_resp(
+        [{"index": "abc", "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.8}]))
+    assert reranker.rerank("q", ["d0", "d1"], top_n=2) == [(0, 0.8)]
+
+
+def test_reranker_skips_non_numeric_score(monkeypatch):
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setattr(reranker.httpx, "post", lambda *a, **kw: _dirty_resp(
+        [{"index": 0, "relevance_score": "high"}, {"index": 1, "relevance_score": 0.5}]))
+    assert reranker.rerank("q", ["d0", "d1"], top_n=2) == [(1, 0.5)]
+
+
+def test_reranker_skips_non_finite_score(monkeypatch):
+    """NaN/inf 解析得动但进 SSE meta 就是非法 JSON —— 同样算脏项。"""
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setattr(reranker.httpx, "post", lambda *a, **kw: _dirty_resp(
+        [{"index": 0, "relevance_score": float("nan")},
+         {"index": 1, "relevance_score": float("inf")},
+         {"index": 2, "relevance_score": 0.4}]))
+    assert reranker.rerank("q", ["d0", "d1", "d2"], top_n=3) == [(2, 0.4)]
+
+
+def test_reranker_skips_fractional_index(monkeypatch):
+    """1.5 会被 int() 静默截成 1 —— 分数按到别的文档上，和越界同罪。"""
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setattr(reranker.httpx, "post", lambda *a, **kw: _dirty_resp(
+        [{"index": 1.5, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.8}]))
+    assert reranker.rerank("q", ["d0", "d1"], top_n=2) == [(0, 0.8)]
+
+
+def test_reranker_all_dirty_returns_empty(monkeypatch):
+    """全脏返空 → search 的"未返回结果也降级"接住，问答不失败。"""
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setattr(reranker.httpx, "post", lambda *a, **kw: _dirty_resp(
+        [{"index": "x", "relevance_score": "y"}]))
+    assert reranker.rerank("q", ["d0"], top_n=1) == []
