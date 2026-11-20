@@ -49,6 +49,20 @@ class KnowledgeBaseOut(BaseModel):
     my_permission: str | None = None
 
 
+class MemberCandidateOut(BaseModel):
+    """授权选人用的最窄用户结构：只有 id + 用户名。
+
+    刻意**不复用** `UserBrief`（它带 is_active / role）或 `UserDetail`（带 email）：
+    库级 admin 要给某人授权时只需要知道"这个用户名对应哪个 id"，多一个字段都是
+    多余的信息面。选人端点与用户管理页是两个场景，窄结构各留一份是有意的。
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    username: str
+
+
 class MemberAdd(BaseModel):
     user_id: int = Field(description="要授权的用户 id")
     permission: Permission = "read"

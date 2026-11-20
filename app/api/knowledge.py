@@ -17,7 +17,7 @@
 
 import logging
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, rate_limit, require_admin
@@ -30,9 +30,10 @@ from app.schemas.knowledge import (
     KnowledgeBaseOut,
     KnowledgeBaseUpdate,
     MemberAdd,
+    MemberCandidateOut,
 )
 from app.schemas.search import VectorizeResult
-from app.services import knowledge_service, vector_service
+from app.services import knowledge_service, user_service, vector_service
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,31 @@ def delete_knowledge(
 ):
     knowledge_service.delete_kb(db, kb_id, admin)
     return success(None, "删除成功")
+
+
+@router.get("/{kb_id}/member-candidates", summary="授权选人：按用户名找候选（需对该库 admin）")
+def member_candidates(
+    kb_id: int,
+    keyword: str = Query(..., min_length=1, max_length=64, description="按用户名/邮箱模糊查"),
+    limit: int = Query(default=20, ge=1, le=50),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """给"添加成员"下拉框用的窄端点 —— **库级 admin** 按名字找 user_id。
+
+    为什么不放开 `/api/users`：那条是 require_admin（系统管理员），
+    而库级 admin 管成员时同样需要"按名字找人"。这里用**同一套权限**作为闸门
+    （`ensure_kb_permission(PERM_ADMIN)`），因此管理员能搜的库 admin 也能搜，
+    无关的库照样 404。
+
+    `keyword` 必填：不提供"列出全站用户"的入口 —— 授权场景永远是按名字找具体的人，
+    全量清单没有用处，只是把用户名录摊给更多人。
+    返回 `MemberCandidateOut`（**只有 id + username**）—— 比 `/api/users` 的
+    `UserBrief`（还带 is_active / role）更窄：授权选人只需要"用户名→id"这一件事。
+    """
+    knowledge_service.ensure_kb_permission(db, current_user, kb_id, "admin")
+    users = user_service.list_users(db, keyword=keyword, limit=limit)
+    return success([MemberCandidateOut.model_validate(u).model_dump(mode="json") for u in users])
 
 
 @router.get("/{kb_id}/members", summary="成员列表")
