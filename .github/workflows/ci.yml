@@ -18,9 +18,16 @@ jobs:
   backend:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # 版本核实于 2026-11-21（各仓库 releases/latest 的 tag）：
+      #   actions/checkout      v7.0.1
+      #   actions/setup-python  v7.1.0
+      #   actions/setup-node    v7.1.0
+      # 原先用的 v4/v5 跑在 Node 20 上，而 Node 20 已 EOL，Actions 会打印弃用警告并
+      # 强制切到 Node 24。写主版本号（@v7）而不是精确到补丁号：这是 action 的通行做法，
+      # 补丁级修复应当自动吃到。
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -40,9 +47,9 @@ jobs:
   web:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "20"
 
