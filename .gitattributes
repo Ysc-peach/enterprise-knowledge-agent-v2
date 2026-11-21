@@ -1,0 +1,12 @@
+# 行尾符护栏：下面这些文件在 Linux 上被直接执行 / 解析，CRLF 会让它们当场失败
+#   .sh        → bash: $'\r': command not found（scripts/verify.sh 是 CI 的唯一入口）
+#   .yml/.yaml → workflow / compose 解析异常
+#
+# 为什么需要写在这里：开发机是 Windows，当前靠本机的 core.autocrlf=input 挡着。
+# 但那是**这台机器**的配置，不是**这个仓库**的约定 —— 换一台机器、换一个同事，
+# autocrlf=true 就会把 CRLF 提交进来，症状出现在 CI 上而不是他的本机上。
+#
+# 其余文件不在这里一刀切（.py 能容忍 CRLF，硬转会产生无意义的整文件 diff）。
+*.sh    text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf

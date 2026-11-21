@@ -1,4 +1,5 @@
-# ⚠️ 这份配置面向 GitHub Actions。**仓库目前托管在 Gitee，不镜像到 GitHub 它就不会执行** ——
+# ⚠️ 仓库已从 Gitee 迁到 GitHub（origin 指向 GitHub，gitee 保留为备用远端），
+# 所以这份配置从 2026-11-21 起是真的会执行的 —— 此前它躺在仓库里从未生效过。
 # 写它不是为了有个绿徽章，是因为 `scripts/verify.sh` 这个入口本身就有价值（人和机器跑同一份），
 # 而 Gitee 的流水线（Gitee Go）是企业版功能。移植到别的 CI 只需要换掉外面这层壳。
 #
@@ -10,6 +11,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # 手动触发：刚打开 Actions、刚修完仓库设置时，不用等下一次 push 就能验证流水线本身通不通。
+  workflow_dispatch:
 
 jobs:
   backend:
