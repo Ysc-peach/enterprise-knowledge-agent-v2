@@ -487,6 +487,12 @@ def _stub_the_wire(monkeypatch, box: dict) -> None:
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
     monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    # base URL 必须显式钉死，不能让用例去读机器上的 .env。
+    # 漏了它，`_endpoint()` 就拼出相对路径 "/rerank"，而 httpx 在取 cookie 时会把
+    # 这个 URL 递给 urllib.request，urllib 不认相对 URL，于是抛
+    # `ValueError: unknown url type: '/rerank'` —— 报错点离真正的原因隔了整整
+    # 一个库，2026-11-21 的第一次 CI 就是栽在这里（本地有 .env 所以一直绿）。
+    monkeypatch.setattr(settings, "EMBEDDING_BASE_URL", "https://rerank.test/v1")
     # 代理变量只留 NO_PROXY：有没有 HTTP(S)_PROXY 会决定挂载哪张传输表，
     # 让它随机器漂会让这两条用例时红时绿。
     for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
