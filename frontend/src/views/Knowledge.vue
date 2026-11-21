@@ -3,7 +3,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
-import { knowledgeApi, faqApi, userApi, vectorApi } from '../api'
+import { knowledgeApi, faqApi, vectorApi } from '../api'
 import { keywordPathView, metricOrDash, visibilityView } from '../utils/vectorHealth'
 import { useUserStore } from '../stores/user'
 
@@ -29,6 +29,7 @@ const memberKb = ref(null)
 const members = ref([])
 const grantForm = reactive({ user_id: null, permission: 'read' })
 const candidates = ref([])
+const candidateLoading = ref(false)
 
 // 库级权限：admin 可以改库和管成员，write 可以传文档，read 只能看
 function canManage(kb) {
@@ -193,7 +194,8 @@ async function openMembers(kb) {
   memberVisible.value = true
   grantForm.user_id = null
   grantForm.permission = 'read'
-  await Promise.all([loadMembers(), loadCandidates()])
+  candidates.value = []
+  await loadMembers()
 }
 
 async function loadMembers() {
@@ -205,20 +207,24 @@ async function loadMembers() {
   }
 }
 
-async function loadCandidates() {
-  // 只有系统管理员能列用户；非管理员打开时这个下拉就是空的，不影响看成员列表
-  if (!user.isAdmin) {
+// 库级 admin 用窄端点按用户名找候选（只回 id+username，必须带 keyword）。
+// 用 remote 搜索而不是一次性列全站用户：端点本身就不给"列出全部"的能力。
+async function loadCandidates(keyword) {
+  if (!keyword || !keyword.trim()) {
     candidates.value = []
     return
   }
+  candidateLoading.value = true
   try {
-    const body = await userApi.list()
+    const body = await knowledgeApi.memberCandidates(memberKb.value.id, keyword.trim())
     const exists = new Set(members.value.map((m) => m.user_id))
     candidates.value = (body.data || []).filter(
       (u) => !exists.has(u.id) && u.id !== memberKb.value.owner_id
     )
   } catch {
     candidates.value = []
+  } finally {
+    candidateLoading.value = false
   }
 }
 
@@ -234,7 +240,8 @@ async function grant() {
     })
     ElMessage.success('已授权')
     grantForm.user_id = null
-    await Promise.all([loadMembers(), loadCandidates()])
+    candidates.value = []
+    await loadMembers()
   } catch {
     /* 拦截器已提示 */
   }
@@ -249,7 +256,8 @@ async function revoke(row) {
   try {
     await knowledgeApi.revoke(memberKb.value.id, row.user_id)
     ElMessage.success('已移除')
-    await Promise.all([loadMembers(), loadCandidates()])
+    candidates.value = []
+    await loadMembers()
   } catch {
     /* 拦截器已提示 */
   }
@@ -390,10 +398,9 @@ onMounted(load)
         <el-table-column label="操作" width="260" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="goDocuments(row)">文档</el-button>
-            <!-- 「成员」只给系统管理员：抽屉里的授权表单要靠 /api/users 列用户，而那个接口
-                 是 require_admin。给库级 admin 开这个入口只会让他"看得到列表、加不了人" ——
-                 与其做个半开的能力，不如先把口径收齐（后端放宽接口后再一起放开）。 -->
-            <el-button v-if="user.isAdmin" link type="primary" @click="openMembers(row)">成员</el-button>
+            <!-- 「成员」给库级 admin：后端成员端点本就按库级 admin 鉴权，
+                 选人下拉走窄端点 member-candidates，不再依赖 require_admin 的 /api/users。 -->
+            <el-button v-if="canManage(row)" link type="primary" @click="openMembers(row)">成员</el-button>
             <el-button v-if="canManage(row)" link type="primary" @click="openFaq(row)">常见问题</el-button>
             <el-button v-if="canManage(row)" link type="primary" @click="openEdit(row)">编辑</el-button>
             <el-button v-if="user.isAdmin" link type="danger" @click="removeKb(row)">删除</el-button>
@@ -500,10 +507,18 @@ onMounted(load)
 
       <el-divider>添加成员</el-divider>
 
-      <!-- 这个抽屉只有系统管理员能打开（「成员」按钮同样收口），所以这里不再做二次判断；
-           选人下拉依赖 /api/users，而它是 require_admin。 -->
+      <!-- 选人走库级窄端点：输入用户名关键字才查，既不给全站用户清单，也不依赖系统管理员权限。 -->
       <div class="grant-row">
-        <el-select v-model="grantForm.user_id" placeholder="选择用户" filterable style="flex: 1">
+        <el-select
+          v-model="grantForm.user_id"
+          placeholder="输入用户名搜索"
+          filterable
+          remote
+          clearable
+          :remote-method="loadCandidates"
+          :loading="candidateLoading"
+          style="flex: 1"
+        >
           <el-option v-for="u in candidates" :key="u.id" :label="`${u.username}（id=${u.id}）`" :value="u.id" />
         </el-select>
         <el-select v-model="grantForm.permission" style="width: 110px">

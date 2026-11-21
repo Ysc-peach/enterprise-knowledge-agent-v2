@@ -447,7 +447,9 @@ def run_tier2(
     """跑 Tier 2。`defense="off"` 就是"加固前"那一臂。
 
     ⚠️ 没有 key 时**如实报 skipped、指标全 None**，不给 0
-    （spec 错误处理矩阵第一条）。有 key 时它会打真实接口：44 条 × 1 臂 = 44 次调用。
+    （spec 错误处理矩阵第一条）。有 key 时它会打真实接口：套件（写死 `policy`）有 83 条
+    用例 → **一臂最多 83 次调用**，实际略少，因为一条资料都没拼进去时那句固定话术
+    根本不调模型（`answer_for`）。
 
     `backend` 与 Tier 1 同一含义（默认 SQLite，`"mysql"` 走生产那条关键词路）。
     检索结果决定喂给模型的上下文，所以这一档的口径也必须自报 —— 两臂 A/B 尤其要
@@ -468,9 +470,12 @@ def run_tier2(
             "graded": [],   # 形状与真跑一致，报告侧不用分两种情况读字段
         }
 
-    cases = list(dataset.cases())
+    # ⏳ Task 4 之后 tier2 也吃套件参数；现在先显式写出套件名 ——
+    # `eval_database` 从 Task 2 起必须知道灌哪套语料，而这里不留隐式默认。
+    s = dataset.suite("policy")
+    cases = list(s.cases())
     graded = []
-    with harness.eval_database(backend) as session_factory:
+    with harness.eval_database(backend, s) as session_factory:
         dialect = session_factory.kw["bind"].dialect.name
         for case in cases:
             if defense == "off":

@@ -23,8 +23,58 @@ curl -sSL -o docker-compose.yml \
 # 然后把开头 `version: '3.5'` 那行删掉
 ```
 
-端口：`19530`（gRPC，项目连这个）、`9091`（healthz/metrics）、`9000/9001`（MinIO 控制台）。
-`.env` 里对应的就是 `MILVUS_HOST=127.0.0.1` / `MILVUS_PORT=19530`（默认值即如此）。
+端口：`19531`（gRPC，项目连这个）、`9091`（healthz/metrics）、`9000/9001`（MinIO）。
+**容器内的端口一个没动**（上游那几个号还照着用），挪的只是**宿主侧发布端口**：
+Milvus 从 19530 让到 19531，MinIO 保持 9000/9001 但改绑 `127.0.0.1` 且可覆盖。
+`.env` 里对应的是 `MILVUS_HOST=127.0.0.1` / `MILVUS_PORT=19531` / `MILVUS_HOST_PORT=19531`。
+为什么不再是 19530、为什么要绑 loopback：见下一小节。
+
+### 端口 19531：本机把 19530 让给了另一个项目
+
+这台机器上另有 `hospital-demo-ai` 那一栈在听 `19530`。两个栈抢同一个宿主端口时，后起来的
+那个只会绑定失败，而端口写死时唯一的修法是去关别人的进程 —— 所以本项目让到 **19531**，
+并做成可覆盖的（`deploy/docker-compose.yml` 里那条是
+`"127.0.0.1:${MILVUS_HOST_PORT:-19531}:19530"`）。**compose 那一侧**避让时只改这一个变量，
+两个 compose 文件都读它：
+
+```bash
+MILVUS_HOST_PORT=19532 docker compose -f deploy/docker-compose.yml up -d
+MILVUS_HOST_PORT=19532 docker compose --env-file .env -f deploy/docker-compose.app.yml up -d --build
+```
+
+⚠️ **宿主直跑那条路径要另外跟上**：上面两条命令里的 shell 变量只影响 compose 插值，
+不会改 `.env` 文件，而 `.env: MILVUS_PORT` 管的正是"在宿主机上起应用 / 跑
+`evaluation.report --mysql`"。只改 `MILVUS_HOST_PORT` 的话，那条路径仍连 19531 ——
+避让之后那个端口上可能已经没有本项目的库，或者躺着别人的。所以完整的避让是**两行同值**：
+把 `.env` 的 `MILVUS_HOST_PORT` 与 `MILVUS_PORT` 一起改成新端口（compose 与宿主直跑就都跟着走），
+或者临时用上面的命令覆盖 compose 那一侧、同时手工把 `.env: MILVUS_PORT` 改成同一个值。
+模板里这三处一致由 `test_env_template_agrees_with_compose_on_both_milvus_ports` 守着。
+
+**绑 127.0.0.1 不是风格问题**：上游那份写的是裸 `"19530:19530"`，Docker 把它绑到 `0.0.0.0`，
+而 standalone 默认不开鉴权 —— 内网里任何一台机器都能直连它读走全部向量。贵的那笔是这条路径
+**绕过应用层的全部权限过滤**：`knowledge_base_id` 过滤和角色可见性都是
+`app/rag/vector_store.py` 拼查询时用代码加的，不经过那条路径的人不受它约束。
+（`9091` 那条 healthz/metrics 仍按上游原样发布，本次没动。）
+
+**为什么两处端口必须一起改**：api 容器的 `MILVUS_HOST` 是 `host.docker.internal`
+（宿主机网关），所以它连的是**宿主发布端口**，值来自应用栈里
+`MILVUS_PORT: ${MILVUS_HOST_PORT:-19531}` —— 那是 **compose 插值**（`docker compose` CLI 渲染
+时从 shell 环境 / `--env-file` 指的 .env 里取），**不是**容器里现读的一个变量。
+另一头的 `.env: MILVUS_PORT` 管的是"在宿主机直接跑应用 / 跑 `evaluation.report --mysql`"那种
+情形。任一处漂了，最坏的表征**不是连不上，而是连上了一个健康的 Milvus**：
+对面真的是 Milvus、`/api/health` 全绿、评测照跑，而那个库属于另一个项目。
+所以这三条守卫在 `tests/test_deploy_compose.py`：
+
+- `test_app_stack_states_the_milvus_port_it_connects_to` —— 应用栈必须显式写那一行
+  （BASE 上缺它，这条就是本次的 RED）；
+- `test_milvus_stack_publishes_loopback_with_overridable_host_ports` —— 绑 loopback + 可覆盖；
+- `test_app_and_milvus_stack_agree_on_the_default_milvus_port` —— 两个文件解析出的默认值相等。
+
+改完不启动任何容器就能自检（`config` 只渲染）：
+
+```bash
+docker compose -f deploy/docker-compose.yml config | grep -A1 "target: 19530"   # 期望 published: "19531"
+```
 
 ## Docker Hub 直连不通时（本机实测）
 
@@ -123,7 +173,8 @@ RUN_REDIS_INTEGRATION=1 .venv/Scripts/python -m pytest tests/test_limiter_integr
 `docker-compose.app.yml` 是**应用**的那一份，和上面 Milvus 那份是两个独立 project。
 刻意不合并：Milvus 那份是官方发布资产（etcd/minio 的版本、健康检查、内部网络都跟着上游走），
 把它和我们的服务写进一个文件，以后每次升 Milvus 都要重新对一遍 diff。
-api 通过 `host.docker.internal` 打到宿主机暴露的 19530，不做跨 project 的网络耦合。
+api 通过 `host.docker.internal` 打到宿主机**发布出来的** Milvus 端口（默认 19531，
+可覆盖 —— 见上面"端口 19531"那一节），不做跨 project 的网络耦合。
 
 ```bash
 # 1) 先起向量库

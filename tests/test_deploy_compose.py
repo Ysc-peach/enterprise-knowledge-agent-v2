@@ -21,14 +21,79 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ROOT / "deploy" / "docker-compose.app.yml"
+MILVUS_COMPOSE = ROOT / "deploy" / "docker-compose.yml"
 DOCKERFILE = ROOT / "deploy" / "Dockerfile"
 WEB_DOCKERFILE = ROOT / "deploy" / "Dockerfile.web"
 ENTRYPOINT = ROOT / "deploy" / "docker-entrypoint.sh"
 DOCKERIGNORE = ROOT / ".dockerignore"
+ENV_EXAMPLE = ROOT / ".env.example"
 
 
 def _compose() -> dict:
     return yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+
+
+def _milvus_stack() -> dict:
+    return yaml.safe_load(MILVUS_COMPOSE.read_text(encoding="utf-8"))
+
+
+def _api_environment() -> dict:
+    env = _compose()["services"]["api"]["environment"]
+    assert isinstance(env, dict), f"api 的 environment 形状变了：{env!r}"
+    return env
+
+
+def _port_lines(service: dict) -> list[str]:
+    return [str(p) for p in service.get("ports", [])]
+
+
+def _published_for(service: dict, container_port: str) -> str:
+    """取映射到某个**容器内**端口的那一条发布行（容器内端口是上游定的，不会变）。"""
+    hits = [ln for ln in _port_lines(service) if ln.split(":")[-1] == container_port]
+    assert len(hits) == 1, f"容器端口 {container_port} 应该有且只有一条发布行，实际 {hits}"
+    return hits[0]
+
+
+def _published_parts(line: str) -> tuple[str, str, str]:
+    """把发布行切成 (绑定地址, 宿主端口表达式, 容器端口)。
+
+    **不能按 `:` 直接 split**：`${VAR:-默认}` 里也带冒号，一行会被切成 4 段，
+    "取第 2 段"拿到的就是半截变量名。这里按首/末冒号切，中间整段留给插值表达式。
+    """
+    host, _, rest = line.partition(":")
+    mapping, _, container = rest.rpartition(":")
+    return host, mapping, container
+
+
+def _interpolation(value: str) -> tuple[str, str]:
+    """从 `${VAR:-默认}` 里取出 (VAR, 默认)。
+
+    形状不对就直接失败，不做"尽量解析一下"：解析宽容的守卫在有人把
+    `${MILVUS_HOST_PORT:-19531}` 改成硬编码 `19531` 时会安静地绿灯。
+    """
+    import re
+
+    m = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*):-([^}]*)\}", value.strip())
+    assert m, f"不是 `${{VAR:-默认}}` 这个形状，看不出可覆盖变量和默认值：{value!r}"
+    return m.group(1), m.group(2)
+
+
+def _app_milvus_port() -> str:
+    """api 容器里**由 compose 钉死**的 MILVUS_PORT 值（缺失即失败 —— 那就是本次修的缺陷）。
+
+    缺这一行不等于"端口没值"：`env_file: ../.env` 会把 .env 里那句 MILVUS_PORT 灌进容器，
+    而 .env 原本是 19530（恰好在等于 `app/config.py` 的代码默认）。两个来源说的是同一个
+    **和本项目发布端口无关**的值，所以栈挪走之后应用不会跟着挪 —— 这才是缺陷本身。
+    """
+    env = _api_environment()
+    assert "MILVUS_PORT" in env, (
+        "应用栈没有显式设置 MILVUS_PORT。api 的 MILVUS_HOST 是 host.docker.internal"
+        "（宿主机网关），那么端口就必须是**本项目的宿主发布端口**；缺这一行时容器里的值"
+        "来自 env_file 的那份 .env（原本是 19530，也和 app/config.py 的代码默认一致）。"
+        "而本机 19530 是**另一个项目**（hospital-demo-ai）的 Milvus 在听："
+        "应用会连进别人的向量库，而 /api/health 照样绿，因为对面真的有 Milvus 在应答。"
+    )
+    return str(env["MILVUS_PORT"])
 
 
 def _api_healthcheck() -> str:
@@ -338,3 +403,133 @@ def test_published_host_ports_are_overridable():
     api_ports = services["api"]["ports"]
     assert any("${WEB_PORT:-8080}:80" in str(p) for p in web_ports), web_ports
     assert any("${API_PORT:-8000}:8000" in str(p) for p in api_ports), api_ports
+
+
+# ==================== 8. 两个 compose 文件之间的 Milvus 地址必须对得上 ====================
+
+# 2026-11-12 决定：本机 19530 让给 hospital-demo-ai 那一栈，我们的 Milvus 挪到 19531。
+# 只改 `docker-compose.yml` 的发布端口是不够的 —— 应用栈里 api 那侧的端口是**另一个文件
+# 里的另一个变量**，两边不一致时症状不是报错，而是"连上了一个健康的 Milvus"。
+
+
+def test_milvus_stack_publishes_loopback_with_overridable_host_ports():
+    """向量库栈的 Milvus / MinIO 必须 (a) 绑 127.0.0.1，(b) 宿主端口可覆盖。
+
+    (a) 是安全修复，不是风格问题：原本 `docker-compose.yml` 写的是裸 `"19530:19530"`，
+    Docker 把它绑到 **0.0.0.0**，于是内网里任何一台机器都能直连一个
+    **没有任何认证**的 Milvus（上游那份文件里就没有鉴权这回事）。
+    绕过的不是某个配错的密码，而是应用层的**全部**权限过滤 ——
+    `knowledge_base_id` / 角色可见性都在 `app/rag/vector_store.py` 里拼查询时代码加的，
+    直接从向量库读的人不受那条路径约束。所以这条断言比"端口对不对"更要紧。
+
+    (b) 是因为这台机器 19530 已经有主：写死端口时唯一的修法是去关别人的进程
+    （同第 7 节那条 8080/8000 的教训）。
+    """
+    services = _milvus_stack()["services"]
+
+    host, mapping, container = _published_parts(
+        _published_for(services["standalone"], "19530")
+    )
+    assert host == "127.0.0.1", (
+        f"Milvus 又绑到所有网卡了（绑定地址是 {host!r}），内网可直连一个无认证的向量库"
+    )
+    assert container == "19530", f"容器内端口被挪了，etcd/健康检查那份 diff 就废了：{container}"
+    variable, _default = _interpolation(mapping)
+    assert variable == "MILVUS_HOST_PORT", (
+        f"Milvus 的宿主端口没走 MILVUS_HOST_PORT，覆盖不了：{mapping!r}"
+    )
+
+    for name, container_port, variable_name in (
+        ("minio", "9000", "MINIO_API_PORT"),
+        ("minio", "9001", "MINIO_CONSOLE_PORT"),
+    ):
+        host, mapping, container = _published_parts(_published_for(services[name], container_port))
+        assert host == "127.0.0.1", (
+            f"{name}:{container_port} 绑到所有网卡了（{host!r}），"
+            "而 MinIO 用的还是 minioadmin/minioadmin"
+        )
+        assert _interpolation(mapping)[0] == variable_name, mapping
+
+
+def test_app_stack_states_the_milvus_port_it_connects_to():
+    """🔴 这条在 BASE 上是红的，而它就是本次修改存在的理由。
+
+    `MILVUS_HOST: host.docker.internal` 早就写好了，`MILVUS_PORT` 却没有：
+    这个服务的宿主是**宿主机网关**，那么端口就得跟着宿主机上真正发布出来的那个走，
+    而栈那边一旦挪到 19531，容器里没人告诉它 —— `env_file` 带进来的 .env 和
+    `app/config.py` 的代码默认都写着 19530，而本机 19530 上是另一个项目
+    （hospital-demo-ai）的 Milvus。于是本项目的应用往**别人的向量库**里读写，
+    `/api/health` 却全绿（对面真的有 Milvus 应答）。现状下没有任何东西能发现这件事，
+    所以先让这条断言红一次，再补那一行。
+    """
+    env = _api_environment()
+    assert env["MILVUS_HOST"] == "host.docker.internal", (
+        "api 打的是宿主机网关，不是容器网络里的 milvus —— 端口必须是**宿主发布端口**，"
+        "这条前提变了上面那条注释就过期了"
+    )
+    value = _app_milvus_port()
+    variable, default = _interpolation(value)
+    assert variable == "MILVUS_HOST_PORT", (
+        f"api 的 MILVUS_PORT 得和发布端口用同一个可覆盖变量，否则 MILVUS_HOST_PORT=… "
+        f"只移动了栈、没移动客户端：{value!r}"
+    )
+
+
+def test_app_and_milvus_stack_agree_on_the_default_milvus_port():
+    """两个文件必须说同一个默认端口 —— 这条是给"改了一个忘了另一个"准备的。
+
+    两行分属两个文件，改的时候没有任何工具会报错：
+    栈那边挪到 19532、应用这边留 19531，api 就去敲一个没人听的端口（那是最好的一种
+    结局）；真正危险的是**反过来**漂 —— 栈在 19531、应用还指 19530，而 19530 上
+    躺着 hospital 那套。那种情况下健康检查、评测、演示全都绿，数据却进了别人的库。
+
+    只比"两处都写了 19531"是不够的：那种断言在有人**成对地**把默认值改成 19532 时
+    也得跟着改，就变成了改测试而不是改配置。这里比的是**解析出来的两个默认值相等**，
+    所以成对改它继续绿、单边改它必红（见本次的两条变异验证）。
+    """
+    published = _published_for(_milvus_stack()["services"]["standalone"], "19530")
+    stack_default = _interpolation(_published_parts(published)[1])[1]
+    app_default = _interpolation(_app_milvus_port())[1]
+
+    assert app_default == stack_default, (
+        f"应用栈连的 Milvus 端口（{app_default}）和向量库栈发布的（{stack_default}）不一致："
+        "两边各自都能'健康'，而中间接上的可能不是本项目那个库"
+    )
+    assert app_default == "19531", (
+        f"默认端口不再是 19531。19530 让给了 hospital-demo-ai，改这里要连 README 一起改"
+    )
+
+
+def _env_example_value(key: str) -> str:
+    """从 `.env.example` 取一个键的值（注释行不算）。取不到就失败，不回落默认值。"""
+    for line in ENV_EXAMPLE.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith(f"{key}="):
+            return stripped.split("=", 1)[1].strip()
+    raise AssertionError(f".env.example 里没有 {key} —— 模板缺这一行，抄它的人就少一处配置")
+
+
+def test_env_template_agrees_with_compose_on_both_milvus_ports():
+    """🔴 模板里的两行端口必须与 compose 的默认值**三方一致**。
+
+    上面那条守卫比的是两个 compose 文件，这条把第三处纳进来：人抄走的模板。
+    `MILVUS_HOST_PORT` 只给 compose 插值用；`MILVUS_PORT` 管的是**宿主直跑**那条路径
+    （在宿主机上起应用、跑 `evaluation.report --mysql`）。避让时只改前者，后者就还指着
+    旧端口 —— 而旧端口上躺着另一个项目的 Milvus：表征不是连不上，是连上了一个健康的、
+    不属于本项目的库，健康检查与评测照样绿。
+
+    比的是解析出来的值，不是"三处都写了 19531"：成对改继续绿，单边改必红。
+    """
+    published = _published_for(_milvus_stack()["services"]["standalone"], "19530")
+    stack_default = _interpolation(_published_parts(published)[1])[1]
+    host_port = _env_example_value("MILVUS_HOST_PORT")
+    client_port = _env_example_value("MILVUS_PORT")
+
+    assert host_port == stack_default, (
+        f"模板的宿主发布端口（{host_port}）与向量库栈的默认值（{stack_default}）不一致："
+        "照模板抄的人会让 compose 发布在一个端口、而模板自己声明的是另一个"
+    )
+    assert client_port == host_port, (
+        f"模板的 MILVUS_PORT（{client_port}）与 MILVUS_HOST_PORT（{host_port}）不一致："
+        "宿主直跑应用 / 跑 evaluation.report --mysql 时会去连旧端口上**别人的** Milvus"
+    )

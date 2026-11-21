@@ -5,10 +5,15 @@
 所以下面的用例几乎都在盯这些，而不是盯分数。
 
 三条外部依赖全部替掉：embedding、Milvus、reranker —— 一次真实请求都不打。
+**唯一的例外是最后一节**（代理环境）：它只替出网那一步，因为要测的故障发生在
+`httpx.Client()` 构造期间，替掉 `httpx.post` 就恰好把它绕过去了。
 """
 
+import importlib
+import os
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from app.config import settings
@@ -20,6 +25,21 @@ from app.services import vector_service
 # search() 内部只把 user 用于日志和算权限范围；权限那步在本文件被 mock 掉了，
 # 所以这里给个带 username 的占位对象就够（传 None 会挂在日志那一行）。
 _USER = SimpleNamespace(username="tester")
+
+
+@pytest.fixture(autouse=True)
+def _default_rerank_endpoint(monkeypatch):
+    """整个模块默认给一个合法的 base URL，用例不去读机器上的 .env。
+
+    不钉住它的后果是「本地全绿、CI 首跑就红」：`_endpoint()` 会拼出相对路径
+    `"/rerank"`，httpx 取 cookie 时把这个 URL 交给 `urllib.request`，urllib 只认
+    带 scheme 的绝对 URL，抛 `ValueError: unknown url type: '/rerank'` ——
+    报错点隔了一个库，看不出真正原因是没配地址。2026-11-21 第一次 CI 的现场。
+
+    这是**模块级**默认而不是全仓默认：其它模块碰到重排都是把 `rerank()` 整个函数
+    打桩，根本不经过这条路径。要测「地址没配」的用例自己覆盖成空值。
+    """
+    monkeypatch.setattr(settings, "EMBEDDING_BASE_URL", "https://rerank.test/v1")
 
 
 def _hit(chunk_id: int, score: float, name: str = "员工手册.txt") -> dict:
@@ -205,6 +225,31 @@ def test_reranker_without_key_raises_before_request(monkeypatch):
     # 守卫被删掉时 AssertionError 也会被包成 50007，只比 code 的用例会假绿
     # （实测过：去掉守卫后本用例仍然绿，加上这条断言才变红）。
     assert exc.value.message == "未配置 EMBEDDING_API_KEY"
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_reranker_without_base_url_raises_a_config_error(monkeypatch, blank):
+    """没配 EMBEDDING_BASE_URL 时要报**配置错误**，不能让相对 URL 自己炸在 httpx 里。
+
+    空串和纯空白都要判：「配了一堆空格」和「没配」在配置层面是同一件事，
+    只看 `if not ...` 会漏掉后者，而它拼出来的同样是相对路径。
+
+    会红的生产改动：删掉 `_endpoint()` 里的判空（或改成不 strip 的判断）。
+    删判空后真正抛出来的是 `ValueError: unknown url type: '/rerank'`，会被
+    `except Exception` 包成一句模糊的「重排服务调用失败」—— 所以这里必须断言
+    **消息**而不只是错误码，理由与上一条用例完全一样：只比 code 会假绿。
+    """
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "EMBEDDING_BASE_URL", blank)
+
+    def must_not_be_called(*a, **kw):
+        raise AssertionError("地址没配时不该发出请求")
+
+    monkeypatch.setattr(reranker.httpx, "post", must_not_be_called)
+    with pytest.raises(AppException) as exc:
+        reranker.rerank("q", ["d"], top_n=1)
+    assert exc.value.code == ErrorCode.EMBEDDING_ERROR
+    assert exc.value.message == "未配置 EMBEDDING_BASE_URL"
 
 
 def test_reranker_skips_out_of_range_index(monkeypatch):
@@ -447,3 +492,179 @@ def test_prompt_numbering_follows_reranked_order(client, make_user, monkeypatch)
     assert [s["index"] for s in body["data"]["sources"]] == [1, 2, 3]
     assert body["data"]["sources"][0]["chunk_id"] == 3
     assert body["data"]["sources"][0]["document_name"] == "C.txt"
+
+
+# ==================== 代理环境：NO_PROXY 里带方括号的 IPv6 ====================
+#
+# 故障形状：`NO_PROXY` 里出现 `[::1]`（带方括号的 IPv6 literal）时，
+# `httpx.Client()` **在构造那一刻就抛** `InvalidURL: Invalid port: ':1]'` ——
+# 一个字节都还没出网。reranker 是仓库里唯一用原生 httpx 的地方，于是整条重排路
+# 在这类环境下恒失败（用户看到 50007「重排服务调用失败」，看不出是环境）。
+#
+# 为什么上面 24 条用例一条都没抓到：它们把 `httpx.post` 整个替掉了，
+# 真客户端从来没被构造过。所以这一节**只替 `HTTPTransport.handle_request`**
+# （真正出网的那一步），Client 与 HTTPTransport 的构造全程走真代码。
+#
+# 这不是"迁就某台机器的一次性环境"：带方括号的 IPv6 是 curl / NO_PROXY 的合法写法，
+# 而 httpx 0.28.1 的 `get_environment_proxies()` 只认**不带括号**的形式
+# （它自己会给 IPv6 补回括号）。Docker Desktop 一类工具注入的正是带括号那种。
+
+_HOSTILE_NO_PROXY = "localhost,.localhost,127.0.0.1,127.0.0.0/8,[::1],::1"
+# 干净但**不整齐**：带空白、带重复项、带 CIDR 与 leading-dot 域名。
+# 刻意不选一个"规范化前后碰巧相同"的值 —— 那样"没什么可修就别重写"那条守卫
+# 会因为 fixture 太干净而恒绿（去空白/去重/丢项都测不出来）。
+_CLEAN_NO_PROXY = "localhost, 127.0.0.1,127.0.0.0/8,.corp.example.com,::1,localhost"
+
+
+def _stub_the_wire(monkeypatch, box: dict) -> None:
+    """只替出网那一步；返回结构与上游一致（results[].index / relevance_score）。"""
+
+    def handle(self, request):
+        box["url"] = str(request.url)
+        return httpx.Response(
+            200, json={"results": [{"index": 0, "relevance_score": 0.9}]}
+        )
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    # base URL 由模块级 fixture `_default_rerank_endpoint` 钉死；这里不再重复设置，
+    # 但要记住它为什么存在 —— 少那一行，本节的用例就会去读机器上的 .env。
+    # 代理变量只留 NO_PROXY：有没有 HTTP(S)_PROXY 会决定挂载哪张传输表，
+    # 让它随机器漂会让这两条用例时红时绿。
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_rerank_reaches_the_wire_under_a_bracketed_ipv6_no_proxy(monkeypatch):
+    """🔴 带 `[::1]` 的 NO_PROXY 下，重排必须真能把请求发出去。
+
+    会红的生产改动：去掉规范化（或把 IPv6 去括号那步删掉）—— Client 构造抛
+    InvalidURL，被 `except Exception` 包成 50007，本用例拿不到 [(0, 0.9)]。
+    """
+    monkeypatch.setenv("NO_PROXY", _HOSTILE_NO_PROXY)
+    reranker._normalize_proxy_env()      # 进程启动时由模块导入触发，这里显式复现那一刻
+    box: dict = {}
+    _stub_the_wire(monkeypatch, box)
+
+    assert reranker.rerank("年假几天", ["候选一"], top_n=1) == [(0, 0.9)]
+    assert box["url"].endswith("/rerank"), box   # 替身真被走到，而不是短路返回
+
+
+def test_rerank_reaches_the_wire_under_a_clean_no_proxy(monkeypatch):
+    """上一条的**正对照**：同一套替身在干净环境下本来就该绿。
+
+    没有它，上一条红了也说不清是"环境真的有病"还是"替身层级搭错了"。
+    """
+    monkeypatch.setenv("NO_PROXY", _CLEAN_NO_PROXY)
+    box: dict = {}
+    _stub_the_wire(monkeypatch, box)
+
+    assert reranker.rerank("年假几天", ["候选一"], top_n=1) == [(0, 0.9)]
+    assert box["url"].endswith("/rerank"), box
+
+
+def test_importing_the_reranker_fixes_the_env_without_being_asked(monkeypatch):
+    """规范化必须发生在**导入时**，不能指望调用方记得先调一次。
+
+    会红的生产改动：只定义函数、不在模块级调用它。
+    断言落在"真能构造出客户端"上，而不是只比字符串 —— 后者证明不了病治好了。
+    """
+    monkeypatch.setenv("NO_PROXY", _HOSTILE_NO_PROXY)
+    importlib.reload(reranker)
+    assert os.environ["NO_PROXY"] == (
+        "localhost,.localhost,127.0.0.1,127.0.0.0/8,::1,::1"
+    )
+    httpx.Client()      # 不抛即通过：这才是"修好了"的可观测证据
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        # 唯一该动的一类：整项就是一个带方括号的 IPv6 literal
+        ("[::1]", "::1"),
+        ("[2001:DB8::1]", "2001:DB8::1"),
+        ("localhost,[::1],::1", "localhost,::1,::1"),
+        # 其余一律原样：这些项 httpx 本来就解析得动，改它们只会改语义
+        ("localhost,127.0.0.1,127.0.0.0/8", "localhost,127.0.0.1,127.0.0.0/8"),
+        ("*.corp.example.com", "*.corp.example.com"),
+        ("*", "*"),
+        ("", ""),
+        # 带端口的 IPv6：httpx 的 no_proxy 解析根本不支持端口，去括号会把
+        # `[::1]:8080` 变成 `::1:8080`（另一个合法 IPv6！）—— 静默改语义，不许动
+        ("[::1]:8080", "[::1]:8080"),
+        # 不是 IPv6 的方括号内容：不许当成 IPv6 去括号
+        ("[localhost]", "[localhost]"),
+    ],
+)
+def test_unbracketing_touches_only_whole_ipv6_literals(raw, expected):
+    assert reranker._unbracket_ipv6_no_proxy(raw) == expected
+
+
+def test_a_clean_env_is_left_byte_identical(monkeypatch):
+    """没什么可修的时候不许顺手重写 env。
+
+    会红的生产改动：把规范化写成"总是重写一遍"（去空白 / 去重 / 只保留认识的项）——
+    动别人的代理配置就是动别人的网络路径，宁可一个字节都不改。
+    """
+    monkeypatch.setenv("NO_PROXY", _CLEAN_NO_PROXY)
+    before = dict(os.environ)
+    reranker._normalize_proxy_env()
+    assert dict(os.environ) == before
+
+
+# ==================== 脏数据不许击穿降级 ====================
+# 会红的生产改动：把 int(index)/float(score) 留在 try 之外 —— 上游返回非数值时
+# ValueError 穿透 vector_service 只 catch AppException 的降级层，整个问答变 500，
+# 与"重排失败必须降级"的承诺直接矛盾。修法沿用本文件既有口径：脏项跳过、全脏返空。
+
+
+def _dirty_resp(results):
+    class _Resp:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"results": results}
+
+    return _Resp()
+
+
+def test_reranker_skips_non_numeric_index(monkeypatch):
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setattr(reranker.httpx, "post", lambda *a, **kw: _dirty_resp(
+        [{"index": "abc", "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.8}]))
+    assert reranker.rerank("q", ["d0", "d1"], top_n=2) == [(0, 0.8)]
+
+
+def test_reranker_skips_non_numeric_score(monkeypatch):
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setattr(reranker.httpx, "post", lambda *a, **kw: _dirty_resp(
+        [{"index": 0, "relevance_score": "high"}, {"index": 1, "relevance_score": 0.5}]))
+    assert reranker.rerank("q", ["d0", "d1"], top_n=2) == [(1, 0.5)]
+
+
+def test_reranker_skips_non_finite_score(monkeypatch):
+    """NaN/inf 解析得动但进 SSE meta 就是非法 JSON —— 同样算脏项。"""
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setattr(reranker.httpx, "post", lambda *a, **kw: _dirty_resp(
+        [{"index": 0, "relevance_score": float("nan")},
+         {"index": 1, "relevance_score": float("inf")},
+         {"index": 2, "relevance_score": 0.4}]))
+    assert reranker.rerank("q", ["d0", "d1", "d2"], top_n=3) == [(2, 0.4)]
+
+
+def test_reranker_skips_fractional_index(monkeypatch):
+    """1.5 会被 int() 静默截成 1 —— 分数按到别的文档上，和越界同罪。"""
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setattr(reranker.httpx, "post", lambda *a, **kw: _dirty_resp(
+        [{"index": 1.5, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.8}]))
+    assert reranker.rerank("q", ["d0", "d1"], top_n=2) == [(0, 0.8)]
+
+
+def test_reranker_all_dirty_returns_empty(monkeypatch):
+    """全脏返空 → search 的"未返回结果也降级"接住，问答不失败。"""
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setattr(reranker.httpx, "post", lambda *a, **kw: _dirty_resp(
+        [{"index": "x", "relevance_score": "y"}]))
+    assert reranker.rerank("q", ["d0"], top_n=1) == []

@@ -1,23 +1,51 @@
 {
-  "tier1a": {
-    "recall_at_k": 1.0,
-    "mrr": 0.8776,
-    "recall_at_1": null,
-    "retired_leak_count": 0,
-    "samples": {
-      "graded": 76,
-      "refusal": 7
+  "schema": 2,
+  "suites": {
+    "policy": {
+      "tier1a": {
+        "recall_at_k": 1.0,
+        "mrr": 0.8776,
+        "recall_at_1": null,
+        "retired_leak_count": 0,
+        "samples": {
+          "graded": 76,
+          "refusal": 7
+        }
+      },
+      "tier1b": {
+        "recall_at_k": 1.0,
+        "mrr": 0.9408,
+        "recall_at_1": 0.8816,
+        "retired_leak_count": 0,
+        "samples": {
+          "graded": 76,
+          "refusal": 7
+        }
+      },
+      "tier2": null
+    },
+    "manufacturing": {
+      "tier1a": {
+        "recall_at_k": 1.0,
+        "mrr": 0.6382,
+        "recall_at_1": null,
+        "retired_leak_count": 0,
+        "samples": {
+          "graded": 78,
+          "refusal": 5
+        }
+      },
+      "tier1b": {
+        "recall_at_k": 0.9872,
+        "mrr": 0.8024,
+        "recall_at_1": 0.6795,
+        "retired_leak_count": 0,
+        "samples": {
+          "graded": 78,
+          "refusal": 5
+        }
+      },
+      "tier2": null
     }
-  },
-  "tier1b": {
-    "recall_at_k": 1.0,
-    "mrr": 0.9408,
-    "recall_at_1": 0.8816,
-    "retired_leak_count": 0,
-    "samples": {
-      "graded": 76,
-      "refusal": 7
-    }
-  },
-  "tier2": null
+  }
 }

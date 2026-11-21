@@ -43,3 +43,6 @@ evaluation/results/
 
 # 容器的持久化数据（etcd / minio / milvus）—— 几十 GB 且全是机器私有状态
 deploy/volumes/
+
+# 数据库逻辑备份（含真实业务数据），升级/维护前手工生成，禁止提交
+backups/

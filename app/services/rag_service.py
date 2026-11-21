@@ -128,7 +128,7 @@ def _prepare(
     # 会话与历史要在检索**之前**准备好：拿了别人的 conversation_id 就该立刻 404，
     # 不该先白花一次检索和一次生成的价钱。
     conv = conversation_service.ensure_conversation(db, user, conversation_id, query)
-    history = conversation_service.load_history(db, conv.id)
+    history = conversation_service.load_history(db, user, conv.id)
 
     # rerank=True：问答这一侧默认走「多召回 + 精排」（Phase 7）。
     # 是否真的重排还取决于 settings.RAG_RERANK_ENABLED，且重排失败会自动降级 ——
@@ -159,7 +159,10 @@ def _prepare(
     # 长期记忆（Phase 11）与对话摘要（Phase 12）都在**这里**才取：
     # 没命中、没上下文的路径都不该白查一次库。
     memory = memory_service.section_for_prompt(db, user)
-    summary = conversation_service.summary_section(conv)
+    # ⚠️ 摘要走的是**带权限判定**的那个入口（`db` + `user` 就是为它要的）：
+    # 摘要是撤权之前压出来的一段话，历史侧整轮丢弃管不到它，
+    # 直接 `summary_section(conv)` 就等于在被撤的原文上再供一轮又一轮。
+    summary = conversation_service.summary_section_for_prompt(db, conv, user)
     return Prepared(
         conv=conv,
         history=history,

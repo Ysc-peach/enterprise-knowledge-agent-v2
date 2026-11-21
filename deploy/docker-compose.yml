@@ -1,6 +1,11 @@
 # 取自 Milvus 官方发布资产 v2.6.25（milvus-standalone-docker-compose.yml）。
-# 与上游唯一的差别：删掉了开头那行 `version: '3.5'` —— Compose v5 已忽略该字段，
-# 留着每次运行都会刷一条 obsolete 警告。其余内容逐字未改，升级时重新下载覆盖即可。
+# 与上游的差别只有两处：
+#   1) 删掉了开头那行 `version: '3.5'` —— Compose v5 已忽略该字段，留着每次运行都刷一条
+#      obsolete 警告。
+#   2) minio 与 standalone 的 `ports:` 段：宿主端口改成可覆盖变量、并显式绑 127.0.0.1
+#      （WHY 写在各自的段里）。
+# 其余内容逐字未改。**升级时重新下载覆盖后，这两处要手工补回去**：直接 cp 上去抹掉的
+# 不是报错，是"端口让渡 + 不再对全网开放"，而这两种东西坏了都没人敲门。
 services:
   etcd:
     container_name: milvus-etcd
@@ -26,8 +31,12 @@ services:
       MINIO_ACCESS_KEY: minioadmin
       MINIO_SECRET_KEY: minioadmin
     ports:
-      - "9001:9001"
-      - "9000:9000"
+      # 绑 127.0.0.1 不是洁癖：上游那句裸 "9000:9000" 绑的是 0.0.0.0，于是内网里任何
+      # 一台机器都能拿着一份**没改过的默认凭据**（上面那两行 minioadmin/minioadmin）
+      # 访问这份 MinIO —— 而它存的是 Milvus 的全部向量段，改它就等于改写本项目的答案库。
+      # 宿主端口可覆盖的理由和 Milvus 那条一样：这台机器同时跑着好几个 Docker 栈。
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
     volumes:
       - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/minio:/minio_data
     command: minio server /minio_data --console-address ":9001"
@@ -56,7 +65,21 @@ services:
       timeout: 20s
       retries: 3
     ports:
-      - "19530:19530"
+      # 🔴 这一行改了两件事，动手前先都读完：
+      # 1) **19530 让给本机另一个项目**（hospital-demo-ai 那一栈在听 19530）。
+      #    两个栈抢同一个宿主端口时，后起的那个直接 Bind failed，写死端口就只剩
+      #    "去关别人的进程"这一种修法；所以这里默认挪到 19531 并做成可覆盖的：
+      #      MILVUS_HOST_PORT=19532 docker compose up -d
+      # 2) **绑 127.0.0.1**。上游那句裸 "19530:19530" 绑到 0.0.0.0，而 standalone
+      #    默认不开鉴权 —— 内网里任何机器都能直连它读走全部向量。真正贵的地方是
+      #    那条路径绕过了应用层的**所有**权限过滤：`knowledge_base_id` 过滤和角色
+      #    可见性都是 app/rag/vector_store.py 拼查询时用代码加的，直接对着向量库说话的人
+      #    不经过那条路径。
+      # 容器内端口保持 19530（etcd/milvus 的配置与官方健康检查都按它写死），挪的只是宿主侧。
+      # ⚠️ 挪了这里就得挪 `docker-compose.app.yml` 里 api 的 MILVUS_PORT —— 只改一处的
+      #    表征是"连上了一个健康的 Milvus"，而那个 Milvus 可能不是本项目的。
+      #    守卫：test_app_and_milvus_stack_agree_on_the_default_milvus_port。
+      - "127.0.0.1:${MILVUS_HOST_PORT:-19531}:19530"
       - "9091:9091"
     depends_on:
       - "etcd"

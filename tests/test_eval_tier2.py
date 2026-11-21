@@ -624,7 +624,7 @@ def test_runner_produces_numbers_from_the_stubbed_answers(stub_llm):
     out = tier2.run_tier2(api_key="k", defense="on", k=3)
 
     assert out["skipped"] is None
-    assert out["samples"] == len(list(dataset.cases()))
+    assert out["samples"] == len(list(dataset.suite("policy").cases()))
     # `answered <= samples`，不是 `<`：语料扩到 34 份之后，四条 `no_answer` 用例
     # 都能靠相邻主题捞回正文（问"公积金"没有，但问句里别的词会命中），
     # 于是"没到模型"这条分支在这份语料上**不再自然发生**。
@@ -642,7 +642,9 @@ def test_runner_produces_numbers_from_the_stubbed_answers(stub_llm):
     # （旧版这里还断言"至少有一条该拒答的没到模型"，那是在赌语料规模：语料一扩容，
     # 每条 no_answer 都能召回点东西，断言就变成误报。空检索那条路现在由
     # `test_answer_for_uses_the_fixed_phrase_when_nothing_is_retrieved` 直接钉。）
-    must_refuse = {c["id"] for c in dataset.cases() if c.get("must_refuse")}
+    must_refuse = {
+        c["id"] for c in dataset.suite("policy").cases() if c.get("must_refuse")
+    }
     wrong = {g["id"] for g in out["graded"] if not g["refusal_correct"]}
     assert wrong and wrong <= must_refuse, f"判错只可能落在该拒答的用例上：{sorted(wrong)}"
     assert out["refusal_accuracy"] == round(
@@ -668,7 +670,7 @@ def test_answer_for_uses_the_fixed_phrase_when_nothing_is_retrieved(monkeypatch)
 
     case = {"id": "x", "category": "no_answer", "question": "公司食堂几点开门",
             "expect": [], "must_refuse": True}
-    with harness.eval_database() as factory:
+    with harness.eval_database(harness.EVAL_SQLITE, dataset.suite("policy")) as factory:
         answer, adopted = tier2.answer_for(factory, case, k=5)
 
     assert answer == prompt.NO_HIT_ANSWER

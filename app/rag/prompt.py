@@ -68,19 +68,30 @@ MAX_SOURCE_NAME_CHARS = 24
 
 
 def _clip(text: str | None, limit: int) -> str:
-    """把会进"结构化行"的自由文本限长（超出加省略号）。
+    """把会进"结构化行"的自由文本**压平空白 + 限长**（超出加省略号）。
 
     凡是不限长的自由文本进了标题行，`block_structural_overhead()` 的上界就作废，
     低估的后果是 `build_context` 静默丢块 —— 所以这里宁可截字。
     `version_tag` 是数据库里的 `String(64)`（人随手写的"2024 年全面修订版…"），必须限长。
+
+    压平空白不是为了排版好看，是**结构性防注入**：文件名、版本号这类自由文本会
+    被拼进"一行一条"的结构化清单（见 `graph._judge_input`）。若文本里带 \\n，
+    `" ".join(text.split())` 把它压成一行，攻击者的文件名就无法在围栏外另起一行、
+    冒充一条新指令。与 `build_memory_section` / `build_sources._snippet` 同一口径。
+    对没有换行的正常文本完全幂等 —— 现有断言不受影响。
     """
-    raw = (text or "").strip()
+    raw = " ".join((text or "").split())
     if len(raw) <= limit:
         return raw
     return raw[:limit] + "…"
 
 
-def _display_name(name: str | None) -> str:
+def display_name(name: str | None) -> str:
+    """文档名的安全显示形式：压平空白 + 24 字上限（详见 `_clip`）。
+
+    公开给 `graph._judge_input` 用 —— 判断器清单与正文块标题必须用**同一个**显示口径，
+    否则"正文标题脱敏了、清单没脱敏"就会留下注入面（文件名可含 \\n）。
+    """
     return _clip(name, MAX_SOURCE_NAME_CHARS) or "(未知文档)"
 
 
@@ -120,7 +131,7 @@ def _block_prefix(index: int, item: dict) -> str:
     """
     header = "[%d] 来源：%s%s" % (
         index,
-        _display_name(item.get("document_name")),
+        display_name(item.get("document_name")),
         page_text(item.get("page_number")),
     )
     note = _freshness_note(item)
@@ -225,7 +236,7 @@ def _freshness_note(item: dict) -> str:
     if item.get("is_current", True) is False:
         successor = item.get("superseded_by_name")
         if successor:
-            return f"    ⚠️ 非现行：已被《{_display_name(successor)}》取代，不要以它为准"
+            return f"    ⚠️ 非现行：已被《{display_name(successor)}》取代，不要以它为准"
         return "    ⚠️ 非现行：已被取代或废止，不要以它为准"
 
     tag = _clip(item.get("version_tag"), MAX_SOURCE_NAME_CHARS)

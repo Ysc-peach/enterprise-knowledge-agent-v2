@@ -135,7 +135,7 @@ def answer(
     # 会话与历史。放在调用图**之前**：归属校验失败就该立刻 404，
     # 而不是白跑一整轮多步推理（那可能是好几次 LLM 调用）。
     conv = conversation_service.ensure_conversation(db, user, conversation_id, query)
-    history = conversation_service.load_history(db, conv.id)
+    history = conversation_service.load_history(db, user, conv.id)
 
     graph = build_graph(db, user, kb_ids, top_k)
     initial = {
@@ -143,7 +143,9 @@ def answer(
         "kb_ids": kb_ids,
         "top_k": top_k or settings.RAG_TOP_K,
         "history": history,
-        "summary": conversation_service.summary_section(conv),
+        # ⚠️ 摘要走带权限判定的入口（同 `rag_service._prepare`）：图谱的 generate 节点
+        # 把它原样拼进 system，历史侧整轮丢弃挡不住摘要里那段撤权前的正文。
+        "summary": conversation_service.summary_section_for_prompt(db, conv, user),
         "retrieved": [],
         "iterations": 0,
         "fetched": False,
@@ -245,7 +247,7 @@ def answer(
             "steps": steps,
             # 文档清单涉及的库（仅 LIST 路径有值，其余为 None）—— 清单正文带
             # 【库名】+《文件名》而没有 sources，撤权后的回放脱敏靠它判定
-            # （见 conversation_service._cites_revoked_kb）。
+            # （见 conversation_service._touched_revoked_kb）。
             "catalog_kb_ids": final.get("catalog_kb_ids"),
         },
     )
@@ -352,7 +354,7 @@ def _agent_stream_events(
             return
 
         conv = conversation_service.ensure_conversation(db, user, conversation_id, query)
-        history = conversation_service.load_history(db, conv.id)
+        history = conversation_service.load_history(db, user, conv.id)
 
         graph = build_graph(db, user, kb_ids, top_k)
         initial = {
@@ -360,7 +362,9 @@ def _agent_stream_events(
             "kb_ids": kb_ids,
             "top_k": top_k or settings.RAG_TOP_K,
             "history": history,
-            "summary": conversation_service.summary_section(conv),
+            # 流式这条路用的是**新 session** 上的 conv/user，判定入口与 `answer()` 同一个：
+            # 少接一个点，摘要就从这一条路继续逐轮供被撤内容（而且响应头已发出）。
+            "summary": conversation_service.summary_section_for_prompt(db, conv, user),
             "retrieved": [],
             "iterations": 0,
             "steps": [],

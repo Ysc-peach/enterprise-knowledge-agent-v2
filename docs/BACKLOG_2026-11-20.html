@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>后续计划可执行待办表 · 2026-11-20</title>
+<style>
+  :root{--ink:#1a1f2b;--muted:#5b6472;--line:#d9dee7;--bg:#fff;--panel:#f6f8fb;
+    --green:#067647;--greenbg:#ecfdf3;--amber:#b54708;--amberbg:#fffaeb;--red:#b42318;--redbg:#fef3f2;--blue:#175cd3;--bluebg:#eff6ff;}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.6;}
+  .wrap{max-width:1080px;margin:0 auto;padding:40px 28px 80px;}
+  header{border-bottom:3px solid var(--ink);padding-bottom:18px;margin-bottom:24px;}
+  h1{font-size:25px;margin:0 0 8px;}
+  .meta{color:var(--muted);font-size:13px;}
+  h2{font-size:19px;margin:34px 0 12px;padding-left:11px;border-left:4px solid var(--blue);}
+  h3{font-size:15px;margin:20px 0 8px;}
+  .lead{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px 20px;font-size:14px;}
+  table{border-collapse:collapse;width:100%;margin:12px 0;font-size:12.8px;}
+  th,td{border:1px solid var(--line);padding:7px 9px;text-align:left;vertical-align:top;}
+  th{background:var(--panel);font-weight:700;}
+  tr:nth-child(even) td{background:#fbfcfe;}
+  code{font-family:"SFMono-Regular",Consolas,monospace;font-size:12px;background:#eef1f6;padding:1px 4px;border-radius:4px;}
+  .tag{display:inline-block;font-size:10.5px;font-weight:700;padding:1px 7px;border-radius:20px;white-space:nowrap;}
+  .t-now{background:var(--amberbg);color:var(--amber);border:1px solid #fedf89;}
+  .t-trig{background:var(--bluebg);color:var(--blue);border:1px solid #b2ddff;}
+  .t-watch{background:var(--panel);color:var(--muted);border:1px solid var(--line);}
+  .t-no{background:var(--redbg);color:var(--red);border:1px solid #fecdca;}
+  .t-done{background:var(--greenbg);color:var(--green);border:1px solid #a6f4c5;}
+  .p0{color:var(--red);font-weight:700}.p1{color:var(--amber);font-weight:700}.p2{color:var(--blue);font-weight:700}.p3{color:var(--muted);}
+  .card{border:1px solid var(--line);border-radius:10px;padding:13px 17px;margin:12px 0;background:var(--panel);}
+  ul{margin:6px 0;padding-left:20px} li{margin:3px 0}
+  .num{font-variant-numeric:tabular-nums;font-weight:700}
+  footer{margin-top:46px;border-top:1px solid var(--line);padding-top:16px;color:var(--muted);font-size:12px;}
+  @media print{body{font-size:10.5px}.wrap{padding:0;max-width:none}table,.card,tr{break-inside:avoid}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>后续计划 · 可执行待办表</h1>
+  <div class="meta">
+    来源：README「已知限制与后续计划」(L1059–1076) + SDD 台账「剩余」+ 代码内 "留给后续" 标记 &nbsp;·&nbsp;
+    整理日期：2026-11-20 &nbsp;·&nbsp; 每条给出：现状 → 触发条件 → 具体动作 → 优先级 → 依赖
+  </div>
+</header>
+
+<div class="lead">
+  把 README 那张「已知限制」表从“说明现状”转成“能直接排期的动作”。分级口径：
+  <span class="tag t-now">现在做</span> 有明确缺陷/残留且与用户价值直接相关 &nbsp;
+  <span class="tag t-trig">触发后做</span> 有清晰的触发条件（数据/规模/用户反馈），未到点不动 &nbsp;
+  <span class="tag t-watch">观察</span> 只需继续采集证据 &nbsp;
+  <span class="tag t-no">明确不做</span> 已有实验/决策否决，除非条件变化 &nbsp;
+  <span class="tag t-done">已实现</span> 仅澄清，无需动作。
+  <b>本轮代码审查发现的 HTTP 200 状态码策略</b>作为新增项并入（见 D1）。
+</div>
+
+<h2>A. 现在可以做（有明确残留）</h2>
+<table>
+  <tr><th style="width:5%">ID</th><th style="width:16%">事项</th><th style="width:7%">级别</th><th style="width:7%">优先级</th><th style="width:26%">触发条件 / 为什么现在</th><th>具体动作</th><th style="width:14%">依赖 / 风险</th></tr>
+
+  <tr><td>A1</td><td>摘要撤权可逆性 → 需求澄清</td><td><span class="tag t-done">已完成 · 2026-11-20</span></td><td class="p1">P1</td>
+    <td><b>已澄清：待办表最初的假设不准确。</b>README 那句“摘要撤权不可逆”过宽。实际分两层：① <b>读侧压制完全可逆</b>——撤权只决定“拼不拼”，从不改写库里 <code>conv.summary</code>，临时收权再放权后原摘要立刻恢复（<code>test_suppression_never_rewrites_the_stored_summary</code>）；② <b>写侧刷新剔除不可逆</b>——撤权期间若恰好触发摘要刷新，被撤轮次被剔除、<code>summary_upto_id</code> 推进过它，这是刻意的安全设计（否则被撤内容随每次刷新复活、防线 decay）。<code>test_summary_revocation.py</code> 26 条全绿，两层都已钉住。</td>
+    <td><b>用户选“接受现状 + 精化文档”。</b>不改代码、不动安全核心，仅把 README「权限撤销与历史」那句过宽表述改成精确的两层描述（压制可逆 / 刷新剔除不可逆 + 各自理由与对应测试）。</td>
+    <td>无需回归测试（纯文档改动）；可逆化方案被否决——它与 trim 机制冲突且会在库里留存被撤资料副本，引入新安全面。</td></tr>
+
+  <tr><td>A2</td><td>未脱敏消息回显 <code>searched_kb_ids</code></td><td><span class="tag t-done">已完成 · 2026-11-20</span></td><td class="p2">P2</td>
+    <td><b>已修复。</b>泄漏路径：普通 RAG 消息在 [X,Y] 搜、只引用 Y，撤掉 X 后消息正确保留（范围≠引用，判据不变），但 <code>meta.searched_kb_ids</code> 原样回显，前端显示“检索范围：X、Y”——把已无权库 id 漏给用户。</td>
+    <td><b>已落地：</b>① <code>conversation_service.py</code> 新增 <code>_scrub_display_scope()</code>，回放时对 <code>searched_kb_ids</code> 按当前可访问库收窄；判据 <code>_touched_revoked_kb</code> 完全不动。② 新增 <code>tests/test_display_scope_scrub.py</code>（4 条：撤权收窄 / 管理员保留 None 语义 / null 保持 / 不写回库）。③ 反向注入：移除收窄调用 → 核心用例红，还原后绿。</td>
+    <td>关键纪律：只改返回的 dict 副本，绝不改 <code>msg.meta</code>（否则 flush 会永久毁掉原始证据）。</td></tr>
+
+  <tr><td>A3</td><td>库级成员管理前端入口只给系统管理员</td><td><span class="tag t-done">已完成 · 2026-11-20</span></td><td class="p2">P2</td>
+    <td><b>已修复。</b>调查确认：后端三个成员端点本就按库级 admin 鉴权，缺口纯在前端——选人下拉依赖 <code>require_admin</code> 的 <code>/api/users</code>，所以「成员」按钮只对系统管理员显示。用户选“新增库级候选人端点”。</td>
+    <td><b>已落地：</b>① 后端新增 <code>GET /{kb_id}/member-candidates</code>（<code>ensure_kb_permission(PERM_ADMIN)</code> 鉴权、<code>keyword</code> 必填、复用 <code>user_service.list_users</code>、返回新建的窄 schema <code>MemberCandidateOut</code>=仅 id+username，比 <code>UserBrief</code> 还窄，不含 is_active/role/email）。② 前端 <code>knowledgeApi.memberCandidates()</code> + 下拉改 remote 搜索，按钮改用 <code>canManage(row)</code>（库级 admin 可见）。③ <code>tests/test_member_candidates.py</code> 5 条；反向注入：移除鉴权 → 2 条越权用例红，还原后绿。</td>
+    <td>前端 <code>npm run build</code> 被沙箱安全策略拦截（触发 wsl.exe 黑名单），未绕过；改用 Vue 编译器直接校验 SFC（parse + script + template 全过）+ node --check 校验 API 文件。</td></tr>
+
+  <tr><td>A4</td><td>真 MySQL 门控隔离用例（台账称"第二账号"）</td><td><span class="tag t-done">已完成 · 2026-11-20</span></td><td class="p2">P2</td>
+    <td><b>已完成。</b>台账"需第二个评测账号"是过时措辞——实际两个 skipped 用例都用同一个 <code>evalbot</code>，靠绕开 <code>eval_database</code> 收尾手动 ingest 造残留；真正缺的是<b>真 MySQL 持久库</b>（SQLite 每次全新内存库，purge 删不删都绿）。</td>
+    <td><b>已落地：</b>用户启动 MySQL80 后确认 3306 可连、评测库 14 张表齐全、alembic head 与代码一致（<code>e8a1c4f7b902</code>）。设 <code>RUN_MYSQL_INTEGRATION=1</code> 跑两个集成用例（FULLTEXT 分支验收 + 入口 purge 残留）转绿；变异验证：注释掉入口 <code>purge_eval_rows</code> → 隔离用例红（<code>Duplicate entry 'admin' for key 'roles.code'</code>），还原后复绿，评测库 0 残留。</td>
+    <td>无代码改动（只启用既有测试）；<code>RUN_MYSQL_INTEGRATION=1</code> 仅在有真库时使用。</td></tr>
+
+  <tr><td>A4-b</td><td>业务库升级 + FULLTEXT 复跑</td><td><span class="tag t-done">已完成 · 2026-11-20</span></td><td class="p1">P1</td>
+    <td><b>已解决。</b>设 <code>RUN_MYSQL_INTEGRATION=1</code> 全量曾 5 红，全在<b>业务库 enterprise_kb</b>：① alembic 落后一格（<code>a7f1c93d5b28</code> vs <code>e8a1c4f7b902</code>）；② MySQL 重启后 FULLTEXT 索引疑似失配。</td>
+    <td><b>已落地：</b>① 升级前用 <code>mysqldump</code> 做全库逻辑备份到 <code>backups/enterprise_kb_pre_upgrade_20261120_221502.sql</code>（36KB，14 表 / 7 组 INSERT，已加 gitignore）；② 审查迁移内容——仅给 <code>conversations</code> 加一个可空 JSON 列 <code>summary_kb_ids</code>，无回填、无破坏性变更；③ <code>alembic upgrade head</code> 成功，版本 = <code>e8a1c4f7b902</code>，行数不变（9/18/0/0/3）。<b>未做 OPTIMIZE</b>：迁移后 4 个 hybrid 用例自己连跑 3 次全绿，索引自愈，无需对业务库做多余写操作。</td>
+    <td>备份文件含真实数据、已被 gitignore；如需回滚可用它 + <code>alembic downgrade</code>。</td></tr>
+
+  <tr><td>A5</td><td>HTTP 状态码恒 200（本轮审查新增）</td><td><span class="tag t-done">已决策 · 2026-11-20</span></td><td class="p1">P1</td>
+    <td><b>决策：保持 HTTP 200，不改真实状态码。</b>证据：这是贯穿全栈的刻意契约——前端 <code>http.js</code> 拦截器只看 <code>body.code</code> 且对 <code>40100</code> 有专属动作；<code>/health</code> 监控契约明写“靠 body.code 判定”；SSE 两条例外说明“状态码改不了”；README 三处已载明。无用户/运维痛点驱动改动。</td>
+    <td><b>已落地：</b>① README「错误码分段」补决策记录 + 运维按 <code>body.code</code> 接入的指引；② 新增 <code>tests/test_exception_envelope.py</code>，把四个异常处理器的“恒 200 + 标准信封”全部钉住（原 <code>test_auth.py</code> 只覆盖未捕获异常一类）；③ 反向注入验证：把 AppException handler 改成返回 500 → 守卫用例立刻红，还原后全绿。</td>
+    <td>决策理由与证据已固化在 README + 测试；后续若仍要改，须先推翻这条决策记录。</td></tr>
+</table>
+
+<h2>B. 触发后才做（条件未到，先不动）</h2>
+<table>
+  <tr><th style="width:5%">ID</th><th style="width:16%">事项</th><th style="width:7%">级别</th><th style="width:7%">优先级</th><th style="width:26%">触发条件</th><th>具体动作</th><th style="width:14%">依赖 / 风险</th></tr>
+
+  <tr><td>B1</td><td>相似度阈值启用</td><td><span class="tag t-trig">触发后做</span></td><td class="p1">P1</td>
+    <td>需要先积累足够样本，且必须包含<b>负样本</b>（库里明明没有的问题）——“库里有答案”的正样本定不出阈值。当前只在日志累积「问题→命中分数」分布。</td>
+    <td>先补负样本日志采集与统计脚本，画出正负分数分布；当两类分布可分且样本量足够时，再定阈值并加开关（默认关）。</td>
+    <td>缺负样本数据是最主要阻塞；没有它任何阈值都是拍脑袋。</td></tr>
+
+  <tr><td>B2</td><td>query 改写（追问指代）</td><td><span class="tag t-trig">触发后做</span></td><td class="p1">P1</td>
+    <td>已有对照实验（8 篇 / 14 组）证明当前规模下改写<b>只提分、不提命中</b>，故不做。触发条件：语料变大后 top1 真开始失准。完整数据与判定线见 <code>docs/benchmarks/query-rewrite.md</code>。</td>
+    <td>定期用更大语料重跑那 14 组；当“原话 top1 命中率”明显下滑且改写能补回时，才重新评估。届时先复现实验再决定，不直接上。</td>
+    <td>依赖语料规模；注意问句要“点名参数但不复述答案句”，否则撞抄句守卫。</td></tr>
+
+  <tr><td>B3</td><td>Agent 流式逐字输出答案</td><td><span class="tag t-trig">触发后做</span></td><td class="p2">P2</td>
+    <td>目前 Agent 流吐“节点级进度”（Phase 14），刻意不逐字。触发条件：确实需要面向用户逐字展示 Agent 答案。</td>
+    <td>给 <code>generate</code> 节点注入输出通道（sink），复用 <code>app/api/sse.py</code> 的帧格式；改动会牵动“<code>stream_answer</code> 是普通函数”这个设计点。</td>
+    <td>与反代超时修复（B5）同批做更划算；复杂度明显上一档。</td></tr>
+
+  <tr><td>B4</td><td>“每轮自动提炼”长期记忆</td><td><span class="tag t-trig">触发后做</span></td><td class="p2">P2</td>
+    <td>当前写入是**显式**的（用户主动“记住”）。自动提炼要多花一次模型调用，且会把一次性内容塞进长期记忆越攒越脏。触发条件：有数据证明显式记忆不够用、且能解决脏数据问题。</td>
+    <td>先开 <code>USER_MEMORY_ENABLED</code> 做开/关对照（它默认关，就是为这个准备的数据闸门）；拿到数据再谈自动化。</td>
+    <td>依赖开关对照数据；别在没数据时先写“自动提炼”。</td></tr>
+
+  <tr><td>B5</td><td>反代超时 / 浏览器渲染细节</td><td><span class="tag t-trig">触发后做</span></td><td class="p2">P2</td>
+    <td>前端 mock-sse 覆盖不到真实反代的超时行为、逐字/节流/光标的浏览器细节、真 LLM 的 usage 回传。触发条件：部署到反代后面，或收到流式体验问题反馈。</td>
+    <td>真环境复现 + 补 E2E；与 B3 同批处理“<code>stream_answer</code> 普通函数”那个设计点。</td>
+    <td>需要真实部署环境；本地补不出反代行为。</td></tr>
+</table>
+
+<h2>C. 只需观察 / 已实现（澄清）</h2>
+<table>
+  <tr><th style="width:5%">ID</th><th style="width:16%">事项</th><th style="width:7%">级别</th><th style="width:30%">现状</th><th>要做什么</th></tr>
+  <tr><td>C1</td><td>限流 Redis 降级放行</td><td><span class="tag t-watch">观察</span></td><td>已是 Redis 跨进程固定窗口；Redis 不可用时带 30s 冷却放行，<code>/health</code> 单独报 redis。</td><td>无需动作。若线上出现“Redis 抖动期间额度失控”，再评估是否改 fail-closed。</td></tr>
+  <tr><td>C2</td><td>数据保留无调度器</td><td><span class="tag t-watch">观察</span></td><td>三个上限开关 + 写入时机会式执行；<code>audit_logs</code> 刻意永不清理。</td><td>无需动作。<b>切勿</b>照 <code>agent_logs</code> 的样子给审计加 prune——那是最不该有保留策略的表。</td></tr>
+  <tr><td>C3</td><td>扫描件 PDF / OCR</td><td><span class="tag t-no">明确不做</span></td><td>不支持，无文本层时明确报“可能是扫描件”；<code>OCR_ENABLED</code> 默认关。</td><td>除非有扫描件刚需，别开 OCR：它是有错误率的一层，且每份多 N 次付费视觉调用。</td></tr>
+  <tr><td>C4</td><td>登出后 JWT 不吊销</td><td><span class="tag t-watch">观察</span></td><td>无状态 JWT 到期前有效；但停用/改角色/改密码都能立刻生效（实时查库 + 密码指纹）。</td><td>无需动作。若要求“登出即失效”，才需引入服务端 token 黑名单/版本。</td></tr>
+  <tr><td>C5</td><td>会话内记忆 / 摘要压缩 / 两套流式 / 前端测试 / 测试基建 / Rerank</td><td><span class="tag t-done">已实现</span></td><td>最近 N 轮、摘要压缩（默认关）、两条 SSE 路、node:test + mock-sse、<code>new_session()</code> 单一来源、rerank 默认开。</td><td>仅澄清，无需动作。新增“自开 session”路径请一律走 <code>app.db.session.new_session()</code>。</td></tr>
+  <tr><td>C6</td><td>#28 P3 转录质量评测</td><td><span class="tag t-watch">观察</span></td><td>SDD 台账明确写“在计划分支范围外”；OCR 本身默认关。</td><td>等 OCR 真的要开（见 C3）再立项量化转录错误率。</td></tr>
+  <tr><td>C7</td><td>push 到远端</td><td><span class="tag t-watch">观察</span></td><td>台账：技术前置已清（#52 已修），但“push 仍只在用户明确要求时做”。</td><td>不做。等用户明确要求。</td></tr>
+</table>
+
+<h2>D. 建议排期顺序</h2>
+<div class="card">
+  <ol>
+    <li><b class="ok">A5（HTTP 状态码决策）— ✅ 已完成 2026-11-20</b>：决策为“保持 HTTP 200”，理由与运维指引已写入 README，守卫测试已补并做过反向注入验证。无需再做。</li>
+    <li><b class="ok">A2（撤销回显）— ✅ 已完成 2026-11-20</b>：<code>_scrub_display_scope()</code> + 4 条守卫测试 + 反向注入验证。无需再做。</li>
+    <li><b class="ok">A4（真 MySQL 门控隔离用例）— ✅ 已完成 2026-11-20</b>：用户启动 MySQL80 后，确认评测库可连、schema head 一致（<code>e8a1c4f7b902</code>），2 个集成用例转绿；变异验证（禁用入口 purge → 隔离用例红 <code>Duplicate entry 'admin'</code>，还原后绿）通过，评测库无残留。</li>
+    <li><b class="ok">A1（摘要可逆性）— ✅ 已完成 2026-11-20</b>：需求澄清后确认读侧已可逆、写侧不可逆是安全设计，用户选“接受现状 + 精化文档”，仅改 README 表述。无需再做。</li>
+    <li><b class="ok">A3（库成员入口）— ✅ 已完成 2026-11-20</b>：新增库级候选人端点 + 前端开放入口 + 5 条守卫测试与反向注入验证。A 组全部完成。</li>
+    <li><b>B 组</b>——全部等触发条件，<b>现在不要开工</b>；其中 B1/B2 的阻塞都是“缺数据”，可先做数据采集的准备工作。</li>
+  </ol>
+</div>
+
+<p style="color:var(--muted);font-size:13px">说明：本表最初为只读整理；2026-11-20 起按用户要求逐项执行，<b>A 组全部完成</b>（A5 决策+守卫、A2 回显收窄、A4 真库集成+变异、A4-b 业务库升级+备份、A1 需求澄清+文档精化、A3 库成员入口+守卫测试）。<b>B 组全部等触发条件，本轮未动。</b></p>
+
+<footer>
+  来源：README.md L1059–1076 · .superpowers/sdd/…/progress.md「剩余」· app 代码内“留给后续”标记 · 2026-11-20 代码审查新增项。
+  整理文件：docs/BACKLOG_2026-11-20.html
+</footer>
+
+</div>
+</body>
+</html>

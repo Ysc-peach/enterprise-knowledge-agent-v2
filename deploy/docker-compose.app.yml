@@ -2,7 +2,9 @@
 # 是两个独立 project —— 刻意不合并：向量库那份是官方发布资产（etcd/minio 的版本、
 # 健康检查、内部网络都跟着上游走），把它和我们的服务写进一个文件，
 # 以后每次升级 Milvus 都要重新对一遍 diff。
-# api 通过 `host.docker.internal` 打到宿主机上暴露的 19530，不走跨 project 的网络耦合。
+# api 通过 `host.docker.internal` 打宿主机上发布的 Milvus 端口（默认 19531：本机 19530
+# 让给了另一个项目 hospital-demo-ai，端口值必须和 `docker-compose.yml` 那条发布行对齐，
+# 两处各写各的时症状是"连上了一个健康的 Milvus"，而那个库不是本项目的）。
 #
 # ⚠️ 跑之前先起 Milvus 那一栈，再执行（compose 的变量插值只读它自己目录旁的 .env，
 # 我们的 .env 在仓库根，所以要显式指一次）：
@@ -75,6 +77,21 @@ services:
       MYSQL_HOST: mysql
       REDIS_HOST: redis
       MILVUS_HOST: host.docker.internal   # Milvus 在另一个 project，走宿主网关
+      # 🔴 端口必须和上面那行**成对**写在这里，缺它的表征不是"连不上"而是"连错了"。
+      # MILVUS_HOST 是宿主机网关 → 这个端口是**宿主发布端口**，它只和
+      # `docker-compose.yml` 里那条 `127.0.0.1:${MILVUS_HOST_PORT:-19531}:19530` 对应。
+      # 没这一行时容器里用的是 `env_file`（../.env）那份 19530，而 19530 在本机归
+      # 另一个项目 hospital-demo-ai —— 只要它开着，本项目的应用就在往**别人的向量库**
+      # 里读写，`/api/health` 照样报 ok（对面真的有 Milvus 在应答），当场毫无信号。
+      # ⚠️ `${MILVUS_HOST_PORT:-19531}` 是 **compose 插值**：由 docker compose CLI 在渲染
+      # 这份文件时从 shell 环境 / `--env-file` 指定的 .env 里取，取完就把字面值写进容器；
+      # **不是**容器里现读某个环境变量（`env_file:` 那条路径才是容器里现读的，
+      # 而 environment 的同名键会盖掉它）。把这两件事混了，就是这个缺陷在
+      # "我明明把端口改了"之后活下来的原因：只改 deploy/docker-compose.yml 的发布端口、
+      # 或只改 .env 的 MILVUS_PORT，都不构成修复。
+      # 守卫：test_app_stack_states_the_milvus_port_it_connects_to（缺这一行）
+      #   + test_app_and_milvus_stack_agree_on_the_default_milvus_port（这一行和那行不同值）。
+      MILVUS_PORT: ${MILVUS_HOST_PORT:-19531}
       APP_ENV: prod                       # 不挂载 devtools；JWT_SECRET 会做启动校验
       APP_RELOAD: "false"                 # --reload 在生产里除了抖进程没有别的作用
       UPLOAD_DIR: /app/uploads

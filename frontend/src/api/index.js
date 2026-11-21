@@ -60,6 +60,9 @@ export const knowledgeApi = {
   update: (id, payload) => http.put(`/knowledge/${id}`, payload),
   remove: (id) => http.delete(`/knowledge/${id}`),
   members: (id) => http.get(`/knowledge/${id}/members`),
+  // 库级 admin 按用户名找候选（窄端点，只回 id+username；必须带 keyword）
+  memberCandidates: (id, keyword) =>
+    http.get(`/knowledge/${id}/member-candidates`, { params: { keyword } }),
   grant: (id, payload) => http.post(`/knowledge/${id}/members`, payload),
   revoke: (id, userId) => http.delete(`/knowledge/${id}/members/${userId}`),
   // 批量向量化整库（灌数据时最省事）

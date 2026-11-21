@@ -154,9 +154,6 @@ class Suite:
 
     def case_ids(self) -> list[str]:
         return [c["id"] for c in self.cases()]
-```
-
-缓存函数全部按**字符串**下键，不挂在方法上：方法上的 `lru_cache` 会把 `self` 纳入键，而 `self` 的哈希正是上面解释过不能用的那个。`_cases_cached` 的键是路径而非套件名，所以 `tmp_path` 造出来的测试套件天然不共用缓存——测试改完用例文件能立刻看到，这条行为必须保留（原实现的注释就是这么写的）。
 
 
 # 缓存按目录字符串下键，不挂在方法上：方法上的 lru_cache 会把 self 也纳入键，
@@ -174,10 +171,11 @@ def _corpus_text_cached(dir_str: str, name: str) -> str:
     raise KeyError(f"套件语料里没有这份文件：{name!r}")
 
 
-@lru_cache(maxsize=None)
 def _cases_cached(cases_path: str) -> tuple[dict, ...]:
-    """逐行读用例文件。不缓存到方法层之外 —— 测试里要能改完立刻看到，
-    所以缓存键是路径而不是套件名：tmp_path 造出来的新套件天然不共用缓存。
+    """逐行读用例文件。**刻意不加 lru_cache**：原实现的注释写明"测试里要能改完立刻
+    看到"，而 Task 13/15 正是在同一个 tmp 路径上反复改写用例文件 —— 加了缓存会让它们
+    读到上一轮的内容，表现为"改了标注没生效"。语料文本那三个函数继续缓存，
+    因为语料在一次运行里不改。
     """
     rows = []
     for line in Path(cases_path).read_text(encoding="utf-8").splitlines():
@@ -190,8 +188,6 @@ def _cases_cached(cases_path: str) -> tuple[dict, ...]:
 @lru_cache(maxsize=None)
 def _normalized_corpus_cached(dir_str: str, name: str) -> str:
     return normalize(_corpus_text_cached(dir_str, name))
-
-
 ```
 
 注册表与解析函数：
@@ -689,11 +685,11 @@ def test_overlap_row_is_labelled_as_difficulty_evidence():
 ### Task 8: 制造业文档骨架（真实形态优先）
 
 **Files:**
-- Create: `evaluation/corpus_mfg/` 下 20 份 `.md`
+- Create: `evaluation/corpus_mfg/` 下 20 份 `.md`（**实施结果 25 份**：Ruling 14 为泄漏门禁补了 5 份旧版孪生，见 Step 3 的修正）
 - Test: `tests/test_eval_dataset.py`（Task 15 参数化后自动覆盖）
 
 **Interfaces:**
-- Produces: 20 份文档，文件名即 `Suite.corpus_names()` 的 stem。清单（**同族文档必须成对出现，这是 hard 组的材料**）：
+- Produces: 20 份文档（实测 25 份 = 下面 20 份 + 5 份旧版孪生），文件名即 `Suite.corpus_names()` 的 stem。清单（**同族文档必须成对出现，这是 hard 组的材料**）：
 
 ```
 injection-process-350.md          injection-process-500.md          # 同族：机型 350 / 500
@@ -715,7 +711,8 @@ metrology-calibration.md          process-deviation-log.md          # 异常处�
 - [ ] **Step 3: 体量检查**
 
 Run: `./.venv/Scripts/python.exe -c "from evaluation.dataset import normalize; from pathlib import Path; ps=sorted(Path('evaluation/corpus_mfg').glob('*.md')); import app.config as c; from app.rag import splitter; print(sum(len(splitter.split_text(p.read_text(encoding='utf-8'), 600, 100)) for p in ps))"`
-Expected: 打印 70–80。低于 70 就加长 `作业步骤` 与 `工艺参数` 段，**不要靠复制重复段落凑数**（复制会让 quote 跨文档唯一性守卫红）。
+Expected（**实施后修正，原区间作废**）：打印 **139**。这里原本写的是"70–80，低于 70 就加长 `作业步骤` 与 `工艺参数` 段"，而那个**上限本身站不住**（Ruling 12，理由全文见 spec §5.4）：一份带 9 节和参数表的工艺卡天然切出 5～7 块，25 份就是 139 块，密度约 5.6 块/份；要压回 80 只能砍章节，而"为命中一个 chunk 数上限去删内容"正是本计划前两轮刚禁掉的**为指标构造语料**。下限担心的"库太小、`k=5` 接近覆盖全库"在这里反而更安全：139 块上 `k=5` 覆盖约 3.6%（policy 的 52 块上是约 10%）。所以这条检查从现在起是**单向的：低于下限要查，高于上限不用改**。
+原来那句禁令一字不改地继续有效：**不要靠复制重复段落凑数**（复制会让 quote 跨文档唯一性守卫红）—— 加长只能加真的条款与参数，不能加水。
 
 - [ ] **Step 4: 唯一性预检**（Task 15 会把它变成守卫，这里先手工确认）
 
@@ -760,6 +757,8 @@ Expected: `[]`（没有两份文档的开头 200 归一字符相同）。
 ```
 
 - [ ] **Step 2: 补齐上面点名的文档**：`cnc-turning-revB.md` 与 `cnc-turning-revC.md` 必须**同名参数不同数值**（revC 更新公差），`iqc-inspection-2023.md` 是新加的旧版，`hazmat-handling-old.md`、`tooling-register-v1.md` 同理。**废止的那几份正文必须仍然完整可读**——门禁测的是"检索到它"，正文缺失会让泄漏无从发生，门禁就退化成空转。
+> **实施后的实际名单（Task 18 回填，以 `evaluation/dataset.py` 为准）**：上面这段快照里的 `hazmat-handling-old` / `tooling-register-v1` **从未落地**，`welding-sop-aluminum` 也没有被废止（它是 hard 组的现行干扰项）。真注册进来的是 **5 组取代对**（`cnc-turning-revB→revC`、`heat-treatment-tempering-revA→tempering`、`iqc-inspection-2023→iqc-inspection`、`welding-sop-aluminum-v1→welding-sop-aluminum`、`injection-process-350-revB→injection-process-350`）**+ 1 份到期废止**（`hazmat-handling-2023`）= 6 份非现行文档。后四组是 Ruling 14 补的旧版孪生。**"废止的那几份正文必须完整可读"这条纪律原样成立**，6 份都在 `corpus_mfg/` 里且由 `test_every_non_current_document_actually_exists_in_the_corpus` 逐个点名核过。
+
 - [ ] **Step 3: 跑注册表守卫**
 
 Run: `./.venv/Scripts/python.exe -m pytest tests/test_eval_suites.py -q`
@@ -1099,7 +1098,7 @@ Expected: `recall_at_k` / `mrr` / `retired_leak_count` / `samples` 与 Step 1 �
 - [ ] **Step 2: 单套件先跑**（省时，且失败面小）
 
 Run: `./.venv/Scripts/python.exe -m evaluation.report --mysql --suite manufacturing`
-Expected: 退出码 0；Tier 1b 四臂齐全；`vectors_written` 在 70–80 之间（若明显小于 Step 3 的块数，说明有文档没被 `STATUS_COMPLETED` 覆盖）。
+Expected: 退出码 0；Tier 1b 四臂齐全；`vectors_written` = **139**（Task 8 Step 3 实测的那个数，与 chunk 数必须一致；原本这里写"在 70–80 之间"，那个区间已按 Ruling 12 作废）。若明显小于块数，说明有文档没被 `STATUS_COMPLETED` 覆盖。
 
 - [ ] **Step 3: 两套并跑**
 

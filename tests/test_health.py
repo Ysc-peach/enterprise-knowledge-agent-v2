@@ -65,13 +65,35 @@ def test_mysql_takes_priority_over_upper_layers(client, monkeypatch):
 
 
 def test_error_body_does_not_leak_internal_address(client, monkeypatch):
-    """失败时只给一句话，不带主机名 / 端口 —— 内网拓扑不进响应体。"""
+    """失败时只给一句话，不带主机名 / 端口 —— 内网拓扑不进响应体。
+
+    ⚠️ 靶子必须**在本用例里钉死**，不能把某个具体端口写成字面量。原先这里是
+    `"19530" not in resp.text`，而 2026-11-13 把 Milvus 的宿主端口让到了 19531
+    （本机 19530 归另一个项目 hospital-demo-ai，见 `deploy/README.md`「端口 19531」）——
+    那个字面量从此和系统里任何一处都对不上：真要是泄露，漏的是 19531，守卫却还在盯
+    19530，一条安全断言就这样变成了永远绿灯、且**改动本身不会让它红**。
+    同一个坑（以及为什么连 `settings` 的现值都不能直接抄）在
+    `tests/test_vectors.py` 里那段"断言的靶子必须在本测试里钉死"的注释已经写过一次了。
+
+    端口挑 45330 这种怪值：payload 里合法出现的数字（时间戳、计数）不会撞上它，
+    否则就是一个会随机红的守卫。
+    """
+    from app.config import settings
+
+    host_sentinel = "milvus-prod.internal.example"
+    port_sentinel = 45330
+    monkeypatch.setattr(settings, "MILVUS_HOST", host_sentinel)
+    monkeypatch.setattr(settings, "MILVUS_PORT", port_sentinel)
     _patch(monkeypatch, milvus=False)
 
     resp = client.get("/api/health")
     assert resp.json()["code"] == ErrorCode.MILVUS_ERROR
+    assert host_sentinel not in resp.text
+    assert str(port_sentinel) not in resp.text
     assert "192.168" not in resp.text
-    assert "19530" not in resp.text
+    # 反向对照：哨兵确实**能**被这个断言抓到 —— 否则上面两条是空断言。
+    assert host_sentinel in f"{settings.MILVUS_HOST}:{settings.MILVUS_PORT}"
+
 
 
 # ==================== 探活不能把自己拖死 ====================

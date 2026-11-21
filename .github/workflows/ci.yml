@@ -1,4 +1,5 @@
-# ⚠️ 这份配置面向 GitHub Actions。**仓库目前托管在 Gitee，不镜像到 GitHub 它就不会执行** ——
+# ⚠️ 仓库已从 Gitee 迁到 GitHub（origin 指向 GitHub，gitee 保留为备用远端），
+# 所以这份配置从 2026-11-21 起是真的会执行的 —— 此前它躺在仓库里从未生效过。
 # 写它不是为了有个绿徽章，是因为 `scripts/verify.sh` 这个入口本身就有价值（人和机器跑同一份），
 # 而 Gitee 的流水线（Gitee Go）是企业版功能。移植到别的 CI 只需要换掉外面这层壳。
 #
@@ -10,14 +11,23 @@ on:
   push:
     branches: [main]
   pull_request:
+  # 手动触发：刚打开 Actions、刚修完仓库设置时，不用等下一次 push 就能验证流水线本身通不通。
+  workflow_dispatch:
 
 jobs:
   backend:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # 版本核实于 2026-11-21（各仓库 releases/latest 的 tag）：
+      #   actions/checkout      v7.0.1
+      #   actions/setup-python  v7.1.0
+      #   actions/setup-node    v7.1.0
+      # 原先用的 v4/v5 跑在 Node 20 上，而 Node 20 已 EOL，Actions 会打印弃用警告并
+      # 强制切到 Node 24。写主版本号（@v7）而不是精确到补丁号：这是 action 的通行做法，
+      # 补丁级修复应当自动吃到。
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -37,11 +47,14 @@ jobs:
   web:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          # 22 而不是 20：Node 20 已 EOL，而且开发机的 node 是 22.22.2 ——
+          # CI 用一个 EOL 版本跑构建，等于让「本地能构建」失去参照。
+          # lockfileVersion 是 3，npm 10/11 都读得懂，不存在锁文件不兼容。
+          node-version: "22"
 
       # 用 npm ci 而不是 npm install：lock 文件与 package.json 不一致时
       # ci 直接失败，install 会静默改 lock —— 后者让"本地能构建、镜像里不能"这类

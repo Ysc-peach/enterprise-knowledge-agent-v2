@@ -231,7 +231,7 @@ def answer_from_faq(
     ⚠️ **曾经是已知边界、现已修复（2026-10-15）**：回放脱敏过去只看 `sources`，
     而 FAQ 命中的 `sources` 是空的 —— 用户日后失去该库权限时，这条 FAQ 答案不会
     像文档引用那样被隐藏。修法：落库 meta 带 `faq_kb_id`（答案真正出自哪个库），
-    `_cites_revoked_kb` 的判据并入它。
+    `_touched_revoked_kb` 的判据并入它。
     ⚠️ 别为了省事去判 `meta.searched_kb_ids`：普通 RAG 路径里它是"检索范围"而不是
     "答案引用了哪些库"（在三个库里搜、只命中一个，另两个 later 撤权不该连坐），
     FAQ 这条路才敢把"来源库"单独记。

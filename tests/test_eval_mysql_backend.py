@@ -15,10 +15,13 @@
   跑完库里不残留评测行。
 
 ⚠️ 除了标了 `requires_mysql` 的那条，这个文件**不会**去连 MySQL，
-所以默认套件在 MySQL 没起的时候照样全绿。
+所以默认套件在 MySQL 没起的时候照样全绿。唯一一次真实 socket 连接是
+`test_an_unreachable_eval_database_exits_3_not_1` 打到一个 bind 了但**没 listen**
+的回环端口 —— 那是要造真的连接失败，对面没有也不需要 MySQL。
 """
 
 import os
+import socket
 
 import pytest
 from sqlalchemy import create_engine, select
@@ -32,7 +35,7 @@ from app.config import settings
 from app.db.base import Base
 from app.models import Document, DocumentChunk, KnowledgeBase, Role, User
 from app.models.document import STATUS_COMPLETED
-from evaluation import harness, report
+from evaluation import dataset, harness, report
 
 requires_mysql = pytest.mark.skipif(
     os.getenv("RUN_MYSQL_INTEGRATION") != "1",
@@ -326,7 +329,7 @@ def test_both_tiers_derive_the_label_from_the_connection_dialect(monkeypatch):
                         lambda d: seen.append(d) or real(d))
     with monkeypatch.context() as m:
         m.setattr(settings, "EMBEDDING_API_KEY", "test-key")
-        m.setattr(harness, "embed_corpus", lambda factory: 42)
+        m.setattr(harness, "embed_corpus", lambda factory, collection: 42)
         m.setattr(harness, "purge_eval_rows", lambda factory: {})
         m.setattr(harness.vector_service, "search", lambda *a, **k: {
             "results": [], "reranked": False, "skipped_orphans": 0,
@@ -334,8 +337,8 @@ def test_both_tiers_derive_the_label_from_the_connection_dialect(monkeypatch):
         })
         m.setattr(harness.vector_store, "ensure_collection", lambda: None)
         m.setattr(harness.vector_store, "delete_by_kb", lambda kb: 0)
-        harness.run_tier1b(k=5)
-    harness.run_tier1a(k=5)
+        harness.run_tier1b(dataset.suite("policy"), k=5)
+    harness.run_tier1a(dataset.suite("policy"), k=5)
 
     assert "sqlite" in seen, seen
     assert len(seen) >= 2, "两档都要自报口径"
@@ -346,7 +349,7 @@ def test_metric_block_carries_backend_and_database():
 
     两个 schema 名只差一个后缀，出事时要能一眼看出当时连的是哪个。
     """
-    out = harness.run_tier1a(k=5)
+    out = harness.run_tier1a(dataset.suite("policy"), k=5)
     assert out["engine"]["backend"] == harness.EVAL_SQLITE
     assert out["engine"]["database"]
     assert "fulltext" not in out["engine"]["keyword_path"].lower()
@@ -363,7 +366,7 @@ def test_purge_removes_eval_rows_and_leaves_business_rows():
     """
     factory = persistent_sqlite_factory()
     business = seed_business_rows(factory)
-    harness.ingest(factory)
+    harness.ingest(factory, dataset.suite("policy"))
 
     removed = harness.purge_eval_rows(factory)
 
@@ -404,9 +407,9 @@ def test_second_ingest_without_a_purge_hits_a_unique_key():
     "看起来更严谨"的多余代码，迟早被人删掉。
     """
     factory = persistent_sqlite_factory()
-    harness.ingest(factory)
+    harness.ingest(factory, dataset.suite("policy"))
     with pytest.raises(IntegrityError):
-        harness.ingest(factory)
+        harness.ingest(factory, dataset.suite("policy"))
 
 
 def test_eval_database_purges_leftovers_before_ingest(monkeypatch):
@@ -417,13 +420,13 @@ def test_eval_database_purges_leftovers_before_ingest(monkeypatch):
     order: list = []
     real_ingest, real_purge = harness.ingest, harness.purge_eval_rows
     monkeypatch.setattr(harness, "ingest",
-                        lambda f: order.append("ingest") or real_ingest(f))
+                        lambda f, s: order.append("ingest") or real_ingest(f, s))
     monkeypatch.setattr(harness, "purge_eval_rows",
                         lambda f: order.append("purge") or real_purge(f))
 
     factory = persistent_sqlite_factory()
     monkeypatch.setattr(harness, "build_session_factory", lambda backend=None: factory)
-    with harness.eval_database(harness.EVAL_SQLITE):
+    with harness.eval_database(harness.EVAL_SQLITE, dataset.suite("policy")):
         pass
     assert order.index("purge") < order.index("ingest"), order
 
@@ -433,7 +436,9 @@ def test_eval_database_context_purges_on_exit(monkeypatch):
     factory = persistent_sqlite_factory()
     monkeypatch.setattr(harness, "build_session_factory", lambda backend=None: factory)
 
-    with harness.eval_database(harness.EVAL_SQLITE) as f:
+    with harness.eval_database(
+        harness.EVAL_SQLITE, dataset.suite("policy")
+    ) as f:
         with f() as db:
             assert db.scalar(select(Document.id)) is not None
     with factory() as db:
@@ -445,7 +450,9 @@ def test_ingest_happens_inside_the_context():
 
     否则调用方拿到一个空库、recall 全 0，报出来像"检索崩了"。
     """
-    with harness.eval_database() as factory:
+    with harness.eval_database(
+        harness.EVAL_SQLITE, dataset.suite("policy")
+    ) as factory:
         with factory() as db:
             assert db.scalar(select(Document.id)) is not None
 
@@ -460,11 +467,7 @@ def test_report_uses_the_engine_block_for_its_own_caveats():
     上 `--mysql` 之后那句话当场变成假话，而且假在最显眼的一行 —— 报告是这一层
     唯一的对外交付面，它自己写口径就等于既当运动员又当裁判。
     """
-    results = {
-        "backend": harness.EVAL_SQLITE,
-        "tier1a": harness.run_tier1a(k=5),
-        "tier1b": None, "tier1b_skipped": "未运行", "tier2": None,
-    }
+    results = _two_layer(harness.EVAL_SQLITE, tier1a=harness.run_tier1a(dataset.suite("policy"), k=5))
     md = report.render_markdown(results, [])
 
     assert harness.keyword_path_label(harness.EVAL_SQLITE) in md
@@ -478,15 +481,13 @@ def test_the_same_renderer_says_fulltext_for_a_mysql_shape():
     不真连库：把 `engine` 块换成 MySQL 那一支的字段即可，这一条测的是渲染层
     "只转录、不判断"。
     """
-    t1 = harness.run_tier1a(k=5)
+    t1 = harness.run_tier1a(dataset.suite("policy"), k=5)
     t1["engine"] = {
         "backend": harness.EVAL_MYSQL,
         "database": settings.EVAL_MYSQL_DATABASE,
         "keyword_path": harness.keyword_path_label(harness.EVAL_MYSQL),
     }
-    md = report.render_markdown(
-        {"tier1a": t1, "tier1b": None, "tier1b_skipped": "未运行", "tier2": None}, []
-    )
+    md = report.render_markdown(_two_layer(harness.EVAL_MYSQL, tier1a=t1), [])
     assert "FULLTEXT" in md
     assert "LIKE" not in md
 
@@ -515,9 +516,9 @@ def test_run_all_threads_the_backend_to_every_tier(monkeypatch):
     """
     seen: list = []
     monkeypatch.setattr(harness, "run_tier1a",
-                        lambda k=5, backend="sqlite": seen.append(("1a", backend)) or _slim())
+                        lambda s, k=5, backend=None: seen.append(("1a", backend)) or _slim())
     monkeypatch.setattr(harness, "run_tier1b",
-                        lambda k=5, backend="sqlite": seen.append(("1b", backend)) or {"skipped": "x"})
+                        lambda s, k=5, backend=None: seen.append(("1b", backend)) or {"skipped": "x"})
 
     out = report.run_all(backend=harness.EVAL_MYSQL)
     assert set(seen) == {("1a", harness.EVAL_MYSQL), ("1b", harness.EVAL_MYSQL)}, seen
@@ -544,29 +545,31 @@ def test_vector_tier_requested_is_about_the_command_not_the_environment():
 def test_run_all_does_not_run_the_paid_vector_tier_by_default(monkeypatch):
     """🔴 默认调用一条 embedding 请求都不许发。"""
     called: list = []
-    monkeypatch.setattr(harness, "run_tier1a", lambda k=5, backend="sqlite": _slim())
+    monkeypatch.setattr(harness, "run_tier1a", lambda s, k=5, backend=None: _slim())
     monkeypatch.setattr(
-        harness, "run_tier1b", lambda k=5, backend="sqlite": called.append(backend) or {}
+        harness, "run_tier1b", lambda s, k=5, backend=None: called.append(backend) or {}
     )
 
     out = report.run_all(backend=harness.EVAL_SQLITE)
     assert called == [], "免费档去跑了要花钱的 Tier 1b"
-    assert out["tier1b"] is None
+    # 逐套件断言，不给"只把第一个套件的档位设成 None"留门：
+    # 结果按套件分层之后，`out["tier1b"]` 这种扁平读法本身就是错的。
+    assert all(t["tier1b"] is None for t in out["suites"].values()), out["suites"]
     # 没跑必须**说得出为什么没跑**，还得给出怎么要：静默缺席就是下一张假报告的开始
-    assert "--tier1b" in (out["tier1b_skipped"] or ""), out["tier1b_skipped"]
+    assert all("--tier1b" in (t["tier1b_skipped"] or "") for t in out["suites"].values()), out
 
 
 def test_run_all_runs_the_paid_tier_only_when_asked_on_sqlite(monkeypatch):
     seen: list = []
-    monkeypatch.setattr(harness, "run_tier1a", lambda k=5, backend="sqlite": _slim())
+    monkeypatch.setattr(harness, "run_tier1a", lambda s, k=5, backend=None: _slim())
     monkeypatch.setattr(
         harness, "run_tier1b",
-        lambda k=5, backend="sqlite": seen.append(backend) or {"skipped": "x"},
+        lambda s, k=5, backend=None: seen.append(backend) or {"skipped": "x"},
     )
 
     out = report.run_all(backend=harness.EVAL_SQLITE, with_vector_tier=True)
-    assert seen == [harness.EVAL_SQLITE], seen
-    assert out["tier1b_skipped"] == "x"
+    assert seen == [harness.EVAL_SQLITE] * len(out["suites"]), seen
+    assert all(t["tier1b_skipped"] == "x" for t in out["suites"].values()), out
 
 
 def test_main_wires_the_command_into_run_all(monkeypatch, tmp_path):
@@ -578,13 +581,11 @@ def test_main_wires_the_command_into_run_all(monkeypatch, tmp_path):
     """
     captured: dict = {}
 
-    def fake_run_all(k=5, backend=None, with_vector_tier=None):
+    def fake_run_all(k=5, backend=None, with_vector_tier=None, suites=None):
         captured["backend"] = backend
         captured["with_vector_tier"] = with_vector_tier
-        return {
-            "backend": backend, "tier1a": _slim(), "tier1b": None,
-            "tier1b_skipped": "x", "tier2": None,
-        }
+        captured["suites"] = suites
+        return _two_layer(backend, tier1a=_slim(), tier1b_skipped="x")
 
     monkeypatch.setattr(report, "run_all", fake_run_all)
     monkeypatch.setattr(report, "DOCS_DIR", tmp_path)
@@ -594,6 +595,113 @@ def test_main_wires_the_command_into_run_all(monkeypatch, tmp_path):
     assert report.main(["--tier1b"]) == 0
     assert captured["with_vector_tier"] is True, captured
     assert captured["backend"] == harness.EVAL_SQLITE, captured
+    # 不给 `--suite` 时必须传 **None**（= 全部注册套件），不能在这里替它填一个默认值：
+    # `main` 里写一次 `suites or ("policy",")` 就等于把"新套件静默不跑"重新装回命令行。
+    assert captured["suites"] is None, captured
+
+    assert report.main(["--tier1b", "--suite", "policy"]) == 0
+    assert captured["suites"] == ("policy",), captured
+
+
+def test_a_stale_eval_schema_exits_3_not_1(monkeypatch, tmp_path, capsys):
+    """🔴 后端配错要说"这次没跑起来"（3），不许以未捕获异常冒充硬门禁失败（1）。
+
+    走的是**真实报错点**而不是替身抛异常：`--mysql` + 评测库还停在上一版迁移。
+    本分支自己加了 `e8a1c4f7b902`，于是"代码 head 往前走、评测库没升"是下一次
+    `--mysql` 就会撞上的形状（Task 17 的第一步），不是假想的边角。
+    `check_eval_schema` 抛 `EvalBackendError`，穿过 `eval_database` 与 `run_all`；
+    `main` 接不住时进程以 **1** 退出，而 1 在这份工具里的意思是"非现行文档被召回"。
+    """
+    ingest_calls: list = []
+    monkeypatch.setattr(harness, "build_mysql_engine", lambda: FakeEngine("mysql"))
+    monkeypatch.setattr(
+        harness, "read_schema_state", lambda engine: ("a7f1c93d5b28", True)
+    )
+    monkeypatch.setattr(
+        harness, "run_tier1b", lambda s, k=5, backend=None: {"skipped": "x"}
+    )
+    monkeypatch.setattr(harness, "ingest", lambda *a, **k: ingest_calls.append(a))
+    monkeypatch.setattr(report, "BASELINE_FILE", tmp_path / "baseline.json")
+    monkeypatch.setattr(report, "DOCS_DIR", tmp_path / "docs")
+    monkeypatch.setattr(report, "RESULTS_DIR", tmp_path / "results")
+
+    assert report.main(["--mysql", "--suite", "policy"]) == 3
+    printed = capsys.readouterr().out
+    # 报错里那句能照做的提示必须原样到人眼前，而不是换成一句"后端错误"
+    assert "alembic upgrade head" in printed, printed
+    assert ingest_calls == [], "后端还没验就把语料灌了"
+    assert not (tmp_path / "results").exists(), "一次没跑起来的运行不该留下结果文件"
+    assert not (tmp_path / "docs").exists(), "同上，报告也不写"
+
+
+def test_a_real_leak_still_exits_1_through_the_same_entry(monkeypatch, tmp_path):
+    """上一条的**正面对照**：真泄漏仍必须是 1。
+
+    接后端错误的 handler 若写成 `except Exception`、或顺手把它翻成 3，
+    这条会红 —— 两种失败不许共用一个红色信号，也不许互相吞掉。
+    """
+    leaked = {**_slim(), "retired_leak_count": 1}
+    monkeypatch.setattr(
+        report, "run_all",
+        lambda **kw: _two_layer(harness.EVAL_MYSQL, tier1a=leaked),
+    )
+    monkeypatch.setattr(report, "BASELINE_FILE", tmp_path / "baseline.json")
+    monkeypatch.setattr(report, "DOCS_DIR", tmp_path / "docs")
+    monkeypatch.setattr(report, "RESULTS_DIR", tmp_path / "results")
+
+    assert report.main(["--mysql"]) == 1
+
+
+def test_an_unexpected_crash_is_not_disguised_as_a_missing_dependency(monkeypatch, tmp_path):
+    """上一条 handler 接的是**类型**，不是"任何异常"。
+
+    放宽成 `except Exception` 的话，`run_all` 里的真 bug 会被翻成 3
+    （"依赖缺失 / 后端配错，没跑起来"）—— 一句关于原因的假话，而且 traceback 没了，
+    修的人连栈都看不到。3 只留给"这次运行 / 这台机器配错了"，真 bug 要响。
+    """
+    def boom(**kw):
+        raise RuntimeError("run_all 里的真 bug")
+
+    monkeypatch.setattr(report, "run_all", boom)
+    monkeypatch.setattr(report, "BASELINE_FILE", tmp_path / "baseline.json")
+    monkeypatch.setattr(report, "DOCS_DIR", tmp_path / "docs")
+    monkeypatch.setattr(report, "RESULTS_DIR", tmp_path / "results")
+
+    with pytest.raises(RuntimeError, match="run_all 里的真 bug"):
+        report.main([])
+
+
+def test_an_unreachable_eval_database_exits_3_not_1(monkeypatch, tmp_path, capsys):
+    """🔴 库**连不上**也是"这次没跑起来"（3），不许以未捕获异常冒充硬门禁失败（1）。
+
+    上一条挡的是"连上了但结构不对"，这一条挡的是"根本没连上"：五种 typed 配错
+    都在 `read_schema_state` **之后**才判得到，而连接失败发生在它里面第一句
+    `engine.connect()` —— 于是 `OperationalError` 绕过全部 typed 分支直接冒出 `main`。
+    2026-11-16 实测撞到：本机 `MySQL80` 服务是 Stopped，`--mysql` 以 **1** 退出，
+    而 1 在这份工具里的意思是"非现行文档被召回"。一次服务没起，报成一次质量事故。
+
+    造的是**真错误**而不是替身抛异常：回环上 bind 一个端口但**不 listen**，
+    操作系统对它的 connect 一律回 10061，pymysql 翻成 2003。socket 全程握着，
+    所以不存在"端口被别人抢走"的竞态，也不需要本机真的装着 MySQL。
+    """
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        monkeypatch.setattr(settings, "MYSQL_HOST", "127.0.0.1")
+        monkeypatch.setattr(settings, "MYSQL_PORT", port)
+        monkeypatch.setattr(settings, "MYSQL_PASSWORD", "sentinel-do-not-print")
+        monkeypatch.setattr(report, "BASELINE_FILE", tmp_path / "baseline.json")
+        monkeypatch.setattr(report, "DOCS_DIR", tmp_path / "docs")
+        monkeypatch.setattr(report, "RESULTS_DIR", tmp_path / "results")
+
+        assert report.main(["--mysql", "--suite", "policy"]) == 3
+
+    printed = capsys.readouterr().out
+    assert str(port) in printed, f"得说清连的是哪个端口，否则人不知道该去看谁：{printed}"
+    assert settings.EVAL_MYSQL_DATABASE in printed, "得说清是哪个评测 schema"
+    assert "sentinel-do-not-print" not in printed, "报错把数据库密码印出来了"
+    assert not (tmp_path / "results").exists(), "一次没跑起来的运行不该留下结果文件"
+    assert not (tmp_path / "docs").exists(), "同上，报告也不写"
 
 
 def _slim() -> dict:
@@ -602,8 +710,28 @@ def _slim() -> dict:
         "tier": "1a", "k": 5, "recall_at_k": 1.0, "mrr": 1.0,
         "per_category": {}, "samples": {"graded": 1, "refusal": 0},
         "retired_leak_count": 0, "retired_leaks": [], "misses": [],
+        "suite": "policy",
         "engine": {"backend": harness.EVAL_MYSQL, "database": "eval",
                    "keyword_path": harness.keyword_path_label(harness.EVAL_MYSQL)},
+    }
+
+
+def _two_layer(backend: str, tier1a: dict, tier1b=None,
+               tier1b_skipped: str = "未运行") -> dict:
+    """按 Task 4 的形状搭一份结果 —— 档位住在 `suites[套件名]` 里面。
+
+    为什么这里自己拼而不调 `report.run_all`：这两条渲染用例喂的是**手改过的 `engine` 块**
+    （MySQL 那一支的字段），真跑一遍拿不到那个形状。形状契约本身由
+    `tests/test_eval_suite_isolation.py::test_results_shape_has_suites_key` 钉着，
+    本文件只借它的骨架。
+    """
+    return {
+        "backend": backend,
+        "suites": {"policy": {
+            "tier1a": tier1a, "tier1b": tier1b,
+            "tier1b_skipped": tier1b_skipped, "tier2": None,
+        }},
+        "requested_suites": ["policy"],
     }
 
 
@@ -617,7 +745,7 @@ def test_tier1a_on_real_mysql_uses_the_fulltext_branch():
     这条是整个改动的验收。任何一条不成立，"混合检索在真 MySQL 上量过了"这句话
     就不能写进报告。
     """
-    out = harness.run_tier1a(k=5, backend=harness.EVAL_MYSQL)
+    out = harness.run_tier1a(dataset.suite("policy"), k=5, backend=harness.EVAL_MYSQL)
     assert "fulltext" in out["engine"]["keyword_path"].lower()
     assert out["engine"]["backend"] == harness.EVAL_MYSQL
     assert out["samples"]["graded"] > 0
