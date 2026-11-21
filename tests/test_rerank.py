@@ -27,6 +27,21 @@ from app.services import vector_service
 _USER = SimpleNamespace(username="tester")
 
 
+@pytest.fixture(autouse=True)
+def _default_rerank_endpoint(monkeypatch):
+    """整个模块默认给一个合法的 base URL，用例不去读机器上的 .env。
+
+    不钉住它的后果是「本地全绿、CI 首跑就红」：`_endpoint()` 会拼出相对路径
+    `"/rerank"`，httpx 取 cookie 时把这个 URL 交给 `urllib.request`，urllib 只认
+    带 scheme 的绝对 URL，抛 `ValueError: unknown url type: '/rerank'` ——
+    报错点隔了一个库，看不出真正原因是没配地址。2026-11-21 第一次 CI 的现场。
+
+    这是**模块级**默认而不是全仓默认：其它模块碰到重排都是把 `rerank()` 整个函数
+    打桩，根本不经过这条路径。要测「地址没配」的用例自己覆盖成空值。
+    """
+    monkeypatch.setattr(settings, "EMBEDDING_BASE_URL", "https://rerank.test/v1")
+
+
 def _hit(chunk_id: int, score: float, name: str = "员工手册.txt") -> dict:
     return {
         "chunk_id": chunk_id,
@@ -210,6 +225,31 @@ def test_reranker_without_key_raises_before_request(monkeypatch):
     # 守卫被删掉时 AssertionError 也会被包成 50007，只比 code 的用例会假绿
     # （实测过：去掉守卫后本用例仍然绿，加上这条断言才变红）。
     assert exc.value.message == "未配置 EMBEDDING_API_KEY"
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_reranker_without_base_url_raises_a_config_error(monkeypatch, blank):
+    """没配 EMBEDDING_BASE_URL 时要报**配置错误**，不能让相对 URL 自己炸在 httpx 里。
+
+    空串和纯空白都要判：「配了一堆空格」和「没配」在配置层面是同一件事，
+    只看 `if not ...` 会漏掉后者，而它拼出来的同样是相对路径。
+
+    会红的生产改动：删掉 `_endpoint()` 里的判空（或改成不 strip 的判断）。
+    删判空后真正抛出来的是 `ValueError: unknown url type: '/rerank'`，会被
+    `except Exception` 包成一句模糊的「重排服务调用失败」—— 所以这里必须断言
+    **消息**而不只是错误码，理由与上一条用例完全一样：只比 code 会假绿。
+    """
+    monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "EMBEDDING_BASE_URL", blank)
+
+    def must_not_be_called(*a, **kw):
+        raise AssertionError("地址没配时不该发出请求")
+
+    monkeypatch.setattr(reranker.httpx, "post", must_not_be_called)
+    with pytest.raises(AppException) as exc:
+        reranker.rerank("q", ["d"], top_n=1)
+    assert exc.value.code == ErrorCode.EMBEDDING_ERROR
+    assert exc.value.message == "未配置 EMBEDDING_BASE_URL"
 
 
 def test_reranker_skips_out_of_range_index(monkeypatch):
@@ -487,12 +527,8 @@ def _stub_the_wire(monkeypatch, box: dict) -> None:
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
     monkeypatch.setattr(settings, "EMBEDDING_API_KEY", "test-key")
-    # base URL 必须显式钉死，不能让用例去读机器上的 .env。
-    # 漏了它，`_endpoint()` 就拼出相对路径 "/rerank"，而 httpx 在取 cookie 时会把
-    # 这个 URL 递给 urllib.request，urllib 不认相对 URL，于是抛
-    # `ValueError: unknown url type: '/rerank'` —— 报错点离真正的原因隔了整整
-    # 一个库，2026-11-21 的第一次 CI 就是栽在这里（本地有 .env 所以一直绿）。
-    monkeypatch.setattr(settings, "EMBEDDING_BASE_URL", "https://rerank.test/v1")
+    # base URL 由模块级 fixture `_default_rerank_endpoint` 钉死；这里不再重复设置，
+    # 但要记住它为什么存在 —— 少那一行，本节的用例就会去读机器上的 .env。
     # 代理变量只留 NO_PROXY：有没有 HTTP(S)_PROXY 会决定挂载哪张传输表，
     # 让它随机器漂会让这两条用例时红时绿。
     for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",

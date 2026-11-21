@@ -89,7 +89,20 @@ _normalize_proxy_env()
 
 
 def _endpoint() -> str:
-    return settings.EMBEDDING_BASE_URL.strip().rstrip("/") + "/rerank"
+    """重排地址。
+
+    base URL 为空必须**在这里**就判掉，不能让它拼出相对路径：`"" + "/rerank"`
+    得到的是 `"/rerank"`，而 httpx 取 cookie 时会把该 URL 交给 `urllib.request`，
+    urllib 只认带 scheme 的绝对 URL，于是抛 `ValueError: unknown url type: '/rerank'`
+    —— 报错点落在另一个库里，看不出真正原因是没配地址（2026-11-21 首次 CI 的现场）。
+
+    口径与 embedding.py 的 `_get_client()` 对称：那两行检查是同一个缺口的两半，
+    这里少了一半，就成了「embedding 报得出配置缺失、rerank 报不出」。
+    """
+    base = settings.EMBEDDING_BASE_URL.strip()
+    if not base:
+        raise AppException(ErrorCode.EMBEDDING_ERROR, "未配置 EMBEDDING_BASE_URL")
+    return base.rstrip("/") + "/rerank"
 
 
 def _wrap_error(exc: Exception) -> AppException:
@@ -118,6 +131,11 @@ def rerank(query: str, documents: list[str], top_n: int) -> list[tuple[int, floa
     if not settings.EMBEDDING_API_KEY:
         raise AppException(ErrorCode.EMBEDDING_ERROR, "未配置 EMBEDDING_API_KEY")
 
+    # 地址必须在 try **之外**算：下面那个 `except Exception` 会把任何异常收敛成
+    # 「重排服务调用失败」，配置缺失一旦在里面抛，就伪装成上游故障 ——
+    # 用户和日志都看不出是没配地址。放在这里与上面那条 key 检查同一个层级。
+    endpoint = _endpoint()
+
     payload = {
         "model": settings.RERANK_MODEL,
         "query": query,
@@ -127,7 +145,7 @@ def rerank(query: str, documents: list[str], top_n: int) -> list[tuple[int, floa
     }
     try:
         resp = httpx.post(
-            _endpoint(),
+            endpoint,
             headers={
                 "Authorization": "Bearer " + settings.EMBEDDING_API_KEY,
                 "Content-Type": "application/json",
