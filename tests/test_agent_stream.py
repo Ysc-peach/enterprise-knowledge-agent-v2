@@ -252,7 +252,7 @@ def test_other_users_conversation_rejected_before_stream(client, make_user, agen
         json={"query": "年假", "conversation_id": conv_id},
         headers=other["headers"],
     )
-    assert resp.status_code == 200, "HTTP 恒 200，真错在 body.code"
+    assert resp.status_code == 404, "越权会话返回标准 HTTP 404"
     assert "text/event-stream" not in resp.headers.get("content-type", ""), (
         "越权不该返回一个 SSE 流"
     )

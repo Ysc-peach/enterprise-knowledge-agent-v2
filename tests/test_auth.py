@@ -126,7 +126,7 @@ def test_unhandled_exception_stays_in_envelope(client):
 
     raw = TestClient(client.app, raise_server_exceptions=False)
     r = raw.get("/_boom_for_test")
-    assert r.status_code == 200
+    assert r.status_code == 500
     assert r.json()["code"] == 59999
     assert "hunter2" not in r.text
     assert "Traceback" not in r.text

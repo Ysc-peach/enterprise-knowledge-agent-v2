@@ -41,6 +41,7 @@ class ErrorCode:
     # 用 409（Conflict）而不是 429 —— 429 的语义是"单位时间内请求太多，等会儿再来"，
     # 而这里是"存量到顶了，得先删掉一些"，重试再多次也没用，两者提示语完全不同。
     RESOURCE_LIMIT_EXCEEDED = 40900   # 对应 HTTP 409 资源配额已达上限
+    CONFLICT = 40900             # 对应 HTTP 409 资源状态冲突 / 重复提交
     TOO_MANY_REQUESTS = 42900    # 对应 HTTP 429 请求过于频繁（限流）
 
     # ===== 5xxxx：服务端 =====

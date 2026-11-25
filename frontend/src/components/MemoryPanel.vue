@@ -122,7 +122,7 @@ onMounted(loadMemories)
             v-model="memDraft"
             size="small"
             placeholder="记住一件事，如：我在财务部"
-            maxlength="200"
+            maxlength="2000"
             @keyup.enter="addMemory"
           />
           <el-button

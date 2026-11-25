@@ -26,6 +26,21 @@ def get_by_message_and_user(
     )
 
 
+def map_by_messages_and_user(
+    db: Session, message_ids: list[int], user_id: int
+) -> dict[int, str]:
+    """批量查当前用户对一批消息的评分（message_id -> rating），避免回放历史时 N+1。"""
+    if not message_ids:
+        return {}
+    rows = db.execute(
+        select(MessageFeedback.message_id, MessageFeedback.rating).where(
+            MessageFeedback.user_id == user_id,
+            MessageFeedback.message_id.in_(message_ids),
+        )
+    ).all()
+    return {msg_id: rating for msg_id, rating in rows}
+
+
 def upsert(
     db: Session,
     message_id: int,

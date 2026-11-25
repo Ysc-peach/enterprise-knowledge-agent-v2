@@ -11,7 +11,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
-import { auditApi, systemApi, vectorApi } from '../api'
+import { auditApi, jobApi, systemApi, vectorApi } from '../api'
 import { keywordPathView, metricOrDash, visibilityView } from '../utils/vectorHealth'
 
 const healthLoading = ref(false)
@@ -19,6 +19,54 @@ const health = ref(null)
 
 const vectorLoading = ref(false)
 const vectorHealth = ref(null)
+
+const jobsLoading = ref(false)
+const jobs = ref([])
+const jobCounts = ref({})
+const jobStatusFilter = ref('')
+
+const JOB_STATUS_TEXT = {
+  queued: '排队中',
+  running: '执行中',
+  succeeded: '成功',
+  failed: '失败',
+}
+const JOB_STATUS_TYPE = {
+  queued: 'info',
+  running: 'warning',
+  succeeded: 'success',
+  failed: 'danger',
+}
+const JOB_TYPE_TEXT = {
+  ingest: '文档摄取',
+  vectorize_doc: '单文档向量化',
+  vectorize_kb: '整库批量向量化',
+}
+
+async function loadJobs() {
+  jobsLoading.value = true
+  try {
+    const params = { limit: 30 }
+    if (jobStatusFilter.value) params.status = jobStatusFilter.value
+    const body = await jobApi.list(params)
+    jobs.value = body.data?.items || []
+    jobCounts.value = body.data?.counts || {}
+  } catch {
+    /* 忽略 */
+  } finally {
+    jobsLoading.value = false
+  }
+}
+
+async function retryJobRow(row) {
+  try {
+    await jobApi.retry(row.id)
+    ElMessage.success(`任务 #${row.id} 已重新入队`)
+    await loadJobs()
+  } catch {
+    /* 拦截器已提示 */
+  }
+}
 
 const auditLoading = ref(false)
 const auditLogs = ref([])
@@ -42,8 +90,9 @@ async function loadHealth() {
   try {
     const body = await systemApi.health()
     health.value = body.data
-  } catch {
-    /* 拦截器已提示（后端没起时这里也会失败，下方有兜底文案） */
+  } catch (e) {
+    // 依赖异常时 /api/health 返回 HTTP 503 + body.data（逐项状态），仍需渲染各组件红绿灯
+    if (e?.data) health.value = e.data
   } finally {
     healthLoading.value = false
   }
@@ -143,6 +192,7 @@ async function loadAuditActions() {
 function loadAll() {
   loadHealth()
   loadVector()
+  loadJobs()
   loadAuditActions()
   loadAudit()
 }
@@ -288,6 +338,69 @@ onMounted(loadAll)
         </template>
       </template>
       <el-empty v-else description="尚未自检" :image-size="60" />
+    </el-card>
+
+    <el-card v-loading="jobsLoading">
+      <template #header>
+        <div class="card-head">
+          <span>
+            后台任务队列
+            <el-tag size="small" type="info" class="head-tag">排队 {{ jobCounts.queued || 0 }}</el-tag>
+            <el-tag size="small" type="warning" class="head-tag">执行中 {{ jobCounts.running || 0 }}</el-tag>
+            <el-tag size="small" type="success" class="head-tag">成功 {{ jobCounts.succeeded || 0 }}</el-tag>
+            <el-tag size="small" type="danger" class="head-tag">失败 {{ jobCounts.failed || 0 }}</el-tag>
+          </span>
+          <div class="head-actions">
+            <el-select
+              v-model="jobStatusFilter"
+              placeholder="全部状态"
+              clearable
+              size="small"
+              style="width: 120px"
+              @change="loadJobs"
+            >
+              <el-option v-for="(label, val) in JOB_STATUS_TEXT" :key="val" :label="label" :value="val" />
+            </el-select>
+            <el-button size="small" :loading="jobsLoading" @click="loadJobs">刷新</el-button>
+          </div>
+        </div>
+      </template>
+      <el-empty v-if="!jobs.length" description="暂无后台摄取/向量化任务" :image-size="60" />
+      <el-table v-else :data="jobs" size="small">
+        <el-table-column prop="id" label="#" width="60" />
+        <el-table-column label="类型" width="120">
+          <template #default="{ row }">{{ JOB_TYPE_TEXT[row.job_type] || row.job_type }}</template>
+        </el-table-column>
+        <el-table-column label="对象" width="130">
+          <template #default="{ row }">
+            库 #{{ row.knowledge_base_id }}<template v-if="row.document_id"> · 文档 #{{ row.document_id }}</template>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="90">
+          <template #default="{ row }">
+            <el-tag size="small" :type="JOB_STATUS_TYPE[row.status] || 'info'">
+              {{ JOB_STATUS_TEXT[row.status] || row.status }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="阶段 / 进度" width="150">
+          <template #default="{ row }">{{ row.stage }} ({{ row.progress }}%)</template>
+        </el-table-column>
+        <el-table-column label="失败原因" min-width="200" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.error_msg || '—' }}</template>
+        </el-table-column>
+        <el-table-column label="操作" width="80" fixed="right">
+          <template #default="{ row }">
+            <el-button
+              v-if="row.status === 'failed'"
+              link
+              type="primary"
+              size="small"
+              @click="retryJobRow(row)"
+            >重试</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
     </el-card>
 
     <el-card v-loading="auditLoading">

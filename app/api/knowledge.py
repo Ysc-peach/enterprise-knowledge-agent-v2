@@ -17,7 +17,7 @@
 
 import logging
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, rate_limit, require_admin
@@ -25,6 +25,8 @@ from app.core.response import ApiResponse, success
 from app.db.session import get_db
 from app.models.knowledge_base import KnowledgeBase
 from app.models.user import User
+from app.repositories import document_repository
+from app.schemas.job import IngestionJobOut
 from app.schemas.knowledge import (
     KnowledgeBaseCreate,
     KnowledgeBaseOut,
@@ -33,21 +35,29 @@ from app.schemas.knowledge import (
     MemberCandidateOut,
 )
 from app.schemas.search import VectorizeResult
-from app.services import knowledge_service, user_service, vector_service
+from app.services import ingestion_service, knowledge_service, user_service, vector_service
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/knowledge", tags=["知识库"])
 
 
-def _kb_out(kb: KnowledgeBase, perm: str | None) -> dict:
+def _kb_out(
+    kb: KnowledgeBase,
+    perm: str | None,
+    *,
+    doc_stats: tuple[int, object] | None = None,
+) -> dict:
     """拼知识库的响应体。
 
-    my_permission 由调用方算好传进来：列表已经一次性算完，
-    在这里再查一次就是每个库多一条 SQL。
+    my_permission 与 doc_stats 由调用方批量算好传进来，避免 N+1 查询。
     """
     data = KnowledgeBaseOut.model_validate(kb).model_dump(mode="json")
     data["my_permission"] = perm
+    if doc_stats is not None:
+        count, latest = doc_stats
+        data["document_count"] = count
+        data["latest_doc_updated_at"] = latest.isoformat() if latest is not None else None
     return data
 
 
@@ -57,7 +67,8 @@ def list_knowledge(
     db: Session = Depends(get_db),
 ):
     items = knowledge_service.list_my_kbs(db, current_user)
-    return success([_kb_out(kb, perm) for kb, perm in items])
+    stats_map = document_repository.stats_by_kb_ids(db, [kb.id for kb, _ in items])
+    return success([_kb_out(kb, perm, doc_stats=stats_map.get(kb.id, (0, None))) for kb, perm in items])
 
 
 @router.post("", summary="创建知识库（仅系统管理员）")
@@ -77,7 +88,10 @@ def get_knowledge(
     db: Session = Depends(get_db),
 ):
     kb = knowledge_service.ensure_kb_permission(db, current_user, kb_id, "read")
-    return success(_kb_out(kb, knowledge_service.get_my_permission(db, current_user, kb)))
+    stats = document_repository.stats_by_kb_ids(db, [kb.id]).get(kb.id, (0, None))
+    return success(
+        _kb_out(kb, knowledge_service.get_my_permission(db, current_user, kb), doc_stats=stats)
+    )
 
 
 @router.put("/{kb_id}", summary="修改知识库")
@@ -88,7 +102,11 @@ def update_knowledge(
     db: Session = Depends(get_db),
 ):
     kb = knowledge_service.update_kb(db, current_user, kb_id, payload)
-    return success(_kb_out(kb, knowledge_service.get_my_permission(db, current_user, kb)), "修改成功")
+    stats = document_repository.stats_by_kb_ids(db, [kb.id]).get(kb.id, (0, None))
+    return success(
+        _kb_out(kb, knowledge_service.get_my_permission(db, current_user, kb), doc_stats=stats),
+        "修改成功",
+    )
 
 
 @router.delete("/{kb_id}", summary="删除知识库（仅系统管理员）")
@@ -173,3 +191,23 @@ def vectorize_knowledge(
     # 写成功但没落盘 ≠ 没事：重启后那批向量对检索就是不可见的，必须当场说出来
     tail = "" if data["flushed"] else "（未落盘，重启后可能检索不到，请到「知识库」的向量库自检查看）"
     return success(data, f"向量化完成，写入 {data['vectorized']} 条{tail}")
+
+
+@router.post(
+    "/{kb_id}/vectorize-async",
+    response_model=ApiResponse[IngestionJobOut],
+    summary="异步批量向量化该知识库所有已完成的文档（返回可追踪任务）",
+)
+def vectorize_knowledge_async(
+    kb_id: int,
+    background_tasks: BackgroundTasks,
+    _: None = Depends(rate_limit("vectorize")),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    job = ingestion_service.enqueue_kb_vectorize(db, user=current_user, kb_id=kb_id)
+    ingestion_service.dispatch_job(job.id, background_tasks=background_tasks)
+    return success(
+        IngestionJobOut.model_validate(job).model_dump(mode="json"),
+        "批量向量化任务已入队，请在后台任务或文档列表查看进度",
+    )

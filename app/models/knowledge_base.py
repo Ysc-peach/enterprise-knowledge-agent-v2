@@ -1,13 +1,14 @@
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, func
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
 
 if TYPE_CHECKING:
     from app.models.document import Document
+    from app.models.ingestion_job import IngestionJob
     from app.models.knowledge_base_faq import KnowledgeBaseFaq
     from app.models.knowledge_base_member import KnowledgeBaseMember
     from app.models.user import User
@@ -33,6 +34,9 @@ class KnowledgeBase(Base):
     is_public: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="0", nullable=False,
         comment="True 表示所有登录用户都可读，省去逐个授权",
+    )
+    domain_words: Mapped[list[str] | None] = mapped_column(
+        JSON, nullable=True, comment="知识库专有词典（V2.1 领域词注入预留）"
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
@@ -64,6 +68,10 @@ class KnowledgeBase(Base):
     # 不设 `back_populates`：KnowledgeBaseFaq 那边不需要反向引用，
     # 硬加会逼它也声明一个只为了配对的 relationship。
     faqs: Mapped[list["KnowledgeBaseFaq"]] = relationship(
+        cascade="all, delete-orphan",
+    )
+    ingestion_jobs: Mapped[list["IngestionJob"]] = relationship(
+        back_populates="knowledge_base",
         cascade="all, delete-orphan",
     )
 

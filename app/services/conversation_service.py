@@ -42,7 +42,7 @@ from app.models.conversation import TITLE_MAX_LENGTH, Conversation
 from app.models.message import ROLE_ASSISTANT, ROLE_USER, Message
 from app.models.user import User
 from app.rag import llm, prompt
-from app.repositories import conversation_repository, message_repository
+from app.repositories import conversation_repository, feedback_repository, message_repository
 from app.services import knowledge_service
 
 logger = logging.getLogger(__name__)
@@ -204,8 +204,8 @@ def append_turn(
     meta: dict | None = None,
     *,
     defer_maintenance: bool = False,
-) -> None:
-    """把一轮问答写进会话。只 flush，提交由调用方决定。
+) -> Message:
+    """把一轮问答写进会话，返回刚创建的 assistant Message。只 flush，提交由调用方决定。
 
     ⚠️ **摘要要在裁剪之前做**：`_trim_messages` 会把超出上限的最旧消息**永久删掉**，
     而摘要正是"旧轮次唯一的底"。反过来的顺序会让"还没进摘要就被删"的那几轮彻底消失。
@@ -217,11 +217,14 @@ def append_turn(
     "还没进摘要就被删"的静默丢数据。
     """
     message_repository.create(db, conv.id, ROLE_USER, query)
-    message_repository.create(db, conv.id, ROLE_ASSISTANT, answer, sources=sources, meta=meta)
+    assistant_msg = message_repository.create(
+        db, conv.id, ROLE_ASSISTANT, answer, sources=sources, meta=meta
+    )
     conversation_repository.touch(db, conv)
     if defer_maintenance:
-        return
+        return assistant_msg
     run_maintenance(db, conv)
+    return assistant_msg
 
 
 def run_maintenance(db: Session, conv: Conversation) -> None:
@@ -738,6 +741,8 @@ def load_messages_for_display(
         )
 
     allowed = knowledge_service.get_accessible_kb_ids(db, user)
+    assistant_ids = [m.id for m in rows if m.role == ROLE_ASSISTANT]
+    fb_map = feedback_repository.map_by_messages_and_user(db, assistant_ids, user.id)
     out: list[dict] = []
     for msg in rows:
         meta = msg.meta or {}
@@ -754,6 +759,7 @@ def load_messages_for_display(
                     # 只留前端渲染分支需要的 source；meta 里其它字段（含 searched_kb_ids
                     # 这类库 id 回显）一并丢掉 —— 既然资料已经收回，连"查过哪个库"也不该再给了。
                     "meta": {"source": meta.get("source"), "redacted": True},
+                    "my_feedback": fb_map.get(msg.id),
                     "created_at": msg.created_at,
                 })
                 continue
@@ -767,6 +773,7 @@ def load_messages_for_display(
             # 借这个字段漏出去。只改返回的这份 dict，**绝不改 msg.meta**（改了会被
             # flush 写回库，永久毁掉"当时搜过哪些库"的原始证据）。
             "meta": _scrub_display_scope(meta, allowed),
+            "my_feedback": fb_map.get(msg.id) if msg.role == ROLE_ASSISTANT else None,
             "created_at": msg.created_at,
         })
     return out, has_more

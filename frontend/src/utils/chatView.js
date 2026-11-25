@@ -44,6 +44,7 @@ export function toChatMessage(m) {
     id: m.id,
     role: 'assistant',
     mode: meta.source === 'agent' ? 'agent' : 'rag',
+    myFeedback: m.my_feedback ?? null,
     data: { answer: m.content, sources: m.sources || [], ...meta },
   }
 }

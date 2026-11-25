@@ -16,8 +16,9 @@
 """
 
 import logging
+from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -25,6 +26,9 @@ from app.core.exceptions import AppException
 from app.core.response import ErrorCode
 from app.models.document import (
     STATUS_COMPLETED,
+    VECTOR_STATUS_FAILED,
+    VECTOR_STATUS_INDEXED,
+    VECTOR_STATUS_PROCESSING,
     Document,
     current_document_condition,
     is_current,
@@ -68,6 +72,55 @@ def _embed_chunks(chunks: list[DocumentChunk], kb_id: int) -> list[vector_store.
     ]
 
 
+def vectorize_document_internal(
+    db: Session, doc: Document, *, do_flush: bool = True
+) -> dict:
+    """无鉴权的内部文档向量化核心（同步更新 doc.vector_status / vectorized_at）。
+
+    供 `vectorize_document`、`vectorize_kb` 与异步 Worker 共用，避免状态流转漂移。
+    """
+    if doc.status != STATUS_COMPLETED:
+        raise AppException(
+            ErrorCode.PARAM_ERROR,
+            f"文档尚未处理完成（当前状态 {doc.status}），请等状态变为 completed 再向量化",
+        )
+
+    chunks = document_chunk_repository.list_by_document(db, doc.id)
+    if not chunks:
+        raise AppException(ErrorCode.PARAM_ERROR, "该文档没有切分块，无法向量化")
+
+    doc_id = doc.id
+    kb_id = doc.knowledge_base_id
+    doc.vector_status = VECTOR_STATUS_PROCESSING
+    db.commit()
+
+    try:
+        vector_store.ensure_collection()
+        vector_store.delete_by_document(doc_id)
+        rows = _embed_chunks(chunks, kb_id)
+        written = vector_store.upsert(rows)
+        flushed = (vector_store.flush() if written else True) if do_flush else True
+    except Exception:
+        db.rollback()
+        fresh = document_repository.get_by_id(db, doc_id)
+        if fresh is not None:
+            fresh.vector_status = VECTOR_STATUS_FAILED
+            db.commit()
+        raise
+
+    fresh = document_repository.get_by_id(db, doc_id)
+    if fresh is not None:
+        fresh.vector_status = VECTOR_STATUS_INDEXED
+        fresh.vectorized_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.commit()
+
+    logger.info(
+        "文档向量化完成 doc_id=%s chunks=%s collection=%s flushed=%s",
+        doc_id, written, settings.MILVUS_COLLECTION, flushed,
+    )
+    return {"collection": settings.MILVUS_COLLECTION, "vectorized": written, "flushed": flushed}
+
+
 def vectorize_document(db: Session, user: User, document_id: int) -> dict:
     """把一份文档的全部 chunk 向量化并写入 Milvus。
 
@@ -84,33 +137,7 @@ def vectorize_document(db: Session, user: User, document_id: int) -> dict:
     except AppException:
         raise AppException(ErrorCode.NOT_FOUND, NO_ACCESS_MSG)
 
-    if doc.status != STATUS_COMPLETED:
-        # 切分块还没生成就向量化，只会得到空结果，不如直接说清楚
-        raise AppException(
-            ErrorCode.PARAM_ERROR,
-            f"文档尚未处理完成（当前状态 {doc.status}），请等状态变为 completed 再向量化",
-        )
-
-    chunks = document_chunk_repository.list_by_document(db, doc.id)
-    if not chunks:
-        raise AppException(ErrorCode.PARAM_ERROR, "该文档没有切分块，无法向量化")
-
-    vector_store.ensure_collection()
-    # 写入前先按 document_id 清一遍旧向量。
-    # 为什么必须先删：Milvus 的 upsert 只覆盖**主键相同**的行，而主键是 chunk_id。
-    # 如果这份文档重新处理过，MySQL 里已经是一批新的 chunk_id，旧 id 的向量不会被覆盖，
-    # 会留下来变成孤儿（检索命中后 _hydrate 取不到正文而被丢弃，白占 top_k 名额）。
-    # 这一层同时兜住了「上次向量化时 Milvus 不可用、只写了一部分」的情况。
-    vector_store.delete_by_document(doc.id)
-    rows = _embed_chunks(chunks, doc.knowledge_base_id)
-    written = vector_store.upsert(rows)
-    flushed = vector_store.flush() if written else True   # 理由同 vectorize_kb
-
-    logger.info(
-        "文档向量化完成 doc_id=%s chunks=%s collection=%s flushed=%s",
-        doc.id, written, settings.MILVUS_COLLECTION, flushed,
-    )
-    return {"collection": settings.MILVUS_COLLECTION, "vectorized": written, "flushed": flushed}
+    return vectorize_document_internal(db, doc, do_flush=True)
 
 
 def vectorize_kb(db: Session, user: User, kb_id: int) -> dict:
@@ -129,17 +156,23 @@ def vectorize_kb(db: Session, user: User, kb_id: int) -> dict:
 
     vector_store.ensure_collection()
     written = 0
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     for doc in docs:
         chunks = document_chunk_repository.list_by_document(db, doc.id)
         if not chunks:
             continue
         # 每份文档先清旧向量再写，理由同 vectorize_document
-        vector_store.delete_by_document(doc.id)
-        written += vector_store.upsert(_embed_chunks(chunks, kb_id))
+        try:
+            vector_store.delete_by_document(doc.id)
+            written += vector_store.upsert(_embed_chunks(chunks, kb_id))
+            doc.vector_status = VECTOR_STATUS_INDEXED
+            doc.vectorized_at = now
+        except Exception:
+            doc.vector_status = VECTOR_STATUS_FAILED
+            db.commit()
+            raise
 
-    # 写完立刻落盘：不 flush 的话这些数据只活在内存段里，Milvus 一重启就对检索不可见
-    # （2026-10-14 那次"提问查不到、重灌向量才好"的现象就是这么来的）。
-    # 失败不推翻"已写入"这个事实，只是要如实标出来。一条都没写就不去惊动服务端。
+    db.commit()
     flushed = vector_store.flush() if written else True
     logger.info(
         "知识库向量化完成 kb_id=%s documents=%s chunks=%s flushed=%s",
@@ -551,13 +584,15 @@ def self_check(db: Session) -> dict:
 def _expected_chunk_count(db: Session) -> int:
     """MySQL 侧"应该有的向量条数" = 所有已完成文档的切块数之和。
 
-    用 `documents.chunk_count` 而不是现算 chunk 表：这个字段在文档处理里
-    与切块同事务写入，而自检不该为了一个指标去全表 COUNT。
+    直接走 SQL 聚合 `SUM(chunk_count)`，避免把全表 Document ORM 及关联表加载进内存。
     """
-    return sum(
-        d.chunk_count or 0
-        for d in document_repository.list_all(db)
-        if d.status == STATUS_COMPLETED
+    return int(
+        db.scalar(
+            select(func.coalesce(func.sum(Document.chunk_count), 0)).where(
+                Document.status == STATUS_COMPLETED
+            )
+        )
+        or 0
     )
 
 
@@ -709,14 +744,20 @@ def _documents_without_vectors(db: Session, indexed_ids: list[int] | None) -> li
     if indexed_ids is None:
         return None
     indexed = set(indexed_ids)
+    # 只投影三列（不加载 ORM 关联 knowledge_base / uploader），避免大库自检把整表对象拽进内存
+    rows = db.execute(
+        select(Document.id, Document.filename, Document.knowledge_base_id)
+        .where(Document.status == STATUS_COMPLETED)
+        .order_by(Document.id.desc())
+    ).all()
     missing: list[dict] = []
-    for doc in document_repository.list_all(db):
-        if doc.status == STATUS_COMPLETED and doc.id not in indexed:
+    for doc_id, filename, kb_id in rows:
+        if doc_id not in indexed:
             missing.append(
                 {
-                    "id": doc.id,
-                    "filename": doc.filename,
-                    "knowledge_base_id": doc.knowledge_base_id,
+                    "id": doc_id,
+                    "filename": filename,
+                    "knowledge_base_id": kb_id,
                 }
             )
     return missing

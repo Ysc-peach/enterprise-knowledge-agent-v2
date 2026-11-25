@@ -168,6 +168,10 @@ def _guard_real_milvus(monkeypatch, request):
     # 不拦的话：每跑一次向量化用例，就真去 flush / load 一次真库的 collection。
     monkeypatch.setattr(vector_store, "flush", _guard("flush", True))
     monkeypatch.setattr(vector_store, "ensure_loaded", _guard("ensure_loaded", True))
+    # 单元测试默认采用 inline 模式且不自动向量化，避免与测试"显式向量化顺序"的用例冲突；
+    # 自动向量化与 Redis Worker 模式由专门的 V2.0 测试显式开启并验证。
+    monkeypatch.setattr(settings_mod, "WORKER_MODE", "inline")
+    monkeypatch.setattr(settings_mod, "AUTO_VECTORIZE_ON_INGEST", False)
 
     # ---- Embedding（硅基流动 API）：同一条理由的延伸 —— 测试绝不打花真钱的路径 ----
     # 防的是"漏挂 mute_embedding 的用例"：以前它会真发 HTTP（计费），

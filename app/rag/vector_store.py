@@ -388,7 +388,7 @@ def count(kb_ids: list[int] | None = None) -> int:
             collection_name=settings.MILVUS_COLLECTION,
             filter=expr or "",
             output_fields=["count(*)"],
-            consistency_level=CONSISTENCY_LEVEL,
+            consistency_level=_consistency_level(),
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("统计 Milvus 条数失败 err=%s", exc)
@@ -415,51 +415,80 @@ def stats_row_count() -> int:
     return int((stats or {}).get("row_count", 0))
 
 
+def _consistency_level() -> str:
+    """Milvus 读一致性级别，默认从配置取（Strong / Bounded / Session / Eventually）。"""
+    return getattr(settings, "MILVUS_CONSISTENCY_LEVEL", CONSISTENCY_LEVEL) or CONSISTENCY_LEVEL
+
+
+def _iter_scalar_field(client, field_name: str, batch_size: int = 4096) -> set[int]:
+    """分批遍历 collection 中某标量字段的全部非空整数值（去重）。
+
+    优先用 pymilvus 的 `query_iterator` 突破 `query(limit=16384)` 的硬截断上限；
+    对测试用极简 fake client（未实现 query_iterator）则平滑回退到 `query()`。
+    """
+    values: set[int] = set()
+    if hasattr(client, "query_iterator"):
+        iterator = client.query_iterator(
+            collection_name=settings.MILVUS_COLLECTION,
+            batch_size=batch_size,
+            filter="",
+            output_fields=[field_name],
+            consistency_level=_consistency_level(),
+        )
+        try:
+            while True:
+                batch = iterator.next()
+                if not batch:
+                    break
+                for r in batch:
+                    val = r.get(field_name)
+                    if val is not None:
+                        values.add(int(val))
+        finally:
+            if hasattr(iterator, "close"):
+                iterator.close()
+        return values
+
+    rows = client.query(
+        collection_name=settings.MILVUS_COLLECTION,
+        filter="",
+        output_fields=[field_name],
+        consistency_level=_consistency_level(),
+        limit=16384,
+    )
+    for r in rows:
+        val = r.get(field_name)
+        if val is not None:
+            values.add(int(val))
+    return values
+
+
 def list_kb_ids() -> list[int]:
     """列出 collection 里出现过的所有 knowledge_base_id（去重）。
 
-    **只给维护/自检用**，不要放进请求链路：它要把行都取回来才能去重，
-    数据量大时开销很高。用途是找出"MySQL 里已经没有、Milvus 里还留着"的孤儿向量。
+    **只给维护/自检用**，不要放进请求链路；使用 `query_iterator` 分批扫描，无 16,384 行截断上限。
     """
     client = get_client()
     try:
-        rows = client.query(
-            collection_name=settings.MILVUS_COLLECTION,
-            filter="",
-            output_fields=[F_KB],
-            consistency_level=CONSISTENCY_LEVEL,
-            limit=16384,
-        )
+        values = _iter_scalar_field(client, F_KB)
     except Exception as exc:  # noqa: BLE001
-        # 同 count()：读失败不能伪装成"库里没有"。返回 [] 会让自检算出
-        # "孤儿向量 0 条"，而 purge 流程一旦基于这个假读数做决定就是误删。
         logger.warning("读取 knowledge_base_id 列表失败 err=%s", exc)
         raise AppException(ErrorCode.MILVUS_ERROR, "向量库知识库清单读取失败，请稍后重试") from exc
-    return sorted({int(r[F_KB]) for r in rows if r.get(F_KB) is not None})
+    return sorted(values)
 
 
 def list_document_ids() -> list[int]:
     """列出 collection 里出现过的所有 document_id（去重）。
 
-    **同样只给维护/自检用**（理由同 list_kb_ids：要把行取回来才能去重）。
-    用途是反向的：找出"文档已经 completed、chunk 也在，但向量一条都没有"的那些文档
-    —— 它们检索不到，而从接口和列表上都看不出来。这跟孤儿向量是一对：
-    孤儿是"向量多出来了"，这个是"向量缺了"，两种都会静默改变检索结果。
+    **同样只给维护/自检用**；使用 `query_iterator` 分批扫描，无 16,384 行截断上限。
     """
     client = get_client()
     try:
-        rows = client.query(
-            collection_name=settings.MILVUS_COLLECTION,
-            filter="",
-            output_fields=[F_DOC],
-            consistency_level=CONSISTENCY_LEVEL,
-            limit=16384,
-        )
+        values = _iter_scalar_field(client, F_DOC)
     except Exception as exc:  # noqa: BLE001
-        # 同 count()：读失败伪装成"什么都没索引过"，自检就会把全部文档报成缺向量
         logger.warning("读取 document_id 列表失败 err=%s", exc)
         raise AppException(ErrorCode.MILVUS_ERROR, "向量库文档清单读取失败，请稍后重试") from exc
-    return sorted({int(r[F_DOC]) for r in rows if r.get(F_DOC) is not None})
+    return sorted(values)
 
 
 # ==================== 检索 ====================
@@ -518,7 +547,7 @@ def search(vector: list[float], kb_ids: list[int] | None, top_k: int) -> list[Se
             filter=build_kb_filter(kb_ids) or "",
             output_fields=[F_DOC, F_KB, F_PAGE],
             search_params={"metric_type": METRIC_TYPE},
-            consistency_level=CONSISTENCY_LEVEL,
+            consistency_level=_consistency_level(),
         )
     except Exception as exc:  # noqa: BLE001
         # 上游原文只进日志（可能含 filter 表达式、集合名等内部细节）

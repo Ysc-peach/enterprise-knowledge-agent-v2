@@ -17,6 +17,7 @@ from app.api import (
     faq,
     feedback,
     health,
+    jobs,
     knowledge,
     memories,
     search,
@@ -136,6 +137,7 @@ def create_app() -> FastAPI:
     app.include_router(chunks.router, prefix=settings.API_PREFIX)
     app.include_router(stats.router, prefix=settings.API_PREFIX)
     app.include_router(audit.router, prefix=settings.API_PREFIX)
+    app.include_router(jobs.router, prefix=settings.API_PREFIX)
 
     # 调试台只在 dev 环境挂载：生产环境（APP_ENV=prod）压根不存在这个路径，
     # 外部访问不到。安全靠"默认不挂载"，而不是靠人记得删文件。

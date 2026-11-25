@@ -132,6 +132,14 @@ def update_faq(
             raise AppException(
                 ErrorCode.PARAM_ERROR, f"问题最多 {QUESTION_MAX_LENGTH} 字"
             )
+        if db.scalar(
+            select(KnowledgeBaseFaq).where(
+                KnowledgeBaseFaq.knowledge_base_id == row.knowledge_base_id,
+                KnowledgeBaseFaq.question == q,
+                KnowledgeBaseFaq.id != row.id,
+            )
+        ) is not None:
+            raise AppException(ErrorCode.PARAM_ERROR, "这个知识库里已经有同样的问题了")
         row.question = q
     if answer is not None:
         a = (answer or "").strip()
@@ -271,7 +279,7 @@ def answer_from_faq(
         "steps": [],
     }
 
-    conversation_service.append_turn(
+    assistant_msg = conversation_service.append_turn(
         db,
         conv,
         query,
@@ -291,6 +299,7 @@ def answer_from_faq(
         },
     )
     db.commit()
+    data["message_id"] = assistant_msg.id
     data["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
     logger.info(
         "FAQ 命中 user=%s faq_id=%s kb=%s conv=%s 耗时=%sms",

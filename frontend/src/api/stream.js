@@ -39,15 +39,30 @@ export async function streamChat(payload, handlers = {}, { signal, url } = {}) {
 
   const contentType = resp.headers.get('content-type') || ''
 
-  // ① 传输层坏了：**本项目 HTTP 恒 200，真错在 body.code** —— 所以非 200 按定义
-  //    就不是我们的信封，必然是中间层出的问题（nginx 502/504、网关超时、连接被重置）。
-  //    而这恰恰是 SSE 最常见的死法，也正是前端要做降级重试的场景；
-  //    若把它并进下面那个"信封解析失败"分支，`gotEvent` 会是 false，重试规则会
-  //    把它当成"越权/配额那种重试没用的失败"—— 降级就永远等不到它要救的场景。
-  //    所以这里单独抛一个带 `transport: true` 的错误，作为"可重试"的第二个入口。
+  // ① 非 2xx 响应：区分「业务错误信封（4xx 或带业务 code 的 5xx）」与「反代/网关传输故障（无信封 502/503/504）」
+  //    · 业务失败（越权 404 / 未登录 401 / 配额 409 / 限流 429 等）：直接按信封报错，**不**标记 transport（重试无意义）
+  //    · 无信封 5xx（nginx 502/504 等）：标记 transport=true，交给 Chat.vue 触发非流式降级重试
   if (!resp.ok) {
+    const body = contentType.includes('application/json')
+      ? await resp.json().catch(() => null)
+      : null
+    const code = typeof body?.code === 'number' ? body.code : null
+
+    if (resp.status === 401 || code === 40100) {
+      setToken('')
+      if (window.location.hash !== '#/login') window.location.hash = '#/login'
+    }
+
+    if (body && code !== null) {
+      const err = new Error(body.message || `请求失败（HTTP ${resp.status}）`)
+      err.status = resp.status
+      err.code = code
+      throw err
+    }
+
     const err = new Error(`服务暂时不可用（HTTP ${resp.status}），正在重新获取`)
-    err.transport = true
+    err.status = resp.status
+    err.transport = resp.status >= 500
     throw err
   }
 
@@ -71,6 +86,7 @@ export async function streamChat(payload, handlers = {}, { signal, url } = {}) {
         usage: null,
         finish_reason: null,
         conversation_id: d.conversation_id,
+        message_id: d.message_id ?? null,
         saved: true,
       })
       return

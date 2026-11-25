@@ -226,7 +226,7 @@ def answer(
         source_count=len(sources), iterations=result["iterations"], steps=steps,
         total_tokens=(usage or {}).get("total_tokens") or 0, elapsed_ms=elapsed,
     )
-    conversation_service.append_turn(
+    assistant_msg = conversation_service.append_turn(
         db,
         conv,
         query,
@@ -252,6 +252,7 @@ def answer(
         },
     )
     db.commit()
+    result["message_id"] = assistant_msg.id
 
     logger.info(
         "Agent 问答完成 user=%s conv=%s 历史=%s轮 节点数=%s 检索轮数=%s 模式=%s "
@@ -343,6 +344,7 @@ def _agent_stream_events(
     yield {"event": "status", "data": {"phase": "start"}}
 
     saved_id: int | None = None
+    saved_msg_id: int | None = None
 
     with db_session.new_session() as db:
         user = db.get(User, user_id)
@@ -450,7 +452,7 @@ def _agent_stream_events(
                 source_count=len(sources), iterations=iterations, steps=steps,
                 total_tokens=(usage or {}).get("total_tokens") or 0, elapsed_ms=elapsed,
             )
-            conversation_service.append_turn(
+            assistant_msg = conversation_service.append_turn(
                 db,
                 conv,
                 query,
@@ -476,6 +478,7 @@ def _agent_stream_events(
             )
             db.commit()
             saved_id = conv.id
+            saved_msg_id = assistant_msg.id
 
             logger.info(
                 "Agent 流式问答完成 user_id=%s conv=%s 历史=%s轮 节点数=%s 检索轮数=%s "
@@ -504,6 +507,7 @@ def _agent_stream_events(
         "steps": steps,
         "elapsed_ms": elapsed,
         "conversation_id": saved_id,
+        "message_id": saved_msg_id,
         "saved": saved_id is not None,
     }}
     if saved_id is not None:

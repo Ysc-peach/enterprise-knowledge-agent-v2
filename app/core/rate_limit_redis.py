@@ -128,6 +128,88 @@ class RedisFixedWindowLimiter:
                 ErrorCode.TOO_MANY_REQUESTS, "操作过于频繁，请 %d 秒后再试" % retry_after
             )
 
+    def check_ip(self, kind: str, client_ip: str, limit: int, window: int = 60) -> None:
+        """按客户端 IP 限流（给登录、注册等未认证端点防爆破用）。"""
+        if not settings.RATE_LIMIT_ENABLED or limit <= 0:
+            return
+        ip_key = (client_ip or "unknown").strip() or "unknown"
+        allowed, retry_after = self.allow("%s:ip:%s" % (kind, ip_key), limit, window)
+        if not allowed:
+            logger.warning("触发 IP 限流 kind=%s ip=%s 配额=%s/%ss", kind, ip_key, limit, window)
+            raise AppException(
+                ErrorCode.TOO_MANY_REQUESTS,
+                "请求过于频繁，请 %d 秒后再试" % retry_after,
+            )
+
+    def check_login_lockout(self, username: str) -> None:
+        """检查账号是否处于连续输错密码后的冷却锁定期。"""
+        if not settings.RATE_LIMIT_ENABLED:
+            return
+        max_attempts = settings.LOGIN_LOCKOUT_MAX_ATTEMPTS
+        if max_attempts <= 0:
+            return
+        if time.monotonic() < self._down_until:
+            return
+        uname = (username or "").strip().lower()
+        if not uname:
+            return
+        redis_key = "%slogin_fail:%s" % (KEY_PREFIX, uname)
+        try:
+            client = self._conn()
+            if not hasattr(client, "get"):
+                return
+            raw = client.get(redis_key)
+            fails = int(raw) if raw is not None else 0
+            if fails >= max_attempts:
+                ttl = client.ttl(redis_key) if hasattr(client, "ttl") else settings.LOGIN_LOCKOUT_SECONDS
+                retry_after = max(1, int(ttl) if ttl and ttl > 0 else settings.LOGIN_LOCKOUT_SECONDS)
+                logger.warning("账号登录失败次数过多已暂时锁定 username=%s", uname)
+                raise AppException(
+                    ErrorCode.TOO_MANY_REQUESTS,
+                    "登录失败次数过多，请 %d 秒后再试" % retry_after,
+                )
+        except AppException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._degrade(exc)
+
+    def record_login_failure(self, username: str) -> None:
+        """记录一次登录失败（计数落 Redis 并刷新冷却 TTL）。"""
+        if not settings.RATE_LIMIT_ENABLED or settings.LOGIN_LOCKOUT_MAX_ATTEMPTS <= 0:
+            return
+        if time.monotonic() < self._down_until:
+            return
+        uname = (username or "").strip().lower()
+        if not uname:
+            return
+        redis_key = "%slogin_fail:%s" % (KEY_PREFIX, uname)
+        try:
+            client = self._conn()
+            if not hasattr(client, "incr"):
+                return
+            client.incr(redis_key)
+            client.expire(redis_key, max(60, settings.LOGIN_LOCKOUT_SECONDS))
+        except Exception as exc:  # noqa: BLE001
+            self._degrade(exc)
+
+    def clear_login_failure(self, username: str) -> None:
+        """登录成功后清掉该账号的失败计数。"""
+        if not settings.RATE_LIMIT_ENABLED:
+            return
+        if time.monotonic() < self._down_until:
+            return
+        uname = (username or "").strip().lower()
+        if not uname:
+            return
+        redis_key = "%slogin_fail:%s" % (KEY_PREFIX, uname)
+        try:
+            client = self._conn()
+            if not hasattr(client, "delete"):
+                return
+            client.delete(redis_key)
+        except Exception as exc:  # noqa: BLE001
+            self._degrade(exc)
+
     def reset(self) -> None:
         """删掉本限流器写进 Redis 的键（测试清场 / 运维手工重置用）。
 

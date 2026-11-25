@@ -314,9 +314,11 @@ def list_grants(db: Session, user_id: int) -> list[dict]:
         .all()
     )
 
+    kb_ids = sorted({m.knowledge_base_id for m in rows})
+    kb_map = {kb.id: kb for kb in knowledge_repository.list_by_ids(db, kb_ids)}
     out = []
     for m in rows:
-        kb = knowledge_repository.get_by_id(db, m.knowledge_base_id)
+        kb = kb_map.get(m.knowledge_base_id)
         out.append({
             # 库可能已被删除（成员行由数据库级联清掉，这里只是防御性判空）
             "knowledge_base_id": m.knowledge_base_id,

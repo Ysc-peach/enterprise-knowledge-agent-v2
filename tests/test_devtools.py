@@ -34,7 +34,7 @@ def test_devtools_page_served_in_dev(client):
 
 
 def test_devtools_unknown_file_uses_unified_envelope(client):
-    """静态挂载下的 404 也要走统一响应体，不能吐裸 404。"""
+    """静态挂载下的 404 也要走统一响应体，并返回标准 HTTP 404。"""
     r = client.get("/devtools/not-exist.html")
-    assert r.status_code == 200
+    assert r.status_code == 404
     assert r.json()["code"] == 40400

@@ -590,12 +590,23 @@ def build_graph(db: Session, user: User, kb_ids: list[int] | None = None, top_k:
             if item["knowledge_base_name"] != current_kb:
                 current_kb = item["knowledge_base_name"]
                 lines.append("【%s】" % current_kb)
-            lines.append("- 《%s》" % item["filename"])
+            tags: list[str] = []
+            if item.get("version_tag"):
+                tags.append(str(item["version_tag"]))
+            if item.get("is_current") is False:
+                tags.append("非现行/已失效")
+            suffix = "（%s）" % " · ".join(tags) if tags else ""
+            lines.append("- 《%s》%s" % (item["filename"], suffix))
         body = "当前可见范围内共有 %s 份文档：\n\n%s" % (len(items), "\n".join(lines))
+        non_current = int(got.get("non_current") or 0)
+        if non_current:
+            body += "\n\n（注意：其中 %s 份为非现行/已失效版本，默认检索不会引用它们）" % non_current
         if got.get("truncated"):
             body += "\n\n（数量较多，以上只列出前 %s 份）" % len(items)
 
         detail = {"count": len(items)}
+        if non_current:
+            detail["non_current"] = non_current
         if got.get("truncated"):
             detail["truncated"] = True
         return {

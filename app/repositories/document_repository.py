@@ -1,29 +1,47 @@
 """文档数据访问。只负责查/写数据库，不做权限判断。"""
 
-from datetime import datetime
+from datetime import date, datetime
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from app.models.document import STATUS_COMPLETED, STATUS_FAILED, Document
+from app.models.document import (
+    STATUS_COMPLETED,
+    STATUS_FAILED,
+    Document,
+    current_document_condition,
+)
 
 
 def get_by_id(db: Session, document_id: int) -> Document | None:
     return db.get(Document, document_id)
 
 
-def list_by_kb(db: Session, kb_id: int) -> list[Document]:
+def list_by_kb(
+    db: Session, kb_id: int, *, limit: int | None = None, offset: int = 0
+) -> list[Document]:
     stmt = (
         select(Document)
         .where(Document.knowledge_base_id == kb_id)
         .order_by(Document.id.desc())
     )
+    if offset:
+        stmt = stmt.offset(offset)
+    if limit is not None:
+        stmt = stmt.limit(limit)
     return list(db.scalars(stmt))
 
 
-def list_all(db: Session) -> list[Document]:
+def list_all(
+    db: Session, *, limit: int | None = None, offset: int = 0
+) -> list[Document]:
     """仅系统管理员路径使用（他要看的是全部，不受知识库授权限制）。"""
-    return list(db.scalars(select(Document).order_by(Document.id.desc())))
+    stmt = select(Document).order_by(Document.id.desc())
+    if offset:
+        stmt = stmt.offset(offset)
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    return list(db.scalars(stmt))
 
 
 def get_by_ids(db: Session, document_ids: list[int]) -> list[Document]:
@@ -33,7 +51,9 @@ def get_by_ids(db: Session, document_ids: list[int]) -> list[Document]:
     return list(db.scalars(select(Document).where(Document.id.in_(document_ids))))
 
 
-def list_by_kb_ids(db: Session, kb_ids: list[int]) -> list[Document]:
+def list_by_kb_ids(
+    db: Session, kb_ids: list[int], *, limit: int | None = None, offset: int = 0
+) -> list[Document]:
     """按知识库 id 列表查（空列表直接返回，避免生成 IN () 这种非法 SQL）。"""
     if not kb_ids:
         return []
@@ -42,6 +62,10 @@ def list_by_kb_ids(db: Session, kb_ids: list[int]) -> list[Document]:
         .where(Document.knowledge_base_id.in_(kb_ids))
         .order_by(Document.id.desc())
     )
+    if offset:
+        stmt = stmt.offset(offset)
+    if limit is not None:
+        stmt = stmt.limit(limit)
     return list(db.scalars(stmt))
 
 
@@ -55,6 +79,50 @@ def list_file_paths_by_kb(db: Session, kb_id: int) -> list[str]:
     return list(db.scalars(stmt))
 
 
+def list_file_refs_by_kb(db: Session, kb_id: int) -> list[tuple[str, str | None]]:
+    """返回某知识库下全部文档的 (file_path, storage_key)。"""
+    stmt = select(Document.file_path, Document.storage_key).where(
+        Document.knowledge_base_id == kb_id
+    )
+    return [(row[0], row[1]) for row in db.execute(stmt).all()]
+
+
+def find_current_by_kb_and_hash(
+    db: Session, kb_id: int, content_hash: str
+) -> Document | None:
+    """在同知识库内按 SHA256 查找现行文档（用于上传去重）。"""
+    stmt = (
+        select(Document)
+        .where(Document.knowledge_base_id == kb_id)
+        .where(Document.content_hash == content_hash)
+        .where(current_document_condition())
+        .order_by(Document.id.desc())
+        .limit(1)
+    )
+    return db.scalar(stmt)
+
+
+def stats_by_kb_ids(
+    db: Session, kb_ids: list[int]
+) -> dict[int, tuple[int, datetime | None]]:
+    """批量聚合每个知识库的文档总数与最近更新时间（单条 GROUP BY SQL，零 N+1）。"""
+    if not kb_ids:
+        return {}
+    stmt = (
+        select(
+            Document.knowledge_base_id,
+            func.count(Document.id),
+            func.max(Document.updated_at),
+        )
+        .where(Document.knowledge_base_id.in_(kb_ids))
+        .group_by(Document.knowledge_base_id)
+    )
+    return {
+        int(kb_id): (int(cnt), latest_at)
+        for kb_id, cnt, latest_at in db.execute(stmt).all()
+    }
+
+
 def create(
     db: Session,
     *,
@@ -65,6 +133,12 @@ def create(
     file_path: str,
     file_type: str,
     file_size: int,
+    content_hash: str | None = None,
+    storage_key: str | None = None,
+    source_type: str = "upload",
+    source_uri: str | None = None,
+    version_tag: str | None = None,
+    effective_date: date | None = None,
 ) -> Document:
     """只 flush 不 commit —— 事务边界归 Service 层（全项目统一约定）。"""
     doc = Document(
@@ -75,6 +149,12 @@ def create(
         file_path=file_path,
         file_type=file_type,
         file_size=file_size,
+        content_hash=content_hash,
+        storage_key=storage_key,
+        source_type=source_type,
+        source_uri=source_uri,
+        version_tag=version_tag,
+        effective_date=effective_date,
     )
     db.add(doc)
     db.flush()
@@ -117,6 +197,16 @@ def mark_retired(db: Session, *, document_id: int, when: datetime) -> Document:
         raise ValueError(f"mark_retired: 文档 {document_id} 不存在")
 
     doc.retired_at = when
+    db.flush()
+    return doc
+
+
+def clear_retired(db: Session, *, document_id: int) -> Document:
+    """恢复已废止文档为未废止状态（只 flush 不 commit）。"""
+    doc = db.get(Document, document_id)
+    if doc is None:
+        raise ValueError(f"clear_retired: 文档 {document_id} 不存在")
+    doc.retired_at = None
     db.flush()
     return doc
 

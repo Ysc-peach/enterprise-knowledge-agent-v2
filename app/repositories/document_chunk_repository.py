@@ -20,12 +20,18 @@ def get_by_id(db: Session, chunk_id: int) -> DocumentChunk | None:
     return db.get(DocumentChunk, chunk_id)
 
 
-def list_by_document(db: Session, document_id: int) -> list[DocumentChunk]:
+def list_by_document(
+    db: Session, document_id: int, *, limit: int | None = None, offset: int = 0
+) -> list[DocumentChunk]:
     stmt = (
         select(DocumentChunk)
         .where(DocumentChunk.document_id == document_id)
         .order_by(DocumentChunk.chunk_index)
     )
+    if offset:
+        stmt = stmt.offset(offset)
+    if limit is not None:
+        stmt = stmt.limit(limit)
     return list(db.scalars(stmt))
 
 

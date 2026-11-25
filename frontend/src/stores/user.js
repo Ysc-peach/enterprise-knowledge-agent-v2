@@ -61,6 +61,11 @@ export const useUserStore = defineStore('user', () => {
     return profilePromise
   }
 
+  function setAccessToken(newToken) {
+    token.value = newToken
+    setToken(newToken)
+  }
+
   function logout() {
     token.value = ''
     profile.value = null
@@ -70,6 +75,6 @@ export const useUserStore = defineStore('user', () => {
 
   return {
     token, profile, isLoggedIn, isAdmin, displayName, roleName,
-    login, register, fetchMe, ensureProfile, logout,
+    login, register, fetchMe, ensureProfile, setAccessToken, logout,
   }
 })

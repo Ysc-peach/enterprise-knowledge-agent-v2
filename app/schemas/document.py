@@ -1,15 +1,15 @@
 """文档与 chunk 的请求 / 响应模型。"""
 
-from datetime import datetime
+from datetime import date, datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class DocumentOut(BaseModel):
     """文档信息。
 
-    **刻意不包含 file_path 和 stored_name**：
-    这两个是服务器内部路径，回给客户端等于把目录结构告诉外人，
+    **刻意不包含 file_path、stored_name 与 storage_key**：
+    这些是服务器内部存储路径，回给客户端等于把目录/对象键结构告诉外人，
     排查问题也用不上。
     """
 
@@ -22,11 +22,45 @@ class DocumentOut(BaseModel):
     file_type: str
     file_size: int
     status: str
+    vector_status: str = "none"
+    vectorized_at: datetime | None = None
     chunk_count: int
     char_count: int
     error_msg: str | None = None
+    content_hash: str | None = None
+    source_type: str = "upload"
+    effective_date: date | None = None
+    version_tag: str | None = None
+    superseded_by_id: int | None = None
+    retired_at: datetime | None = None
+    is_current: bool = True
+    job_id: int | None = None
     created_at: datetime
     updated_at: datetime
+
+    @model_validator(mode="after")
+    def _compute_is_current(self) -> "DocumentOut":
+        self.is_current = self.superseded_by_id is None and self.retired_at is None
+        return self
+
+
+class DocumentMetadataUpdate(BaseModel):
+    """更新文档时效/版本元数据（仅更新传入字段；传 null 可清空）。"""
+
+    version_tag: str | None = Field(default=None, max_length=64, description="版本标签，如 2025修订")
+    effective_date: date | None = Field(default=None, description="制度生效日期 YYYY-MM-DD")
+
+
+class DocumentSupersedeRequest(BaseModel):
+    """将当前文档标记为被新版文档取代。"""
+
+    superseded_by_id: int = Field(gt=0, description="新版文档 id（需位于同一知识库）")
+
+
+class DocumentRetireRequest(BaseModel):
+    """废止或恢复文档。"""
+
+    retired: bool = Field(default=True, description="True=废止，False=恢复")
 
 
 class DocumentStatusOut(BaseModel):

@@ -376,7 +376,7 @@ def test_deleting_kb_removes_files_from_disk(client, make_user, doc_env):
     kb_dir = doc_env / str(kb_id)
 
     for name in ("a.txt", "b.txt"):
-        assert _upload(client, admin["headers"], kb_id, name, _txt(SAMPLE)).json()["code"] == 0
+        assert _upload(client, admin["headers"], kb_id, name, _txt(f"{name}\n{SAMPLE}")).json()["code"] == 0
     assert len(list(kb_dir.glob("*"))) == 2, "上传后应先落两个文件"
 
     assert client.delete(f"/api/knowledge/{kb_id}", headers=admin["headers"]).json()["code"] == 0

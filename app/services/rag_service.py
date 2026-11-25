@@ -273,7 +273,7 @@ def _persist(db: Session, conv, query: str, data: dict) -> dict:
     反过来，如果生成阶段抛了异常，这个函数根本不会被执行 ——
     那个只 flush 未提交的新会话会随 session 关闭自动消失，不会留下空壳。
     """
-    conversation_service.append_turn(
+    assistant_msg = conversation_service.append_turn(
         db,
         conv,
         query,
@@ -282,6 +282,7 @@ def _persist(db: Session, conv, query: str, data: dict) -> dict:
         meta=_turn_meta(data, "rag"),
     )
     db.commit()
+    data["message_id"] = assistant_msg.id
     return data
 
 
@@ -382,12 +383,13 @@ def _stream_events(
         data = _no_hit(query, plan.scope, plan.found, conversation_id)
         yield {"event": "meta", "data": _meta_event(data, conversation_id)}
         yield {"event": "delta", "data": {"text": data["answer"]}}
-        saved_id = _persist_after_stream(user_id, conversation_id, query, data)
+        saved_id, saved_msg_id = _persist_after_stream(user_id, conversation_id, query, data)
         yield {"event": "done", "data": {
             "answer": data["answer"],
             "usage": None,
             "finish_reason": None,
             "conversation_id": saved_id,
+            "message_id": saved_msg_id,
             "saved": saved_id is not None,
         }}
         if saved_id is not None:
@@ -477,12 +479,13 @@ def _stream_events(
         "rerank_skipped_reason": plan.found.get("rerank_skipped_reason"),
         "skipped_orphans": plan.found.get("skipped_orphans", 0),
     }
-    saved_id = _persist_after_stream(user_id, conversation_id, query, data)
+    saved_id, saved_msg_id = _persist_after_stream(user_id, conversation_id, query, data)
     yield {"event": "done", "data": {
         "answer": answer,
         "usage": usage,
         "finish_reason": finish_reason,
         "conversation_id": saved_id,
+        "message_id": saved_msg_id,
         "saved": saved_id is not None,
     }}
     if saved_id is not None:
@@ -504,8 +507,8 @@ def _meta_event(data: dict, conversation_id: int | None) -> dict:
 
 def _persist_after_stream(
     user_id: int, conversation_id: int | None, query: str, data: dict
-) -> int | None:
-    """流式路径的落库：**自己开一个 session**，成功返回会话 id，失败返回 None。
+) -> tuple[int | None, int | None]:
+    """流式路径的落库：**自己开一个 session**，成功返回 `(会话 id, 助手消息 id)`，失败返回 `(None, None)`。
 
     为什么不能复用请求那个 session：Starlette 对**同步生成器**是用
     `iterate_in_threadpool` 迭代的，每次 `next()` 落在哪个线程不保证 ——
@@ -528,9 +531,9 @@ def _persist_after_stream(
             user = db.get(User, user_id)
             if user is None:
                 logger.warning("流式落库失败：用户已不存在 user_id=%s", user_id)
-                return None
+                return None, None
             conv = conversation_service.ensure_conversation(db, user, conversation_id, query)
-            conversation_service.append_turn(
+            assistant_msg = conversation_service.append_turn(
                 db,
                 conv,
                 query,
@@ -540,9 +543,9 @@ def _persist_after_stream(
                 defer_maintenance=True,
             )
             db.commit()
-            return conv.id
+            return conv.id, assistant_msg.id
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "流式问答落库失败（答案已返回给用户）user_id=%s: %s", user_id, str(exc)[:200]
         )
-        return None
+        return None, None

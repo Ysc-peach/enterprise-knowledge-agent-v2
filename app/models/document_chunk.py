@@ -14,6 +14,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    String,
     Text,
     UniqueConstraint,
     func,
@@ -45,6 +46,16 @@ class DocumentChunk(Base):
         Integer, nullable=True, comment="起始页码（PDF 从 1 开始；纯文本类文档为 NULL）"
     )
     char_count: Mapped[int] = mapped_column(Integer, nullable=False, comment="本块字符数")
+    parent_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("document_parent_chunks.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+        comment="所属父块 id（V2.1 Parent-Child 检索用；旧数据为 NULL）",
+    )
+    section_path: Mapped[str | None] = mapped_column(
+        String(512), nullable=True, comment="所属章节路径，如 总则 > 考勤制度"
+    )
     meta: Mapped[dict | None] = mapped_column(
         JSON, nullable=True, comment="预留扩展：标题、来源行号等"
     )

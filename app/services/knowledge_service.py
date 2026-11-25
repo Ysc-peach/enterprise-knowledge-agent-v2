@@ -255,14 +255,16 @@ def delete_kb(db: Session, kb_id: int, actor: User) -> None:
         raise AppException(ErrorCode.NOT_FOUND, "知识库不存在")
 
     name = kb.name
-    # 先取路径再删行：删完就查不到了
-    doc_paths = document_repository.list_file_paths_by_kb(db, kb_id)
+    # 先取路径与存储键再删行：删完就查不到了
+    doc_refs = document_repository.list_file_refs_by_kb(db, kb_id)
+    doc_paths = [p for p, _ in doc_refs]
+    doc_keys = [k for _, k in doc_refs]
     # 审计要在删之前记：库删掉后就没有对象可供引用 id/name 了（记录里用的是快照）
     audit_service.record_kb_delete(db, actor=actor, kb_id=kb_id, kb_name=name)
     knowledge_repository.delete(db, kb)  # 成员、文档、chunk 由 cascade 一起删
     db.commit()
 
-    deleted = file_storage.delete_files(doc_paths)
+    deleted = file_storage.delete_files(doc_paths, storage_keys=doc_keys)
     file_storage.remove_dir_if_empty(settings.upload_path / str(kb_id))
     _purge_vectors(kb_id)
     logger.info(

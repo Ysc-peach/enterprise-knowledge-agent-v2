@@ -1,8 +1,8 @@
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 
-// 后端约定：HTTP 状态码恒为 200，**真实业务码在 body 里**（code / message / data）。
-// 所以"请求成功"不等于"业务成功"—— 判断业务成败必须看 body.code。
+// V2.0 标准 RESTful 协议：使用真实 HTTP 状态码（400/401/403/404/409/422/429/500/502/503），
+// 同时保留响应体统一信封 { code, message, data } 表达细分业务码。
 const http = axios.create({
   baseURL: '/api',
   // Agent 一次问答可能调 3 次大模型（判定 + 评估 + 生成），比纯 RAG 慢得多，
@@ -65,11 +65,30 @@ http.interceptors.response.use(
     return Promise.reject(new Error(body.message || 'business error'))
   },
   (err) => {
-    // 走到这里说明连 HTTP 层都没成功：后端没起、代理没通、或请求超时
+    // ① 服务端返回了标准 RESTful 错误状态码（4xx / 5xx）
+    if (err.response) {
+      const status = err.response.status
+      const body = err.response.data
+      const code = typeof body?.code === 'number' ? body.code : null
+      const msg = body?.message || `请求失败（HTTP ${status}）`
+
+      if (status === 401 || code === 40100) {
+        notifyExpired(body?.message)
+      } else {
+        ElMessage.error(msg)
+      }
+      const wrapped = new Error(msg)
+      wrapped.status = status
+      wrapped.code = code
+      wrapped.data = body?.data
+      return Promise.reject(wrapped)
+    }
+
+    // ② 连 HTTP 层都没成功：后端没起、代理没通、或请求超时
     const msg =
       err.code === 'ECONNABORTED'
         ? '请求超时：这个操作比较慢，请稍后重试'
-        : '无法连接后端服务，请确认 uvicorn 已启动（127.0.0.1:8000）'
+        : '无法连接后端服务，请确认后端服务已启动'
     ElMessage.error(msg)
     return Promise.reject(err)
   }

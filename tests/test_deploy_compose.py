@@ -241,6 +241,8 @@ def test_api_overrides_the_loopback_hosts_from_env_file():
     assert env["MYSQL_HOST"] == "mysql"
     assert env["REDIS_HOST"] == "redis"
     assert env["APP_ENV"] == "prod", "容器里跑 dev 会把调试台挂在 /devtools 上"
+    assert str(env.get("DEBUG", "")).lower() == "false", "生产容器必须显式关闭 DEBUG 日志"
+    assert "LOG_LEVEL" not in env, "LOG_LEVEL 未在 Settings 中声明，不应残留无效配置"
 
 
 def test_datastores_are_not_published_to_the_host():
@@ -381,7 +383,7 @@ def test_every_service_survives_a_docker_daemon_restart():
     于是"我故意停掉的"变成"它自己活了"，那种时候人只会怀疑自己按错了按钮。
     """
     services = _compose()["services"]
-    assert set(services) == {"mysql", "redis", "api", "web"}, sorted(services)
+    assert set(services) == {"mysql", "redis", "api", "worker", "web"}, sorted(services)
     for name, svc in services.items():
         assert svc.get("restart") == "unless-stopped", (
             f"{name} 没有 restart 策略：引擎一重启它就留在 Exited 状态，演示现场会直接空掉"

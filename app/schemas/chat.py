@@ -119,3 +119,7 @@ class ChatResponse(BaseModel):
         description="本次问答所属的会话 id（Phase 9）。首次不传 conversation_id 时由后端隐式创建，"
                     "把这个 id 存下来、后续轮次带上，就能接着上文问。",
     )
+    message_id: int | None = Field(
+        default=None,
+        description="本次助手回答落库后的消息 id，供前端立即提交答案反馈（有用/没用）。",
+    )

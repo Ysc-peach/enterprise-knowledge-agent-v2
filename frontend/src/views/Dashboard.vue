@@ -59,6 +59,12 @@ const trendChart = computed(() => {
 // （混在一起会让图出现前先闪一下空文案）
 const emptyTrend = computed(() => isTrendEmpty(trend.value?.question_trend))
 
+// 各知识库文档分布（后端 stats/trends 已算好 documents_by_kb，之前未渲染）
+const docsByKb = computed(() => trend.value?.documents_by_kb || [])
+const maxDocsInKb = computed(() =>
+  Math.max(1, ...docsByKb.value.map((item) => item.count || 0))
+)
+
 // 状态 → 文案 + 颜色。**颜色只在这里定义一次**，环形图和图例共用（原来 tag 靠
 // Element Plus 的 type 推断颜色，现在换成显式色值，两处才对得上）。
 const DOC_STATUS = {
@@ -268,6 +274,31 @@ onBeforeUnmount(() => ro?.disconnect())
             </template>
           </svg>
         </div>
+
+        <!-- 各知识库文档分布：使用 statsApi.trends 返回的 documents_by_kb -->
+        <div v-if="docsByKb.length" class="kb-dist">
+          <div class="trend-head">
+            <span class="trend-title">各知识库文档数</span>
+            <span class="trend-sub">共 {{ docsByKb.length }} 个知识库</span>
+          </div>
+          <div class="kb-bars">
+            <div
+              v-for="item in docsByKb"
+              :key="item.kb_id"
+              class="kb-bar-row"
+              @click="router.push({ path: '/documents', query: { kb: item.kb_id } })"
+            >
+              <span class="kb-bar-name" :title="item.name">{{ item.name }}</span>
+              <div class="kb-bar-track">
+                <div
+                  class="kb-bar-fill"
+                  :style="{ width: `${Math.max(4, Math.round((item.count / maxDocsInKb) * 100))}%` }"
+                />
+              </div>
+              <span class="kb-bar-num">{{ item.count }}</span>
+            </div>
+          </div>
+        </div>
       </template>
     </el-card>
 
@@ -310,7 +341,7 @@ onBeforeUnmount(() => ro?.disconnect())
             v-for="(q, i) in data.recent_questions"
             :key="i"
             class="q-item"
-            @click="router.push('/chat')"
+            @click="router.push(q.conversation_id ? { path: '/chat', query: { conv: q.conversation_id } } : '/chat')"
           >
             <div class="q-text">{{ q.query }}</div>
             <div class="q-meta">来自「{{ q.conversation_title }}」</div>
@@ -468,6 +499,51 @@ onBeforeUnmount(() => ro?.disconnect())
 .trend-label {
   font-size: 10px;
   fill: var(--el-text-color-secondary);
+}
+.kb-dist {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+.kb-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.kb-bar-row {
+  display: grid;
+  grid-template-columns: 140px 1fr 44px;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.kb-bar-row:hover .kb-bar-name {
+  color: var(--el-color-primary);
+}
+.kb-bar-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--el-text-color-regular);
+}
+.kb-bar-track {
+  height: 10px;
+  border-radius: 5px;
+  background: var(--el-fill-color-light);
+  overflow: hidden;
+}
+.kb-bar-fill {
+  height: 100%;
+  border-radius: 5px;
+  background: var(--el-color-primary);
+  transition: width 0.25s ease;
+}
+.kb-bar-num {
+  text-align: right;
+  font-weight: 600;
+  color: var(--el-text-color-secondary);
 }
 /* 最近文档的状态列：色点 + 文字，比 tag 轻 */
 .status-cell {

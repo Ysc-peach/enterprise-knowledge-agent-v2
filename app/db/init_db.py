@@ -26,12 +26,15 @@ from app.db.session import SessionLocal, engine
 # _ensure_schema 靠它算出"应该有哪些表"，Alembic 的 autogenerate 也靠它
 from app.models import (  # noqa: F401
     AgentLog,
+    AuditLog,
     Conversation,
     Document,
     DocumentChunk,
     KnowledgeBase,
+    KnowledgeBaseFaq,
     KnowledgeBaseMember,
     Message,
+    MessageFeedback,
     Role,
     User,
     UserMemory,
@@ -140,3 +143,7 @@ def init_db() -> None:
 def _count_stuck_documents(db) -> int:
     """统计卡在 pending / processing 的文档数量。"""
     return len(document_repository.list_unfinished(db))
+
+
+if __name__ == "__main__":
+    init_db()

@@ -42,16 +42,20 @@ def _clear_probe_cache():
 def test_all_ok(client, monkeypatch):
     _patch(monkeypatch)
 
-    body = client.get("/api/health").json()
+    resp = client.get("/api/health")
+    assert resp.status_code == 200
+    body = resp.json()
     assert body["code"] == 0, body
     assert body["data"] == {"api": "ok", "mysql": "ok", "milvus": "ok", "redis": "ok"}
 
 
 def test_redis_down_is_reported(client, monkeypatch):
-    """Redis 只影响限流，但**必须报出来** —— 它挂着的这段时间额度是失控的。"""
+    """Redis 只影响限流，但**必须报出来** —— 返回 HTTP 503 与业务码。"""
     _patch(monkeypatch, redis=False)
 
-    body = client.get("/api/health").json()
+    resp = client.get("/api/health")
+    assert resp.status_code == 503
+    body = resp.json()
     assert body["code"] == ErrorCode.REDIS_ERROR, body
     assert body["data"]["redis"] == "fail"
     assert body["data"]["mysql"] == "ok", "一个组件挂了不该把别的也说成挂"
@@ -61,7 +65,9 @@ def test_mysql_takes_priority_over_upper_layers(client, monkeypatch):
     """基础存储先报 —— 别让上层依赖的错误盖住根因。"""
     _patch(monkeypatch, mysql=False, milvus=False, redis=False)
 
-    assert client.get("/api/health").json()["code"] == ErrorCode.DB_ERROR
+    resp = client.get("/api/health")
+    assert resp.status_code == 503
+    assert resp.json()["code"] == ErrorCode.DB_ERROR
 
 
 def test_error_body_does_not_leak_internal_address(client, monkeypatch):

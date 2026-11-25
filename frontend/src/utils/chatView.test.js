@@ -60,6 +60,17 @@ test('toChatMessage：user 消息原样透传', () => {
   })
 })
 
+test('toChatMessage：回填 my_feedback 历史评价态', () => {
+  const up = toChatMessage({
+    id: 6, role: 'assistant', content: 'ok', sources: [], my_feedback: 'up',
+  })
+  assert.equal(up.myFeedback, 'up')
+  const none = toChatMessage({
+    id: 7, role: 'assistant', content: 'ok', sources: [],
+  })
+  assert.equal(none.myFeedback, null)
+})
+
 test('conversationTitle：没开始/找到/找不到三种情况', () => {
   assert.equal(conversationTitle(null, []), '新对话')
   assert.equal(conversationTitle(7, [{ id: 7, title: '年假相关' }]), '年假相关')

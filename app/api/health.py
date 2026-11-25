@@ -19,6 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import APIRouter
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app.core import redis_client
@@ -111,10 +112,10 @@ def health():
         _cache = (now, payload)
 
     if payload["mysql"] != "ok":
-        # 对外只给一句话，不把主机名、用户名等内部信息带进响应体
-        return error(ErrorCode.DB_ERROR, "MySQL 不可用", payload)
+        # 依赖故障返回标准 HTTP 503 Service Unavailable，同时保留 body 里的业务码与组件状态
+        return JSONResponse(status_code=503, content=error(ErrorCode.DB_ERROR, "MySQL 不可用", payload))
     if payload["milvus"] != "ok":
-        return error(ErrorCode.MILVUS_ERROR, "向量服务不可用", payload)
+        return JSONResponse(status_code=503, content=error(ErrorCode.MILVUS_ERROR, "向量服务不可用", payload))
     if payload["redis"] != "ok":
-        return error(ErrorCode.REDIS_ERROR, "Redis 不可用", payload)
+        return JSONResponse(status_code=503, content=error(ErrorCode.REDIS_ERROR, "Redis 不可用", payload))
     return success(payload)

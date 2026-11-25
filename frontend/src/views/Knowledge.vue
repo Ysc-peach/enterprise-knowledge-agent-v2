@@ -45,15 +45,29 @@ const faqVisible = ref(false)
 const faqKb = ref(null)
 const faqs = ref([])
 const faqLoading = ref(false)
-const faqDraft = reactive({ question: '', answer: '' })
+const faqDraft = reactive({ question: '', answer: '', sort_order: 0 })
+const faqEditingId = ref(null)
 const FAQ_MAX = 10
 
 async function openFaq(kb) {
   faqKb.value = kb
-  faqDraft.question = ''
-  faqDraft.answer = ''
+  resetFaqDraft()
   faqVisible.value = true
   await loadFaqs()
+}
+
+function resetFaqDraft() {
+  faqEditingId.value = null
+  faqDraft.question = ''
+  faqDraft.answer = ''
+  faqDraft.sort_order = faqs.value.length
+}
+
+function startEditFaq(row) {
+  faqEditingId.value = row.id
+  faqDraft.question = row.question
+  faqDraft.answer = row.answer
+  faqDraft.sort_order = row.sort_order ?? 0
 }
 
 async function loadFaqs() {
@@ -69,23 +83,31 @@ async function loadFaqs() {
   }
 }
 
-async function addFaq() {
+async function submitFaq() {
   const q = faqDraft.question.trim()
   const a = faqDraft.answer.trim()
   if (!q || !a) return
   try {
-    await faqApi.create({
-      knowledge_base_id: faqKb.value.id,
-      question: q,
-      answer: a,
-      sort_order: faqs.value.length,
-    })
-    faqDraft.question = ''
-    faqDraft.answer = ''
-    ElMessage.success('已添加')
+    if (faqEditingId.value != null) {
+      await faqApi.update(faqEditingId.value, {
+        question: q,
+        answer: a,
+        sort_order: Number(faqDraft.sort_order) || 0,
+      })
+      ElMessage.success('已更新')
+    } else {
+      await faqApi.create({
+        knowledge_base_id: faqKb.value.id,
+        question: q,
+        answer: a,
+        sort_order: Number(faqDraft.sort_order) || faqs.value.length,
+      })
+      ElMessage.success('已添加')
+    }
     await loadFaqs()
+    resetFaqDraft()
   } catch {
-    /* 拦截器已提示（含"已达 10 条上限"） */
+    /* 拦截器已提示（含"已达 10 条上限"或重复问题） */
   }
 }
 
@@ -267,6 +289,10 @@ function goDocuments(kb) {
   router.push({ path: '/documents', query: { kb: kb.id } })
 }
 
+function goChat(kb) {
+  router.push({ path: '/chat', query: { kb: kb.id } })
+}
+
 const isEmpty = computed(() => !loading.value && rows.value.length === 0)
 
 onMounted(load)
@@ -378,7 +404,10 @@ onMounted(load)
         <el-table-column prop="id" label="ID" width="70" />
         <el-table-column prop="name" label="名称" min-width="150" />
         <el-table-column prop="description" label="描述" min-width="200" show-overflow-tooltip />
-        <el-table-column label="可见性" width="100">
+        <el-table-column label="文档数" width="84" align="center">
+          <template #default="{ row }">{{ row.document_count ?? 0 }}</template>
+        </el-table-column>
+        <el-table-column label="可见性" width="90">
           <template #default="{ row }">
             <el-tag size="small" :type="row.is_public ? 'success' : 'info'">
               {{ row.is_public ? '公开' : '私有' }}
@@ -395,8 +424,9 @@ onMounted(load)
         <el-table-column label="创建者" width="120">
           <template #default="{ row }">{{ row.owner?.username || row.owner_id }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="260" fixed="right">
+        <el-table-column label="操作" width="310" fixed="right">
           <template #default="{ row }">
+            <el-button link type="success" @click="goChat(row)">去提问</el-button>
             <el-button link type="primary" @click="goDocuments(row)">文档</el-button>
             <!-- 「成员」给库级 admin：后端成员端点本就按库级 admin 鉴权，
                  选人下拉走窄端点 member-candidates，不再依赖 require_admin 的 /api/users。 -->
@@ -427,10 +457,12 @@ onMounted(load)
       </div>
 
       <el-table v-loading="faqLoading" :data="faqs" size="small" max-height="320">
-        <el-table-column prop="question" label="问题" min-width="160" show-overflow-tooltip />
-        <el-table-column prop="answer" label="标准答案" min-width="240" show-overflow-tooltip />
-        <el-table-column label="操作" width="80" fixed="right">
+        <el-table-column prop="sort_order" label="排序" width="60" />
+        <el-table-column prop="question" label="问题" min-width="150" show-overflow-tooltip />
+        <el-table-column prop="answer" label="标准答案" min-width="220" show-overflow-tooltip />
+        <el-table-column label="操作" width="110" fixed="right">
           <template #default="{ row }">
+            <el-button link type="primary" @click="startEditFaq(row)">编辑</el-button>
             <el-button link type="danger" @click="removeFaq(row)">删除</el-button>
           </template>
         </el-table-column>
@@ -440,11 +472,23 @@ onMounted(load)
       </el-table>
 
       <div class="faq-add">
-        <el-input
-          v-model="faqDraft.question"
-          placeholder="问题，如：年假可以休几天"
-          maxlength="200"
-        />
+        <div class="faq-row">
+          <el-input
+            v-model="faqDraft.question"
+            placeholder="问题，如：年假可以休几天"
+            maxlength="200"
+            style="flex: 1"
+          />
+          <el-input-number
+            v-model="faqDraft.sort_order"
+            :min="0"
+            :max="999"
+            size="small"
+            controls-position="right"
+            style="width: 96px"
+            title="排序值（越小越靠前）"
+          />
+        </div>
         <el-input
           v-model="faqDraft.answer"
           type="textarea"
@@ -452,11 +496,14 @@ onMounted(load)
           maxlength="2000"
           placeholder="标准答案"
         />
-        <el-button
-          type="primary"
-          :disabled="!faqDraft.question.trim() || !faqDraft.answer.trim() || faqs.length >= FAQ_MAX"
-          @click="addFaq"
-        >添加</el-button>
+        <div class="faq-actions">
+          <el-button v-if="faqEditingId != null" @click="resetFaqDraft">取消编辑</el-button>
+          <el-button
+            type="primary"
+            :disabled="!faqDraft.question.trim() || !faqDraft.answer.trim() || (faqEditingId == null && faqs.length >= FAQ_MAX)"
+            @click="submitFaq"
+          >{{ faqEditingId != null ? '保存修改' : '添加' }}</el-button>
+        </div>
       </div>
       <template #footer>
         <el-button @click="faqVisible = false">关闭</el-button>
@@ -556,6 +603,16 @@ onMounted(load)
   flex-direction: column;
   gap: 8px;
   margin-top: 12px;
+}
+.faq-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.faq-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 .owner-line {
   margin-bottom: 10px;

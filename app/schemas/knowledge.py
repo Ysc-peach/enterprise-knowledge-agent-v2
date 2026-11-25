@@ -47,6 +47,9 @@ class KnowledgeBaseOut(BaseModel):
     updated_at: datetime
     # 当前登录用户对这个库的权限，方便前端决定按钮显隐（不是数据库字段）
     my_permission: str | None = None
+    # 文档统计（由列表/详情接口批量聚合，避免前端再发 N 次请求）
+    document_count: int = 0
+    latest_doc_updated_at: datetime | None = None
 
 
 class MemberCandidateOut(BaseModel):

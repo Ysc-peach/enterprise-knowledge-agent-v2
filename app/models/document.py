@@ -10,6 +10,8 @@ from app.db.base import Base
 
 if TYPE_CHECKING:
     from app.models.document_chunk import DocumentChunk
+    from app.models.document_parent_chunk import DocumentParentChunk
+    from app.models.ingestion_job import IngestionJob
     from app.models.knowledge_base import KnowledgeBase
     from app.models.user import User
 
@@ -21,6 +23,18 @@ STATUS_PROCESSING = "processing"
 STATUS_COMPLETED = "completed"
 STATUS_FAILED = "failed"
 ALL_STATUSES = (STATUS_PENDING, STATUS_PROCESSING, STATUS_COMPLETED, STATUS_FAILED)
+
+# 文档向量化状态：与文本解析状态正交，便于排查"解析完成但尚未入向量库"的问题
+VECTOR_STATUS_NONE = "none"
+VECTOR_STATUS_PROCESSING = "processing"
+VECTOR_STATUS_INDEXED = "indexed"
+VECTOR_STATUS_FAILED = "failed"
+ALL_VECTOR_STATUSES = (
+    VECTOR_STATUS_NONE,
+    VECTOR_STATUS_PROCESSING,
+    VECTOR_STATUS_INDEXED,
+    VECTOR_STATUS_FAILED,
+)
 
 
 class Document(Base):
@@ -93,6 +107,35 @@ class Document(Base):
         DateTime, nullable=True, comment="废止时间；非空即不现行"
     )
 
+    # ---- V2.0：内容去重、向量索引状态、存储键与来源抽象 ----
+    content_hash: Mapped[str | None] = mapped_column(
+        String(64), index=True, nullable=True, comment="文件 SHA256 哈希（同库去重/版本识别）"
+    )
+    vector_status: Mapped[str] = mapped_column(
+        String(16),
+        default=VECTOR_STATUS_NONE,
+        server_default=VECTOR_STATUS_NONE,
+        index=True,
+        nullable=False,
+        comment="none / processing / indexed / failed",
+    )
+    vectorized_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, comment="最近一次向量化完成时间"
+    )
+    source_type: Mapped[str] = mapped_column(
+        String(32),
+        default="upload",
+        server_default="upload",
+        nullable=False,
+        comment="来源类型：upload / connector",
+    )
+    source_uri: Mapped[str | None] = mapped_column(
+        String(1024), nullable=True, comment="外部来源标识（DocumentConnector 预留）"
+    )
+    storage_key: Mapped[str | None] = mapped_column(
+        String(512), nullable=True, comment="StorageBackend 对象键（如 {kb_id}/{stored_name}）"
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
     )
@@ -105,8 +148,16 @@ class Document(Base):
     )
     uploader: Mapped["User"] = relationship(lazy="joined")
 
-    # 删除文档时连带删掉它的 chunk，不留孤儿行
+    # 删除文档时连带删掉它的 chunk、父块与后台任务，不留孤儿行
     chunks: Mapped[list["DocumentChunk"]] = relationship(
+        back_populates="document",
+        cascade="all, delete-orphan",
+    )
+    parent_chunks: Mapped[list["DocumentParentChunk"]] = relationship(
+        back_populates="document",
+        cascade="all, delete-orphan",
+    )
+    ingestion_jobs: Mapped[list["IngestionJob"]] = relationship(
         back_populates="document",
         cascade="all, delete-orphan",
     )

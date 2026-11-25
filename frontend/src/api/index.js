@@ -1,4 +1,4 @@
-import http from './http'
+import http, { getToken } from './http'
 
 // 把接口包成语义化函数：页面里写 `knowledgeApi.list()` 比写 http.get('/knowledge') 好读，
 // 而且**接口路径只在这一个文件里出现** —— 后端改路径时只改这里。
@@ -10,6 +10,7 @@ export const authApi = {
   login: (payload) => http.post('/auth/login', payload),
   register: (payload) => http.post('/auth/register', payload),
   me: () => http.get('/auth/me'),
+  changePassword: (payload) => http.post('/auth/change-password', payload),
 }
 
 export const userApi = {
@@ -65,30 +66,64 @@ export const knowledgeApi = {
     http.get(`/knowledge/${id}/member-candidates`, { params: { keyword } }),
   grant: (id, payload) => http.post(`/knowledge/${id}/members`, payload),
   revoke: (id, userId) => http.delete(`/knowledge/${id}/members/${userId}`),
-  // 批量向量化整库（灌数据时最省事）
+  // 批量向量化整库（同步）与异步可追踪任务版
   vectorize: (id) => http.post(`/knowledge/${id}/vectorize`),
+  vectorizeAsync: (id) => http.post(`/knowledge/${id}/vectorize-async`),
 }
 
 export const documentApi = {
-  list: (kbId) => http.get('/documents', { params: { kb_id: kbId } }),
+  list: (kbId, params = {}) => http.get('/documents', { params: { kb_id: kbId, ...params } }),
   detail: (id) => http.get(`/documents/${id}`),
   status: (id) => http.get(`/documents/${id}/status`),
-  chunks: (id) => http.get(`/documents/${id}/chunks`),
+  chunks: (id, params = {}) => http.get(`/documents/${id}/chunks`, { params }),
   vectorize: (id) => http.post(`/documents/${id}/vectorize`),
+  retry: (id) => http.post(`/documents/${id}/retry`),
+  updateMetadata: (id, payload) => http.patch(`/documents/${id}/metadata`, payload),
+  supersede: (id, supersededById) => http.post(`/documents/${id}/supersede`, { superseded_by_id: supersededById }),
+  retire: (id, retired = true) => http.post(`/documents/${id}/retire`, { retired }),
   remove: (id) => http.delete(`/documents/${id}`),
+  // 鉴权下载原文件（原生 fetch 携带 Bearer token，绕过 axios 信封拦截器）
+  download: async (id, fallbackFilename = `document-${id}`) => {
+    const resp = await fetch(`/api/documents/${id}/download`, {
+      headers: { Authorization: `Bearer ${getToken()}` },
+    })
+    if (!resp.ok) {
+      const body = await resp.json().catch(() => null)
+      throw new Error(body?.message || `下载失败（HTTP ${resp.status}）`)
+    }
+    const blob = await resp.blob()
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = fallbackFilename
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    URL.revokeObjectURL(url)
+  },
   // 上传白名单来自服务端（.env 的 ALLOWED_EXTENSIONS 是唯一权威）——
   // 前端不再自己维护一份会漂移的格式清单（评审 2026-10-15 指出：第 4 份清单）。
   uploadConfig: () => http.get('/documents/upload-config'),
-  upload: (kbId, file, onProgress) => {
+  upload: (kbId, file, extra = {}, onProgress) => {
     const form = new FormData()
     form.append('kb_id', kbId)
     form.append('file', file)
+    if (extra?.version_tag) form.append('version_tag', extra.version_tag)
+    if (extra?.effective_date) form.append('effective_date', extra.effective_date)
+    if (extra?.supersede_document_id) form.append('supersede_document_id', extra.supersede_document_id)
+    if (extra?.force) form.append('force', 'true')
     // 上传单独放宽超时：20MB 文件在慢速网络下可能超过默认值
     return http.post('/documents/upload', form, {
       timeout: 300000,
       onUploadProgress: onProgress,
     })
   },
+}
+
+export const jobApi = {
+  list: (params = {}) => http.get('/jobs', { params }),
+  detail: (id) => http.get(`/jobs/${id}`),
+  retry: (id) => http.post(`/jobs/${id}/retry`),
 }
 
 export const chatApi = {

@@ -25,6 +25,9 @@ class MessageOut(BaseModel):
     content: str
     sources: list[SourceItem] | None = None
     meta: dict | None = Field(default=None, description="answer_mode / usage / elapsed_ms 等展示信息")
+    my_feedback: Literal["up", "down"] | None = Field(
+        default=None, description="当前用户对该条回答的评价（up / down / null），历史回放时直接回显"
+    )
     created_at: datetime
 
 

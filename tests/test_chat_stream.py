@@ -235,7 +235,7 @@ def test_prepare_failures_still_return_the_json_envelope(client, make_user, stre
     """
     resp = client.post("/api/chat/stream", json={"query": "年假几天"})
 
-    assert resp.status_code == 200
+    assert resp.status_code == 401
     assert "text/event-stream" not in resp.headers.get("content-type", "")
     assert resp.json()["code"] == ErrorCode.UNAUTHORIZED
 

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.core.exceptions import AppException
+from app.core.rate_limit_redis import limiter
 from app.core.response import ErrorCode
 from app.core.security import (
     create_access_token,
@@ -63,34 +64,56 @@ def register(db: Session, payload: RegisterRequest) -> User:
     return user
 
 
+def _issue_token(user: User) -> TokenResponse:
+    token = create_access_token(
+        user.id,
+        extra={
+            "username": user.username,
+            "role": user.role.code,
+            # 密码指纹：密码一被改（管理员重置 / 用户自助改密），
+            # 这个值就对不上 → 旧 token 立即失效。见 security.password_fingerprint。
+            "pwd": password_fingerprint(user.password_hash),
+        },
+    )
+    return TokenResponse(
+        access_token=token,
+        expires_in=settings.JWT_EXPIRE_MINUTES * 60,
+    )
+
+
 def login(db: Session, payload: LoginRequest) -> TokenResponse:
-    """登录成功返回 JWT。"""
+    """登录成功返回 JWT；带账号级连续失败锁定防爆破。"""
+    limiter.check_login_lockout(payload.username)
+
     user = user_repository.get_by_username(db, payload.username)
 
     # 故意不区分"用户不存在"和"密码错误"：否则可以被用来枚举系统里有哪些账号
     if user is None or not verify_password(payload.password, user.password_hash):
+        limiter.record_login_failure(payload.username)
         logger.warning("登录失败 username=%s", payload.username)
         raise AppException(ErrorCode.UNAUTHORIZED, "用户名或密码错误")
 
     if not user.is_active:
         raise AppException(ErrorCode.FORBIDDEN, "账号已被禁用")
 
-    token = create_access_token(
-        user.id,
-        extra={
-            "username": user.username,
-            "role": user.role.code,
-            # 密码指纹：密码一被改（管理员重置 / 将来可能的自助改密），
-            # 这个值就对不上 → 旧 token 立即失效。见 security.password_fingerprint。
-            "pwd": password_fingerprint(user.password_hash),
-        },
-    )
+    limiter.clear_login_failure(payload.username)
     logger.info("用户登录 user_id=%s username=%s role=%s", user.id, user.username, user.role.code)
+    return _issue_token(user)
 
-    return TokenResponse(
-        access_token=token,
-        expires_in=settings.JWT_EXPIRE_MINUTES * 60,
-    )
+
+def change_password(
+    db: Session, user: User, old_password: str, new_password: str
+) -> TokenResponse:
+    """当前登录用户自助修改密码：校验旧密码 → 更新哈希（旧 token 立即失效）→ 签发新 token。"""
+    if not verify_password(old_password, user.password_hash):
+        raise AppException(ErrorCode.PARAM_ERROR, "当前密码不正确")
+    if old_password == new_password:
+        raise AppException(ErrorCode.PARAM_ERROR, "新密码不能与当前密码相同")
+
+    user.password_hash = hash_password(new_password)
+    db.commit()
+    logger.info("用户自助修改密码 user_id=%s username=%s", user.id, user.username)
+    return _issue_token(user)
 
 
 def get_user_by_id(db: Session, user_id: int) -> User | None:

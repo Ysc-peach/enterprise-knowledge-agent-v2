@@ -73,9 +73,20 @@
         <el-table-column label="页码" width="70">
           <template #default="{ row }">{{ row.page_number ?? '—' }}</template>
         </el-table-column>
-        <el-table-column label="正文摘要" min-width="320">
+        <el-table-column label="正文内容" min-width="360">
           <template #default="{ row }">
-            <div class="snippet">{{ row.snippet }}</div>
+            <div class="snippet">
+              {{ expandedIds.has(row.chunk_id) ? row.content : truncateContent(row.content) }}
+            </div>
+            <el-button
+              v-if="(row.content || '').length > 220"
+              link
+              size="small"
+              type="primary"
+              @click="toggleExpand(row.chunk_id)"
+            >
+              {{ expandedIds.has(row.chunk_id) ? '收起' : '展开全文' }}
+            </el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -111,6 +122,19 @@ const rows = ref([])
 const loading = ref(false)
 const ran = ref(false)
 const summary = ref('')
+const expandedIds = ref(new Set())
+
+function truncateContent(text) {
+  const s = text || ''
+  return s.length > 220 ? `${s.slice(0, 220)}…` : s
+}
+
+function toggleExpand(chunkId) {
+  const next = new Set(expandedIds.value)
+  if (next.has(chunkId)) next.delete(chunkId)
+  else next.add(chunkId)
+  expandedIds.value = next
+}
 
 onMounted(async () => {
   try {
@@ -149,6 +173,7 @@ async function run() {
     const body = await chatApi.search(payload)
     const d = body.data
     rows.value = d.results || []
+    expandedIds.value = new Set()
     ran.value = true
     const scope = Array.isArray(d.searched_kb_ids)
       ? `[${d.searched_kb_ids.join(', ')}]`

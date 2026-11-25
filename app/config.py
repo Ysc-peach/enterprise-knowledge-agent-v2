@@ -55,6 +55,12 @@ VALID_APP_ENVS = ("dev", "test", "prod")
 SECRET_FIELD_NAMES = frozenset({
     "MYSQL_PASSWORD", "REDIS_PASSWORD", "JWT_SECRET",
     "LLM_API_KEY", "EMBEDDING_API_KEY", "ADMIN_PASSWORD",
+    "S3_SECRET_KEY",
+})
+
+# docker-compose 插值专用的宿主端口环境变量，不属于 Settings 字段，不该在启动日志里被报成拼写错误
+COMPOSE_ONLY_ENV_KEYS = frozenset({
+    "MILVUS_HOST_PORT", "API_PORT", "WEB_PORT", "MINIO_API_PORT", "MINIO_CONSOLE_PORT",
 })
 
 
@@ -131,6 +137,29 @@ class Settings(BaseSettings):
     # 两边存的是同一种东西（切分块），名字一致对应关系一眼看得出。
     MILVUS_COLLECTION: str = "document_chunks"
     MILVUS_TIMEOUT: float = 10.0
+    MILVUS_CONSISTENCY_LEVEL: str = "Strong"
+
+    # ===== 存储抽象（StorageBackend：local / s3）=====
+    STORAGE_BACKEND: str = "local"     # local | s3
+    S3_ENDPOINT_URL: str = ""
+    S3_BUCKET: str = "enterprise-kb"
+    S3_ACCESS_KEY: str = ""
+    S3_SECRET_KEY: str = ""
+    S3_REGION: str = "us-east-1"
+
+    # ===== 异步摄取 Worker =====
+    # inline：在进程内后台执行（本地开发/单测零额外进程）；
+    # redis：推入 Redis 队列由独立 `python -m app.worker` 进程消费（生产推荐）。
+    WORKER_MODE: str = "inline"        # inline | redis
+    WORKER_QUEUE_KEY: str = "ekb:ingestion:jobs"
+    WORKER_LEASE_SECONDS: int = 300
+    WORKER_MAX_ATTEMPTS: int = 3
+    AUTO_VECTORIZE_ON_INGEST: bool = True
+
+    # ===== 登录防爆破限流 =====
+    RATE_LIMIT_LOGIN_IP_PER_MINUTE: int = 20
+    LOGIN_LOCKOUT_MAX_ATTEMPTS: int = 5
+    LOGIN_LOCKOUT_SECONDS: int = 900
 
     # ===== JWT =====
     # 默认值只给 dev 用；prod 带着它启动会在 `_check_deployment_safety` 里被拒。
@@ -573,7 +602,7 @@ def check_unknown_env_keys() -> list[str]:
     返回列表而不抛异常：一行拼错的配置不应该让整个服务起不来，
     但要能在启动日志里被看见（否则会静默回退默认值，很难排查）。
     """
-    declared = {name.upper() for name in Settings.model_fields}
+    declared = {name.upper() for name in Settings.model_fields} | COMPOSE_ONLY_ENV_KEYS
     return [key for key in _read_env_keys(ENV_FILE) if key not in declared]
 
 
