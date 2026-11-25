@@ -36,6 +36,10 @@ class RetrievedChunk(TypedDict, total=False):
     document_name: str
     knowledge_base_id: int
     page_number: int | None
+    # V2.1 结构感知章节路径与父块上下文（旧数据为 None）
+    section_path: str | None
+    parent_id: int | None
+    parent_content: str | None
 
     # —— 正文 ——
     content: str

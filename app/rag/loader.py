@@ -28,10 +28,11 @@ from app.core.response import ErrorCode
 # 测试要换掉的就是 `loader.ocr` 这个名字。函数内 import 会让 patch 静默失效 ——
 # 那种测试"永远绿，但从未测过转录"。
 from app.rag import ocr
+from app.rag.parsers import ParserRegistry, XlsxParser
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_TYPES = {"pdf", "txt", "md", "markdown", "docx"}
+SUPPORTED_TYPES = {"pdf", "txt", "md", "markdown", "docx", "xlsx"}
 
 # 文本文件编码尝试顺序。gb18030 覆盖 GBK/GB2312，是中文 Windows 记事本的历史默认编码，
 # 不试它的话，用户拿记事本存的 TXT 会直接失败。
@@ -123,14 +124,31 @@ def _load_docx(path: Path) -> Loaded:
     lines: list[str] = []
     for child in doc.element.body.iterchildren():
         if child.tag == qn("w:p"):
-            text = (Paragraph(child, doc).text or "").strip()
-            if text:
+            para = Paragraph(child, doc)
+            text = (para.text or "").strip()
+            if not text:
+                continue
+            # 识别 Word 标题样式（Heading 1..4 / 标题 1..4），转成 Markdown 标题以便提取 section_path
+            style_name = (getattr(para.style, "name", None) or "").strip()
+            heading_level = _docx_heading_level(style_name)
+            if heading_level:
+                lines.append(f"{'#' * heading_level} {text}")
+            else:
                 lines.append(text)
         elif child.tag == qn("w:tbl"):
+            tbl_rows: list[list[str]] = []
             for row in Table(child, doc).rows:
-                cells = [(c.text or "").strip() for c in row.cells]
+                cells = [" ".join((c.text or "").replace("|", "\\|").split()) for c in row.cells]
                 if any(cells):
-                    lines.append("| " + " | ".join(cells) + " |")
+                    tbl_rows.append(cells)
+            if tbl_rows:
+                max_cols = max(len(r) for r in tbl_rows)
+                norm = [r + [""] * (max_cols - len(r)) for r in tbl_rows]
+                lines.append("| " + " | ".join(norm[0]) + " |")
+                if len(norm) > 1:
+                    lines.append("| " + " | ".join(["---"] * max_cols) + " |")
+                    for data_row in norm[1:]:
+                        lines.append("| " + " | ".join(data_row) + " |")
     content = "\n".join(lines)
 
     # 一个字都没抽到 → 空文档 / 全是图片（本项目暂不处理 Word 内的图片）
@@ -159,20 +177,48 @@ def _load_text(path: Path) -> Loaded:
     )
 
 
-def load(path: Path, file_type: str) -> Loaded:
-    """按 file_type 解析文件。解析不出来一律抛 AppException(50001)。
+def _docx_heading_level(style_name: str) -> int:
+    """将 Word 段落样式名映射为 1~4 级标题，非标题返回 0。"""
+    s = (style_name or "").strip().lower()
+    if not s:
+        return 0
+    for prefix in ("heading ", "标题 ", "标题"):
+        if s.startswith(prefix):
+            tail = s[len(prefix):].strip()
+            if tail.isdigit():
+                return max(1, min(4, int(tail)))
+    return 0
 
-    返回 `Loaded` 而不是裸列表 —— 见该类的说明：文本"从哪来"必须能传到引用层。
-    """
+
+class _FuncParser:
+    def __init__(self, extensions: tuple[str, ...], fn):
+        self.extensions = extensions
+        self._fn = fn
+
+    def parse(self, path: Path) -> Loaded:
+        return self._fn(path)
+
+
+def _build_default_registry() -> ParserRegistry:
+    reg = ParserRegistry()
+    reg.register(_FuncParser(("pdf",), _load_pdf))
+    reg.register(_FuncParser(("docx",), _load_docx))
+    reg.register(_FuncParser(("txt", "md", "markdown"), _load_text))
+    reg.register(XlsxParser())
+    return reg
+
+
+default_registry = _build_default_registry()
+
+
+def load(path: Path, file_type: str) -> Loaded:
+    """按 file_type 通过 ParserRegistry 解析文件。解析不出来一律抛 AppException(50001)。"""
     file_type = (file_type or "").lower().lstrip(".")
-    if file_type not in SUPPORTED_TYPES:
+    parser = default_registry.get(file_type)
+    if parser is None:
         raise AppException(ErrorCode.FILE_ERROR, f"不支持的文件类型：{file_type}")
 
     if not path.exists():
         raise AppException(ErrorCode.FILE_ERROR, "文件已丢失，无法处理")
 
-    if file_type == "pdf":
-        return _load_pdf(path)
-    if file_type == "docx":
-        return _load_docx(path)
-    return _load_text(path)
+    return parser.parse(path)

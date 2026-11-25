@@ -50,6 +50,23 @@ class KnowledgeBaseOut(BaseModel):
     # 文档统计（由列表/详情接口批量聚合，避免前端再发 N 次请求）
     document_count: int = 0
     latest_doc_updated_at: datetime | None = None
+    # V2.1 知识库级专有领域词典
+    domain_words: list[str] | None = None
+
+
+class KnowledgeLexiconUpdate(BaseModel):
+    """更新知识库专有领域词典（单库上限 500 词，用于关键词召回动态热加载）。"""
+
+    domain_words: list[str] = Field(
+        default_factory=list,
+        max_length=500,
+        description="专有词列表（自动去重与去空白，长度 >= 2 且 <= 64）",
+    )
+
+
+class KnowledgeLexiconOut(BaseModel):
+    knowledge_base_id: int
+    domain_words: list[str]
 
 
 class MemberCandidateOut(BaseModel):

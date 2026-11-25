@@ -69,6 +69,10 @@ export const knowledgeApi = {
   // 批量向量化整库（同步）与异步可追踪任务版
   vectorize: (id) => http.post(`/knowledge/${id}/vectorize`),
   vectorizeAsync: (id) => http.post(`/knowledge/${id}/vectorize-async`),
+  // 专有领域词典（用于关键词召回动态热加载）
+  getLexicon: (id) => http.get(`/knowledge/${id}/lexicon`),
+  updateLexicon: (id, domainWords) =>
+    http.put(`/knowledge/${id}/lexicon`, { domain_words: domainWords }),
 }
 
 export const documentApi = {

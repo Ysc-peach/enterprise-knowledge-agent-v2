@@ -374,17 +374,28 @@ def _agent_stream_events(
         }
         recursion_limit = max(8, settings.AGENT_MAX_ITERATIONS * 2 + 6)
 
-        # ---- 跑图：每完成一个节点就吐一个 step 事件 ----
+        # ---- 跑图：每完成一个节点吐 step 事件；开启逐字流式时同步透传 generate 节点的 delta 事件 ----
         final: dict = {}
         failure: str | None = None
         try:
-            for update in graph.stream(
+            for item in graph.stream(
                 initial,
                 config={"recursion_limit": recursion_limit},
-                stream_mode="updates",
+                stream_mode=["updates", "custom"],
             ):
-                for node_name, patch in update.items():
-                    final.update(patch)
+                if isinstance(item, tuple) and len(item) == 2:
+                    mode_name, payload = item
+                else:
+                    mode_name, payload = "updates", item
+
+                if mode_name == "custom":
+                    if isinstance(payload, dict) and payload.get("event"):
+                        yield payload
+                    continue
+
+                for node_name, patch in (payload or {}).items():
+                    if isinstance(patch, dict):
+                        final.update(patch)
                     yield {"event": "step", "data": _step_event(node_name, patch)}
         except Exception as exc:  # noqa: BLE001
             elapsed = int((time.monotonic() - started) * 1000)

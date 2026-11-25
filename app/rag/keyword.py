@@ -47,6 +47,7 @@ DOMAIN_WORDS = (
 )
 
 _jieba_ready = False
+_dynamic_words_loaded: set[str] = set()
 
 
 def _ensure_jieba():
@@ -63,34 +64,61 @@ def _ensure_jieba():
     _jieba_ready = True
 
 
-def warmup() -> None:
-    """预热 jieba：把词典构建提前到进程启动时（实测首次调用 ~0.8s，之后 0）。
+def register_dynamic_words(words: list[str] | tuple[str, ...] | set[str] | None) -> int:
+    """热加载知识库自定义专有词典进 jieba（幂等增量注册，重复词零开销）。"""
+    if not words:
+        return 0
+    _ensure_jieba()
+    import jieba
 
-    为什么要有它：`RAG_HYBRID_ENABLED` 默认开，不预热的话这笔成本就落在
-    **每个新进程的第一个提问**上（用户白等一次）；挂到 lifespan 里预热，
-    成本从"第一个用户"转移到"启动时刻付一次"（见 app/__init__.py 的 _lifespan）。
-    """
+    added = 0
+    for raw in words:
+        w = (raw or "").strip()
+        if len(w) < 2 or w in _dynamic_words_loaded:
+            continue
+        jieba.add_word(w, freq=20000)
+        _dynamic_words_loaded.add(w)
+        added += 1
+    return added
+
+
+def warmup() -> None:
+    """预热 jieba：把词典构建提前到进程启动时（实测首次调用 ~0.8s，之后 0）。"""
     _ensure_jieba()
 
 
-def extract_keywords(query: str, limit: int = 8) -> list[str]:
+def extract_keywords(
+    query: str,
+    limit: int = 8,
+    extra_words: list[str] | tuple[str, ...] | set[str] | None = None,
+) -> list[str]:
     """把查询切成关键词：保序去重，过滤停用词与**所有单字**。
 
-    返回 `[]` 表示这句话提不出可用关键词（全是虚词/符号）——
-    调用方应当**跳过关键词路**，而不是拿空列表去查。
-
-    单字一律过滤（无论中英文数字）：`LIKE '%的%'` 这类匹配没有任何区分度，
-    一个热门单字能把半库内容都捞回来 —— 宁可这条查询只走向量路。
+    支持传入 `extra_words`（当前检索范围内知识库配置的专有领域词典），
+    先热加载到 jieba 词典，同时优先保留在原问句中精确出现的专有词（避免被切碎）。
     """
     text = (query or "").strip()
     if not text:
         return []
 
     _ensure_jieba()
+    if extra_words:
+        register_dynamic_words(extra_words)
     import jieba
 
     out: list[str] = []
     seen: set[str] = set()
+
+    # 显式优先命中知识库专有词（例如设备型号、内部系统代号、专有缩写），避免被通用分词拆散
+    if extra_words:
+        for raw in extra_words:
+            w = (raw or "").strip()
+            if len(w) >= 2 and w in text and w not in seen and w not in STOPWORDS:
+                seen.add(w)
+                out.append(w)
+                if len(out) >= limit:
+                    return out
+
     for raw in jieba.cut_for_search(text):
         word = raw.strip()
         if len(word) < 2 or word in seen or word in STOPWORDS:

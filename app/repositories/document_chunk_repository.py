@@ -217,34 +217,58 @@ def keyword_recall_divergence(
 def bulk_create(
     db: Session,
     document_id: int,
-    items: list[tuple[int, int | None, str]],
+    items: list[tuple],
     meta: dict | None = None,
 ) -> int:
-    """批量插入 chunk。items = [(chunk_index, page_number, content), ...]
+    """批量插入 chunk。
 
-    用 add_all + flush 而不是逐条 add：一份文档几百块，
-    逐条 add 会触发几百次 flush 检查，明显更慢。
+    兼容两种元素形状：
+      · 3 元组：`(chunk_index, page_number, content)`（旧调用方）
+      · 5 元组：`(chunk_index, page_number, content, parent_id, section_path)`（V2.1 父子索引）
     """
     if not items:
         return 0
-    db.add_all(
-        [
+    rows: list[DocumentChunk] = []
+    for item in items:
+        if len(item) == 3:
+            index, page_number, content = item
+            parent_id, section_path = None, None
+        else:
+            index, page_number, content, parent_id, section_path = item
+        rows.append(
             DocumentChunk(
                 document_id=document_id,
                 chunk_index=index,
                 page_number=page_number,
                 content=content,
                 char_count=len(content),
-                # 整批同一个 meta：目前唯一的用法是"这份文档的文本来自转录"，
-                # 而触发转录的条件本来就是"整份 PDF 都没有文本层"，所以按批打
-                # 与按块打在当前语义下等价。将来若出现混合来源，改这里。
+                parent_id=parent_id,
+                section_path=section_path,
                 meta=meta,
             )
-            for index, page_number, content in items
-        ]
-    )
+        )
+    db.add_all(rows)
     db.flush()
-    return len(items)
+    return len(rows)
+
+
+def get_neighbor_ids(
+    db: Session, document_id: int, chunk_index: int
+) -> tuple[int | None, int | None]:
+    """返回同一文档内紧邻的前一块与后一块 id（供引用溯源上下翻块导航）。"""
+    prev_id = db.scalar(
+        select(DocumentChunk.id)
+        .where(DocumentChunk.document_id == document_id)
+        .where(DocumentChunk.chunk_index == chunk_index - 1)
+        .limit(1)
+    )
+    next_id = db.scalar(
+        select(DocumentChunk.id)
+        .where(DocumentChunk.document_id == document_id)
+        .where(DocumentChunk.chunk_index == chunk_index + 1)
+        .limit(1)
+    )
+    return prev_id, next_id
 
 
 def delete_by_document(db: Session, document_id: int) -> int:

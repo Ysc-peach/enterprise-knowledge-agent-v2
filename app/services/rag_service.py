@@ -43,7 +43,7 @@ from app.core.response import ErrorCode
 from app.db import session as db_session
 from app.models.conversation import Conversation
 from app.models.user import User
-from app.rag import citation_guard, llm, prompt
+from app.rag import citation_guard, llm, prompt, rewriter
 from app.services import conversation_service, memory_service, vector_service
 
 logger = logging.getLogger(__name__)
@@ -130,10 +130,11 @@ def _prepare(
     conv = conversation_service.ensure_conversation(db, user, conversation_id, query)
     history = conversation_service.load_history(db, user, conv.id)
 
+    # V2.1 多轮指代消解：仅在开启开关且存在历史时改写检索词；原问句仍保留给生成与落库展示
+    search_query, _rewritten, _rw_usage = rewriter.rewrite_query(query, history)
+
     # rerank=True：问答这一侧默认走「多召回 + 精排」（Phase 7）。
-    # 是否真的重排还取决于 settings.RAG_RERANK_ENABLED，且重排失败会自动降级 ——
-    # 结果里带 reranked 字段，能看出这次到底排没排。
-    found = vector_service.search(db, user, query, kb_ids=kb_ids, top_k=top_k, rerank=True)
+    found = vector_service.search(db, user, search_query, kb_ids=kb_ids, top_k=top_k, rerank=True)
     results = found["results"]
     scope = found["searched_kb_ids"]
 
@@ -142,8 +143,10 @@ def _prepare(
         logger.info("RAG 未命中，跳过 LLM user=%s query=%r", user.username, query[:50])
         return Prepared(conv, history, found, scope, [], no_hit=True)
 
+    # V2.1 Parent-Child 上下文回拼：同父块去重并替换为完整父章节正文（无父块时原样保留）
+    expanded = vector_service.expand_parent_context(results)
     context, adopted, sources = prompt.build_prompt_and_sources(
-        results, settings.RAG_MAX_CONTEXT_CHARS
+        expanded, settings.RAG_MAX_CONTEXT_CHARS
     )
 
     # 检索有结果，但一条都拼不进上下文（RAG_MAX_CONTEXT_CHARS 配得过小、

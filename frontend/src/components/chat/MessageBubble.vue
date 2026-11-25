@@ -53,7 +53,7 @@ async function copyAnswer() {
         <template v-else>
           <div class="answer-wrap" @click="onAnswerClick">
             <div class="answer md-body" v-html="renderedHtml" />
-            <span v-if="message.streaming && message.mode === 'rag'" class="caret" />
+            <span v-if="message.streaming && (message.mode === 'rag' || message.data.answer)" class="caret" />
           </div>
 
           <div v-if="message.streaming && message.phase && message.mode === 'agent'" class="stream-hint">

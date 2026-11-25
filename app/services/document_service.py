@@ -36,7 +36,12 @@ from app.models.document_chunk import DocumentChunk
 from app.models.ingestion_job import IngestionJob
 from app.models.user import User
 from app.rag import cleaner, loader, splitter
-from app.repositories import document_chunk_repository, document_repository
+from app.rag.chunkers import get_chunker
+from app.repositories import (
+    document_chunk_repository,
+    document_parent_chunk_repository,
+    document_repository,
+)
 from app.services import ingestion_service, knowledge_service
 from app.utils import file_storage
 
@@ -181,54 +186,60 @@ def process_document(document_id: int) -> None:
             if not cleaned:
                 raise AppException(ErrorCode.FILE_ERROR, "文档清洗后没有剩余内容")
 
-            chunks = splitter.split_pages(
-                cleaned,
-                chunk_size=settings.CHUNK_SIZE,
-                chunk_overlap=settings.CHUNK_OVERLAP,
-            )
-            if not chunks:
+            chunker = get_chunker(settings.RAG_CHUNKING_STRATEGY)
+            if chunker.strategy_name == "fixed":
+                chunk_result = chunker.chunk(
+                    cleaned,
+                    chunk_size=settings.CHUNK_SIZE,
+                    chunk_overlap=settings.CHUNK_OVERLAP,
+                )
+            else:
+                effective_child_size = min(settings.RAG_CHILD_CHUNK_SIZE, settings.CHUNK_SIZE)
+                effective_child_overlap = min(
+                    settings.RAG_CHILD_CHUNK_OVERLAP,
+                    settings.CHUNK_OVERLAP,
+                    max(0, effective_child_size - 1),
+                )
+                chunk_result = chunker.chunk(
+                    cleaned,
+                    chunk_size=effective_child_size,
+                    chunk_overlap=effective_child_overlap,
+                    parent_chunk_size=settings.RAG_PARENT_CHUNK_SIZE,
+                )
+            if not chunk_result.children:
                 raise AppException(ErrorCode.FILE_ERROR, "文档切分后没有产生任何内容块")
 
-            # 先删后插：让"处理"可以重复执行（重跑不会撞唯一约束）
-            #
-            # 旧 chunk 被换掉的同时，对应的向量也必须一起作废：
-            # Milvus 只按主键（chunk_id）upsert，不会自动清走旧行，
-            # 重跑一次就会留下一批指向旧 chunk_id 的孤儿向量 ——
-            # 它们检索得到、却在 MySQL 里找不到正文，白占 top_k 名额。
-            # 用 _purge_vectors 而不是直接调 vector_store：它吞异常，
-            # 因为 Milvus 不可用不应该让"文档处理"这个功能整个失败；
-            # 真漏掉的向量在下次向量化时会按 document_id 兜底清掉（双层防御）。
             _purge_vectors(doc.id)
             document_chunk_repository.delete_by_document(db, doc.id)
-            # ⚠️ **删和插分属两个事务**，中间这次 commit 不是风格问题，是消掉死锁环的开关。
-            #
-            # InnoDB 在 REPEATABLE READ 下，`DELETE ... WHERE document_id = :id` 即使
-            # 一行都没删到，也要给"这个 document_id 的区间里没有行"上**间隙锁**，
-            # 且锁活到事务结束。新文档的 id 只会往右长，所以每一份文档的 chunk
-            # 都插在同一段间隙（supremum）里。于是并发灌库时：
-            #   A 持间隙锁 → B 的间隙锁（彼此相容）→ A 要插入被 B 的间隙锁挡住
-            #   → B 要插入被 A 的间隙锁挡住 → 环 → 1213 死锁。
-            # 提前 commit 让 A 的间隙锁在插入之前就已经释放，两个事务都只剩
-            # insert intention 锁，而它们彼此相容 —— 环不成立。
-            # 2026-10-19 真 MySQL 并发灌 4 份实测死 3 份；SQLite 没有间隙锁，
-            # 所以这条只由 tests/test_ingest_concurrency_mysql.py 守着。
-            #
-            # 顺带的一致性收益：向量在上面的 _purge_vectors 就已经删了，若插入失败
-            # 时把 DELETE 一起回滚，会留下"正文还在、向量没了"的半截状态；
-            # 现在正文和向量一起走，失败的那份由 status=failed 说明。
+            document_parent_chunk_repository.delete_by_document(db, doc.id)
             db.commit()
-            document_chunk_repository.bulk_create(db, doc.id, chunks, meta=chunk_meta)
 
-            doc.chunk_count = len(chunks)
-            doc.char_count = sum(len(text) for _, _, text in chunks)
+            parent_id_map = document_parent_chunk_repository.bulk_create(
+                db, doc.id, chunk_result.parents, meta=chunk_meta
+            )
+            child_rows = [
+                (
+                    c.chunk_index,
+                    c.page_number,
+                    c.content,
+                    parent_id_map.get(c.parent_index) if c.parent_index is not None else None,
+                    c.section_path,
+                )
+                for c in chunk_result.children
+            ]
+            document_chunk_repository.bulk_create(db, doc.id, child_rows, meta=chunk_meta)
+
+            doc.chunk_count = len(chunk_result.children)
+            doc.char_count = sum(len(c.content) for c in chunk_result.children)
             doc.status = STATUS_COMPLETED
             doc.vector_status = VECTOR_STATUS_NONE
             doc.vectorized_at = None
             doc.error_msg = None
             db.commit()
             logger.info(
-                "文档处理完成 doc_id=%s chunks=%s chars=%s",
-                doc.id, doc.chunk_count, doc.char_count,
+                "文档处理完成 doc_id=%s strategy=%s parents=%s chunks=%s chars=%s",
+                doc.id, chunker.strategy_name, len(chunk_result.parents),
+                doc.chunk_count, doc.char_count,
             )
         except AppException as e:
             # 业务异常：message 是写给用户看的，原样落库
@@ -287,19 +298,27 @@ def _ensure_doc_read(db: Session, user: User, doc: Document) -> None:
 def get_chunk_with_document(
     db: Session, user: User, chunk_id: int
 ) -> tuple[DocumentChunk, Document]:
-    """按 id 取一个切分块 + 它所属的文档（**引用溯源**用）。
-
-    点答案里的 `[1]` 要看到"那段原文出自哪份文档的哪一页"，所以块和文档
-    一起返回 —— 让前端再发一个文档详情请求既慢又多一次越权面。
-
-    ⚠️ 权限 = 文档所属知识库的读权限（没有独立于知识库的文档权限）。
-    没权限与不存在**共用同一个 404**，不泄露"这个 chunk_id 存在"。
-    """
     chunk = document_chunk_repository.get_by_id(db, chunk_id)
     if chunk is None:
         raise AppException(ErrorCode.NOT_FOUND, NO_ACCESS_MSG)
     doc = get_document(db, user, chunk.document_id)
     return chunk, doc
+
+
+def get_chunk_detail_bundle(
+    db: Session, user: User, chunk_id: int
+) -> tuple[DocumentChunk, Document, str | None, int | None, int | None]:
+    """引用溯源完整视图：返回 `(chunk, doc, parent_content, prev_chunk_id, next_chunk_id)`。"""
+    chunk, doc = get_chunk_with_document(db, user, chunk_id)
+    parent_content: str | None = None
+    if chunk.parent_id is not None:
+        parent = document_parent_chunk_repository.get_by_id(db, chunk.parent_id)
+        if parent is not None:
+            parent_content = parent.content
+    prev_id, next_id = document_chunk_repository.get_neighbor_ids(
+        db, chunk.document_id, chunk.chunk_index
+    )
+    return chunk, doc, parent_content, prev_id, next_id
 
 
 def list_chunks(

@@ -125,6 +125,47 @@ async function removeFaq(row) {
   }
 }
 
+// ==================== 专有领域词典（V2.1）====================
+const lexVisible = ref(false)
+const lexKb = ref(null)
+const lexText = ref('')
+const lexLoading = ref(false)
+const lexSaving = ref(false)
+
+async function openLexicon(kb) {
+  lexKb.value = kb
+  lexText.value = ''
+  lexVisible.value = true
+  lexLoading.value = true
+  try {
+    const body = await knowledgeApi.getLexicon(kb.id)
+    lexText.value = (body.data?.domain_words || []).join('\n')
+  } catch {
+    lexText.value = ''
+  } finally {
+    lexLoading.value = false
+  }
+}
+
+async function saveLexicon() {
+  if (!lexKb.value) return
+  const words = lexText.value
+    .split(/[\n,，、;；]+/)
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 2)
+  lexSaving.value = true
+  try {
+    await knowledgeApi.updateLexicon(lexKb.value.id, words)
+    ElMessage.success(`专有词典已保存（${words.length} 词）`)
+    lexVisible.value = false
+    await load()
+  } catch {
+    /* 拦截器已提示 */
+  } finally {
+    lexSaving.value = false
+  }
+}
+
 // ---- 向量库自检 ----
 const vectorLoading = ref(false)
 const vectorHealth = ref(null)
@@ -424,7 +465,7 @@ onMounted(load)
         <el-table-column label="创建者" width="120">
           <template #default="{ row }">{{ row.owner?.username || row.owner_id }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="310" fixed="right">
+        <el-table-column label="操作" width="350" fixed="right">
           <template #default="{ row }">
             <el-button link type="success" @click="goChat(row)">去提问</el-button>
             <el-button link type="primary" @click="goDocuments(row)">文档</el-button>
@@ -432,6 +473,7 @@ onMounted(load)
                  选人下拉走窄端点 member-candidates，不再依赖 require_admin 的 /api/users。 -->
             <el-button v-if="canManage(row)" link type="primary" @click="openMembers(row)">成员</el-button>
             <el-button v-if="canManage(row)" link type="primary" @click="openFaq(row)">常见问题</el-button>
+            <el-button v-if="canManage(row)" link type="primary" @click="openLexicon(row)">词典</el-button>
             <el-button v-if="canManage(row)" link type="primary" @click="openEdit(row)">编辑</el-button>
             <el-button v-if="user.isAdmin" link type="danger" @click="removeKb(row)">删除</el-button>
           </template>
@@ -507,6 +549,29 @@ onMounted(load)
       </div>
       <template #footer>
         <el-button @click="faqVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 专有领域词典弹窗（V2.1） -->
+    <el-dialog
+      v-model="lexVisible"
+      :title="lexKb ? `专有领域词典 · ${lexKb.name}` : '专有领域词典'"
+      width="520px"
+    >
+      <div class="faq-tip">
+        输入本知识库特有的业务术语、设备型号或内部缩写（每行一个或逗号分隔，最多 500 词）。
+        保存后实时热加载进分词器，提升关键词路精准召回。
+      </div>
+      <el-input
+        v-model="lexText"
+        v-loading="lexLoading"
+        type="textarea"
+        :rows="8"
+        placeholder="例如：&#10;ISO27001&#10;CNC-3000&#10;年终述职&#10;差旅补贴"
+      />
+      <template #footer>
+        <el-button @click="lexVisible = false">取消</el-button>
+        <el-button type="primary" :loading="lexSaving" @click="saveLexicon">保存词典</el-button>
       </template>
     </el-dialog>
 

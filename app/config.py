@@ -185,7 +185,7 @@ class Settings(BaseSettings):
     # 磁盘上的文件名由 uuid 生成，**绝不使用用户上传的文件名**（防路径穿越/重名覆盖）。
     UPLOAD_DIR: str = str(BASE_DIR / "uploads")
     MAX_UPLOAD_SIZE_MB: int = 20
-    ALLOWED_EXTENSIONS: str = "pdf,txt,md,markdown,docx"
+    ALLOWED_EXTENSIONS: str = "pdf,txt,md,markdown,docx,xlsx"
 
     # ===== 文本切分 =====
     # 单位是**字符**而不是 token。原因：BGE-M3 走 API，本地不装 tokenizer
@@ -194,6 +194,19 @@ class Settings(BaseSettings):
     # 将来要精确到 token，只改 app/rag/splitter.py 一个文件即可。
     CHUNK_SIZE: int = 600
     CHUNK_OVERLAP: int = 100
+    # ===== V2.1 RAG 切分、父子分层与 Agent 升级开关 =====
+    # fixed（旧基线定长切分） | structure_parent_child（结构感知 + 父子分层索引）
+    RAG_CHUNKING_STRATEGY: str = "structure_parent_child"
+    RAG_PARENT_CONTEXT_ENABLED: bool = True
+    RAG_CHILD_CHUNK_SIZE: int = 350
+    RAG_CHILD_CHUNK_OVERLAP: int = 60
+    RAG_PARENT_CHUNK_SIZE: int = 1500
+    # 多轮指代消解 / Query 改写（仅在 history 非空时触发；默认关闭便于灰度与消融对比）
+    RAG_QUERY_REWRITE_ENABLED: bool = False
+    # Agent 证据级评估（默认关闭以保持极低成本与原有只看文件名口径；开启后送入 FENCE_QUOTE 围栏摘录）
+    AGENT_EVALUATE_WITH_EVIDENCE: bool = False
+    # Agent 生成阶段通过 LangGraph stream writer 逐字推送 delta（流式体验消除白屏等待）
+    AGENT_STREAM_TOKENS: bool = True
 
     # ===== LLM =====
     LLM_API_KEY: str = ""

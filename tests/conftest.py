@@ -172,6 +172,9 @@ def _guard_real_milvus(monkeypatch, request):
     # 自动向量化与 Redis Worker 模式由专门的 V2.0 测试显式开启并验证。
     monkeypatch.setattr(settings_mod, "WORKER_MODE", "inline")
     monkeypatch.setattr(settings_mod, "AUTO_VECTORIZE_ON_INGEST", False)
+    # 既有 test_agent_stream.py 仅替掉 llm.chat 而未替掉 llm.stream_chat；默认关掉逐字流式，
+    # 由 V2.1 专项测试显式开启验证 Agent 逐字 SSE 流式输出。
+    monkeypatch.setattr(settings_mod, "AGENT_STREAM_TOKENS", False)
 
     # ---- Embedding（硅基流动 API）：同一条理由的延伸 —— 测试绝不打花真钱的路径 ----
     # 防的是"漏挂 mute_embedding 的用例"：以前它会真发 HTTP（计费），

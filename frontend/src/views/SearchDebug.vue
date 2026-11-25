@@ -49,9 +49,10 @@
 
       <el-table :data="rows" v-loading="loading" stripe>
         <el-table-column type="index" label="#" width="56" />
-        <el-table-column label="文档" min-width="180">
+        <el-table-column label="文档与章节" min-width="200">
           <template #default="{ row }">
             <div class="doc">{{ row.document_name }}</div>
+            <div v-if="row.section_path" class="meta">章节：{{ row.section_path }}</div>
             <div class="meta">块 #{{ row.chunk_id }}</div>
           </template>
         </el-table-column>
@@ -76,17 +77,34 @@
         <el-table-column label="正文内容" min-width="360">
           <template #default="{ row }">
             <div class="snippet">
-              {{ expandedIds.has(row.chunk_id) ? row.content : truncateContent(row.content) }}
+              {{
+                parentIds.has(row.chunk_id) && row.parent_content
+                  ? row.parent_content
+                  : expandedIds.has(row.chunk_id)
+                    ? row.content
+                    : truncateContent(row.content)
+              }}
             </div>
-            <el-button
-              v-if="(row.content || '').length > 220"
-              link
-              size="small"
-              type="primary"
-              @click="toggleExpand(row.chunk_id)"
-            >
-              {{ expandedIds.has(row.chunk_id) ? '收起' : '展开全文' }}
-            </el-button>
+            <div class="row-ops">
+              <el-button
+                v-if="(row.content || '').length > 220 && !parentIds.has(row.chunk_id)"
+                link
+                size="small"
+                type="primary"
+                @click="toggleExpand(row.chunk_id)"
+              >
+                {{ expandedIds.has(row.chunk_id) ? '收起' : '展开全文' }}
+              </el-button>
+              <el-button
+                v-if="row.parent_content && row.parent_content !== row.content"
+                link
+                size="small"
+                type="success"
+                @click="toggleParent(row.chunk_id)"
+              >
+                {{ parentIds.has(row.chunk_id) ? '切回子块' : '查看父章节上下文' }}
+              </el-button>
+            </div>
           </template>
         </el-table-column>
       </el-table>
@@ -123,6 +141,7 @@ const loading = ref(false)
 const ran = ref(false)
 const summary = ref('')
 const expandedIds = ref(new Set())
+const parentIds = ref(new Set())
 
 function truncateContent(text) {
   const s = text || ''
@@ -134,6 +153,13 @@ function toggleExpand(chunkId) {
   if (next.has(chunkId)) next.delete(chunkId)
   else next.add(chunkId)
   expandedIds.value = next
+}
+
+function toggleParent(chunkId) {
+  const next = new Set(parentIds.value)
+  if (next.has(chunkId)) next.delete(chunkId)
+  else next.add(chunkId)
+  parentIds.value = next
 }
 
 onMounted(async () => {
@@ -174,6 +200,7 @@ async function run() {
     const d = body.data
     rows.value = d.results || []
     expandedIds.value = new Set()
+    parentIds.value = new Set()
     ran.value = true
     const scope = Array.isArray(d.searched_kb_ids)
       ? `[${d.searched_kb_ids.join(', ')}]`

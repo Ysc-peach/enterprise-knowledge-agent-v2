@@ -238,6 +238,49 @@ def update_kb(
     return kb
 
 
+LEXICON_MAX_WORDS = 500
+LEXICON_WORD_MAX_LEN = 64
+
+
+def get_kb_lexicon(db: Session, user: User, kb_id: int) -> list[str]:
+    """查看知识库专有领域词典（需对该库有 read 权限）。"""
+    kb = ensure_kb_permission(db, user, kb_id, PERM_READ)
+    return list(kb.domain_words or [])
+
+
+def update_kb_lexicon(
+    db: Session, user: User, kb_id: int, words: list[str]
+) -> list[str]:
+    """更新知识库专有领域词典（需对该库有 admin 权限，单库最多 500 词）。"""
+    kb = ensure_kb_permission(db, user, kb_id, PERM_ADMIN)
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in words or []:
+        w = (raw or "").strip()
+        if len(w) < 2:
+            continue
+        if len(w) > LEXICON_WORD_MAX_LEN:
+            raise AppException(
+                ErrorCode.PARAM_ERROR,
+                f"词条过长（超过 {LEXICON_WORD_MAX_LEN} 字符）：{w[:20]}…",
+            )
+        if w not in seen:
+            seen.add(w)
+            cleaned.append(w)
+    if len(cleaned) > LEXICON_MAX_WORDS:
+        raise AppException(
+            ErrorCode.PARAM_ERROR,
+            f"单个知识库最多配置 {LEXICON_MAX_WORDS} 个专有词条",
+        )
+    kb.domain_words = cleaned or None
+    db.commit()
+    from app.rag import keyword
+
+    keyword.register_dynamic_words(cleaned)
+    logger.info("更新知识库专有词典 kb_id=%s count=%s by=%s", kb.id, len(cleaned), user.username)
+    return cleaned
+
+
 def delete_kb(db: Session, kb_id: int, actor: User) -> None:
     """删除知识库：成员记录、文档行、文档的磁盘文件一起清。
 

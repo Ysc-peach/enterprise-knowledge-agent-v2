@@ -90,6 +90,11 @@ class ChunkDetailOut(BaseModel):
     page_number: int | None = None
     char_count: int
     content: str = Field(description="**完整**正文（不是问答里的 snippet 摘要）")
+    section_path: str | None = Field(default=None, description="所属章节路径")
+    parent_id: int | None = Field(default=None, description="所属父块 id")
+    parent_content: str | None = Field(default=None, description="所属完整父章节正文（用于一键展开上下文）")
+    prev_chunk_id: int | None = Field(default=None, description="前一个切块 id")
+    next_chunk_id: int | None = Field(default=None, description="后一个切块 id")
 
 
 class ChunkOut(BaseModel):
@@ -99,6 +104,8 @@ class ChunkOut(BaseModel):
     chunk_index: int
     page_number: int | None = None
     char_count: int
+    section_path: str | None = None
+    parent_id: int | None = None
     content: str
 
 

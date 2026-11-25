@@ -444,6 +444,20 @@ async function openSource(s) {
   }
 }
 
+async function navigateSourceChunk(chunkId) {
+  if (!chunkId || !sourceDetail.value) return
+  const { index, source } = sourceDetail.value
+  sourceLoading.value = true
+  try {
+    const body = await chunkApi.get(chunkId)
+    sourceDetail.value = { loading: false, index, source, data: body.data }
+  } catch {
+    /* 拦截器已提示 */
+  } finally {
+    sourceLoading.value = false
+  }
+}
+
 // ==================== 常见问题（FAQ 置顶）====================
 
 const faqs = ref([])
@@ -642,6 +656,7 @@ onBeforeUnmount(() => abortStream())
         :detail="sourceDetail"
         :loading="sourceLoading"
         @close="sourceDetail = null"
+        @navigate="navigateSourceChunk"
       />
 
       <el-card class="input-card">

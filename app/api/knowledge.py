@@ -31,6 +31,8 @@ from app.schemas.knowledge import (
     KnowledgeBaseCreate,
     KnowledgeBaseOut,
     KnowledgeBaseUpdate,
+    KnowledgeLexiconOut,
+    KnowledgeLexiconUpdate,
     MemberAdd,
     MemberCandidateOut,
 )
@@ -211,3 +213,32 @@ def vectorize_knowledge_async(
         IngestionJobOut.model_validate(job).model_dump(mode="json"),
         "批量向量化任务已入队，请在后台任务或文档列表查看进度",
     )
+
+
+@router.get(
+    "/{kb_id}/lexicon",
+    response_model=ApiResponse[KnowledgeLexiconOut],
+    summary="查看知识库专有领域词典（需 read 权限）",
+)
+def get_knowledge_lexicon(
+    kb_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    words = knowledge_service.get_kb_lexicon(db, current_user, kb_id)
+    return success({"knowledge_base_id": kb_id, "domain_words": words})
+
+
+@router.put(
+    "/{kb_id}/lexicon",
+    response_model=ApiResponse[KnowledgeLexiconOut],
+    summary="更新知识库专有领域词典（需对该库 admin 权限）",
+)
+def update_knowledge_lexicon(
+    kb_id: int,
+    payload: KnowledgeLexiconUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    words = knowledge_service.update_kb_lexicon(db, current_user, kb_id, payload.domain_words)
+    return success({"knowledge_base_id": kb_id, "domain_words": words}, "专有词典已更新")

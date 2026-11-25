@@ -34,12 +34,15 @@ from app.models.document import (
     is_current,
 )
 from app.models.document_chunk import DocumentChunk
+from app.models.knowledge_base import KnowledgeBase
 from app.models.user import User
 from app.rag import embedding, keyword, reranker, vector_store
 from app.rag.fusion import rrf_merge
+from app.rag.retrievers import MilvusVectorRetriever, MySQLKeywordRetriever
 from app.rag.types import RetrievedChunk
 from app.repositories import (
     document_chunk_repository,
+    document_parent_chunk_repository,
     document_repository,
     knowledge_repository,
 )
@@ -48,18 +51,30 @@ from app.services import knowledge_service
 logger = logging.getLogger(__name__)
 
 NO_ACCESS_MSG = "文档不存在或无权访问"
+_vector_retriever = MilvusVectorRetriever()
+_keyword_retriever = MySQLKeywordRetriever()
 
 
 # ==================== 向量化 ====================
 
 
-def _embed_chunks(chunks: list[DocumentChunk], kb_id: int) -> list[vector_store.ChunkVector]:
+def _embedding_input(chunk: DocumentChunk, doc_name: str | None = None) -> str:
+    """构造向量化输入：有章节路径时拼入上下文锚点，原文列仍保持纯文本。"""
+    if chunk.section_path:
+        prefix = f"【{doc_name}｜{chunk.section_path}】" if doc_name else f"【{chunk.section_path}】"
+        return f"{prefix}\n{chunk.content}"
+    return chunk.content
+
+
+def _embed_chunks(
+    chunks: list[DocumentChunk], kb_id: int, *, doc_name: str | None = None
+) -> list[vector_store.ChunkVector]:
     """把一批 chunk 转成待写入 Milvus 的行。
 
     chunk 表里没有 knowledge_base_id（它挂在 document 上），
     所以 kb_id 由调用方传进来 —— 这也正是 Milvus 侧能做权限过滤的前提。
     """
-    vectors = embedding.embed_texts([c.content for c in chunks])
+    vectors = embedding.embed_texts([_embedding_input(c, doc_name) for c in chunks])
     return [
         vector_store.ChunkVector(
             chunk_id=chunk.id,
@@ -91,13 +106,14 @@ def vectorize_document_internal(
 
     doc_id = doc.id
     kb_id = doc.knowledge_base_id
+    doc_name = doc.filename
     doc.vector_status = VECTOR_STATUS_PROCESSING
     db.commit()
 
     try:
         vector_store.ensure_collection()
         vector_store.delete_by_document(doc_id)
-        rows = _embed_chunks(chunks, kb_id)
+        rows = _embed_chunks(chunks, kb_id, doc_name=doc_name)
         written = vector_store.upsert(rows)
         flushed = (vector_store.flush() if written else True) if do_flush else True
     except Exception:
@@ -164,7 +180,7 @@ def vectorize_kb(db: Session, user: User, kb_id: int) -> dict:
         # 每份文档先清旧向量再写，理由同 vectorize_document
         try:
             vector_store.delete_by_document(doc.id)
-            written += vector_store.upsert(_embed_chunks(chunks, kb_id))
+            written += vector_store.upsert(_embed_chunks(chunks, kb_id, doc_name=doc.filename))
             doc.vector_status = VECTOR_STATUS_INDEXED
             doc.vectorized_at = now
         except Exception:
@@ -207,18 +223,33 @@ def _resolve_search_scope(
     return sorted(allowed_set)
 
 
+def _load_scope_domain_words(db: Session, scope: list[int] | None) -> list[str]:
+    """加载本次检索范围内知识库配置的专有领域词典（单条轻查询）。"""
+    stmt = select(KnowledgeBase.domain_words).where(KnowledgeBase.domain_words.is_not(None))
+    if scope is not None:
+        if not scope:
+            return []
+        stmt = stmt.where(KnowledgeBase.id.in_(scope))
+    words: list[str] = []
+    seen: set[str] = set()
+    for raw_list in db.scalars(stmt).all():
+        if not isinstance(raw_list, list):
+            continue
+        for w in raw_list:
+            if isinstance(w, str):
+                clean = w.strip()
+                if len(clean) >= 2 and clean not in seen:
+                    seen.add(clean)
+                    words.append(clean)
+    return words
+
+
 def _keyword_recall(
     db: Session, query: str, scope: list[int] | None, limit: int
 ) -> list[vector_store.SearchHit]:
-    """关键词路召回：jieba 提词 → MySQL 字面匹配 → 转成与向量路**同构**的 hits。
-
-    返回 `list[SearchHit]`（score = 命中词覆盖率，0~1）—— 让融合阶段能把两条路
-    当成同一种东西处理（RRF 只关心名次，这个 score 只在"仅关键词命中"时用于展示）。
-
-    提不出词（全是虚词）或没命中都返回 `[]`：关键词路空跑对融合是透明的，
-    检索自动退化成纯向量 —— 这条路的失败模式必须是"没有贡献"，不是"拖垮检索"。
-    """
-    keywords = keyword.extract_keywords(query)
+    """关键词路召回：动态领域词 + jieba 提词 → MySQL 字面/FULLTEXT 匹配 → 转成与向量路同构的 hits。"""
+    extra_words = _load_scope_domain_words(db, scope)
+    keywords = keyword.extract_keywords(query, extra_words=extra_words or None)
     if not keywords:
         return []
     rows = document_chunk_repository.search_by_keywords(db, keywords, scope, limit)
@@ -285,6 +316,10 @@ def _hydrate(
     doc_ids = sorted({h.document_id for h in hits})
     chunk_map = {c.id: c for c in document_chunk_repository.get_by_ids(db, chunk_ids)}
     doc_map = {d.id: d for d in document_repository.get_by_ids(db, doc_ids)}
+    parent_ids = sorted({c.parent_id for c in chunk_map.values() if c.parent_id is not None})
+    parent_map = {
+        p.id: p.content for p in document_parent_chunk_repository.get_by_ids(db, parent_ids)
+    }
 
     results: list[dict] = []
     skipped_orphans = 0
@@ -293,9 +328,6 @@ def _hydrate(
         chunk = chunk_map.get(hit.chunk_id)
         doc = doc_map.get(hit.document_id)
         if chunk is None or doc is None:
-            # Milvus 里还有、MySQL 里已经没了 = 孤儿向量。
-            # 正常不该出现（删文档会同步删向量），出现说明有一次清理没跑完，
-            # 记一条日志、计数一个，但不要让它把整个检索搞崩。
             logger.warning(
                 "检索命中孤儿向量 chunk_id=%s（%s 在 MySQL 中已不存在）",
                 hit.chunk_id, "切块" if chunk is None else "所属文档",
@@ -303,7 +335,6 @@ def _hydrate(
             skipped_orphans += 1
             continue
         if not is_current(doc):
-            # 静默丢掉是最坏的选择：用户会以为"库里没有"，而实际上是有一份但过期了
             logger.info(
                 "检索命中非现行文档，已丢弃 chunk_id=%s document_id=%s 被取代=%s 废止=%s",
                 hit.chunk_id, doc.id, doc.superseded_by_id, doc.retired_at,
@@ -317,18 +348,42 @@ def _hydrate(
                 "document_name": doc.filename,
                 "knowledge_base_id": doc.knowledge_base_id,
                 "page_number": chunk.page_number,
+                "section_path": chunk.section_path,
+                "parent_id": chunk.parent_id,
+                "parent_content": parent_map.get(chunk.parent_id) if chunk.parent_id else None,
                 "score": hit.score,
                 "content": chunk.content,
-                # 转录来源存在 chunk.meta（见 document_service 的 chunk_meta）。
-                # 这里读、不猜：没有 meta 键就是 False，让"是否转录"始终有一个确定值，
-                # 而不是让下游各自处理 None。
                 "transcribed": bool((chunk.meta or {}).get("extracted_by")),
-                # 凭证字段：答案要能写出"依据《X》2024修订 · 生效 2024-03-01"
                 "effective_date": doc.effective_date,
                 "version_tag": doc.version_tag,
             }
         )
     return results, skipped_orphans, dropped_non_current
+
+
+def expand_parent_context(results: list[dict]) -> list[dict]:
+    """Parent-Child 上下文回拼（用于生成阶段拼装 Prompt）。
+
+    规则：
+      - 当 `RAG_PARENT_CONTEXT_ENABLED=False` 时原样返回；
+      - 命中多个同属一个 `parent_id` 的子块时去重合并（保留排在最前的高分子块 `chunk_id`/`score`/页码）；
+      - 将 `parent_content` 替换为给 LLM 的 `content`（存量无 `parent_id` 的子块自动原样保留）。
+    """
+    if not settings.RAG_PARENT_CONTEXT_ENABLED or not results:
+        return results
+    out: list[dict] = []
+    seen_parents: set[int] = set()
+    for item in results:
+        pid = item.get("parent_id")
+        pcontent = item.get("parent_content")
+        if pid is not None and pcontent:
+            if pid in seen_parents:
+                continue
+            seen_parents.add(pid)
+            out.append({**item, "content": pcontent})
+        else:
+            out.append(item)
+    return out
 
 
 # "没重排"的原因。排障时这三者的含义差别很大，所以显式给出来而不是只给一个 false：
@@ -409,14 +464,12 @@ def search(
     skip_reason = None if use_rerank else RERANK_SKIP_DISABLED
     candidate_k = max(top_k, settings.RAG_CANDIDATE_K) if use_rerank else top_k
 
-    vector = embedding.embed_query(query)
-    vector_hits = vector_store.search(vector, scope, candidate_k)
+    vector_hits = _vector_retriever.retrieve(db, query, scope, candidate_k)
 
-    # ---- 关键词路（混合检索）：与向量路并列的一条召回路径 ----
-    # 关了开关或提不出词 → 空路；RRF 对空路透明（融合退化成向量路原顺序）。
+    # ---- 关键词路（混合检索）：经由 RetrieverBackend 扩展口调用 ----
     keyword_hits: list[vector_store.SearchHit] = []
     if settings.RAG_HYBRID_ENABLED:
-        keyword_hits = _keyword_recall(db, query, scope, settings.RAG_KEYWORD_K)
+        keyword_hits = _keyword_retriever.retrieve(db, query, scope, settings.RAG_KEYWORD_K)
 
     # RRF 融合两路名次，再统一截到候选预算 ——
     # 两路各召回 20 条，融合后**仍只 20 条进重排**（成本与纯向量一致），

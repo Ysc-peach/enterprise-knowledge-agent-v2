@@ -226,6 +226,7 @@ def test_flush_time_failure_still_marks_document_failed(client, make_user, doc_e
 
     # 两条同序号的块：先删后删不掉什么，序号 0 插两次 → 撞 uq_doc_chunk_index，
     # 而唯一约束是 flush 阶段才报的 —— 正好把 session 弄成 pending-rollback。
+    monkeypatch.setattr(settings, "RAG_CHUNKING_STRATEGY", "fixed")
     monkeypatch.setattr(
         splitter, "split_pages", lambda *a, **k: [(0, None, "甲"), (0, None, "乙")]
     )

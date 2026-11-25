@@ -47,7 +47,9 @@ def get_chunk(
 
     没有权限（或不存在）一律 404：403 等于确认"这个 chunk_id 存在"。
     """
-    chunk, doc = document_service.get_chunk_with_document(db, current_user, chunk_id)
+    chunk, doc, parent_content, prev_id, next_id = document_service.get_chunk_detail_bundle(
+        db, current_user, chunk_id
+    )
     return success(
         ChunkDetailOut(
             id=chunk.id,
@@ -58,5 +60,10 @@ def get_chunk(
             page_number=chunk.page_number,
             char_count=chunk.char_count,
             content=chunk.content,
+            section_path=chunk.section_path,
+            parent_id=chunk.parent_id,
+            parent_content=parent_content,
+            prev_chunk_id=prev_id,
+            next_chunk_id=next_id,
         )
     )

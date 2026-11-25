@@ -18,6 +18,8 @@ email-validator==2.2.0
 pypdf==6.19.0
 # python-docx: .docx paragraph + table extraction (Phase 16, Word support).
 python-docx==1.2.0
+# openpyxl: .xlsx worksheet table extraction (V2.1, Excel support with header preservation).
+openpyxl==3.1.5
 
 # scanned-PDF transcription (opt-in, see OCR_ENABLED in app/config.py)
 # pypdfium2: PDFium bindings, used to rasterize a page to an image so a vision

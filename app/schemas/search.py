@@ -38,6 +38,9 @@ class SearchResultItem(BaseModel):
                     "留着它是为了能直接看出「重排把谁提到了前面」",
     )
     content: str
+    section_path: str | None = Field(default=None, description="所属章节路径")
+    parent_id: int | None = Field(default=None, description="所属父块 id")
+    parent_content: str | None = Field(default=None, description="所属完整父章节正文")
     transcribed: bool = Field(
         default=False,
         description="true 表示正文是视觉模型从扫描页转录来的，不是文档自带的文本层"
