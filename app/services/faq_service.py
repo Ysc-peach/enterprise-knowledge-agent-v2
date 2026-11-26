@@ -11,9 +11,11 @@
 """
 
 import logging
+import re
 import time
+import unicodedata
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppException
@@ -29,6 +31,41 @@ from app.repositories import faq_repository
 from app.services import conversation_service, knowledge_service
 
 logger = logging.getLogger(__name__)
+
+FAQ_MAX_ALIASES = 20
+_SPACE_RE = re.compile(r"\s+")
+_TRAILING_PUNCT_RE = re.compile(r"[?？。\.!！；;：:\s]+$")
+
+
+def normalize_faq_question(text: str) -> str:
+    """确定性 FAQ 问题归一化（全半角 NFKC、小写、折叠空白、去末尾标点）。"""
+    s = unicodedata.normalize("NFKC", text or "").strip().lower()
+    s = _SPACE_RE.sub(" ", s)
+    s = _TRAILING_PUNCT_RE.sub("", s).strip()
+    return s[:QUESTION_MAX_LENGTH]
+
+
+def _clean_aliases(aliases: list[str] | None, *, main_norm: str) -> list[str] | None:
+    if aliases is None:
+        return None
+    cleaned: list[str] = []
+    seen: set[str] = {main_norm} if main_norm else set()
+    for raw in aliases:
+        text = (raw or "").strip()
+        if not text:
+            continue
+        if len(text) > QUESTION_MAX_LENGTH:
+            raise AppException(
+                ErrorCode.PARAM_ERROR, f"同义问法单条最多 {QUESTION_MAX_LENGTH} 字"
+            )
+        norm = normalize_faq_question(text)
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        cleaned.append(text)
+        if len(cleaned) >= FAQ_MAX_ALIASES:
+            break
+    return cleaned or None
 
 
 def _require_admin(db: Session, user: User, kb_id: int):
@@ -63,6 +100,7 @@ def create_faq(
     question: str,
     answer: str,
     sort_order: int = 0,
+    aliases: list[str] | None = None,
 ) -> KnowledgeBaseFaq:
     """新增一条 FAQ。超过 `FAQ_MAX_PER_KB` 直接拒绝，不静默挤掉旧的。"""
     _require_admin(db, user, kb_id)
@@ -82,15 +120,17 @@ def create_faq(
             ErrorCode.PARAM_ERROR, f"答案最多 {ANSWER_MAX_LENGTH} 字"
         )
 
-    # 同一个库里的问题**不允许重复**。
-    # 表上没有唯一约束（不想为它再加一次迁移），所以在这里查一次 —— 代价是一次
-    # 索引查询，换来的是"管理端不会越堆越乱"。重复配置还有个隐患：命中时取哪一条
-    # 虽然由 `match_faq` 的 order_by 兜住（确定），但那个"确定"是任意的，
-    # 不是"正确"的 —— 两条答案不同时，用户看到的取决于 id 大小，很难解释。
+    norm_q = normalize_faq_question(q)
+    cleaned_aliases = _clean_aliases(aliases, main_norm=norm_q)
+
+    # 同一个库里的问题不允许重复（按精确文本与归一化文本双重防重）
     if db.scalar(
         select(KnowledgeBaseFaq).where(
             KnowledgeBaseFaq.knowledge_base_id == kb_id,
-            KnowledgeBaseFaq.question == q,
+            or_(
+                KnowledgeBaseFaq.question == q,
+                KnowledgeBaseFaq.normalized_question == norm_q,
+            ),
         )
     ) is not None:
         raise AppException(ErrorCode.PARAM_ERROR, "这个知识库里已经有同样的问题了")
@@ -101,7 +141,16 @@ def create_faq(
             f"一个知识库最多 {FAQ_MAX_PER_KB} 条常见问题，请先删除一些",
         )
 
-    row = faq_repository.create(db, kb_id, q, a, sort_order, user.id)
+    row = faq_repository.create(
+        db,
+        kb_id,
+        q,
+        a,
+        sort_order,
+        user.id,
+        normalized_question=norm_q,
+        aliases=cleaned_aliases,
+    )
     db.commit()
     logger.info("新增 FAQ kb=%s id=%s user=%s", kb_id, row.id, user.username)
     return row
@@ -114,9 +163,10 @@ def update_faq(
     question: str | None = None,
     answer: str | None = None,
     sort_order: int | None = None,
+    aliases: list[str] | None = None,
 ) -> KnowledgeBaseFaq:
-    """改一条 FAQ。三个字段都可选，但**至少要给一个**（同 `MemoryUpdate`）。"""
-    if question is None and answer is None and sort_order is None:
+    """改一条 FAQ。字段都可选，但**至少要给一个**（同 `MemoryUpdate`）。"""
+    if question is None and answer is None and sort_order is None and aliases is None:
         raise AppException(ErrorCode.PARAM_ERROR, "没有需要修改的内容")
 
     row = faq_repository.get_by_id(db, faq_id)
@@ -124,6 +174,7 @@ def update_faq(
         raise AppException(ErrorCode.NOT_FOUND, "常见问题不存在")
     _require_admin(db, user, row.knowledge_base_id)
 
+    current_norm = row.normalized_question or normalize_faq_question(row.question)
     if question is not None:
         q = (question or "").strip()
         if not q:
@@ -132,15 +183,23 @@ def update_faq(
             raise AppException(
                 ErrorCode.PARAM_ERROR, f"问题最多 {QUESTION_MAX_LENGTH} 字"
             )
+        norm_q = normalize_faq_question(q)
         if db.scalar(
             select(KnowledgeBaseFaq).where(
                 KnowledgeBaseFaq.knowledge_base_id == row.knowledge_base_id,
-                KnowledgeBaseFaq.question == q,
+                or_(
+                    KnowledgeBaseFaq.question == q,
+                    KnowledgeBaseFaq.normalized_question == norm_q,
+                ),
                 KnowledgeBaseFaq.id != row.id,
             )
         ) is not None:
             raise AppException(ErrorCode.PARAM_ERROR, "这个知识库里已经有同样的问题了")
         row.question = q
+        row.normalized_question = norm_q
+        current_norm = norm_q
+    if aliases is not None:
+        row.aliases = _clean_aliases(aliases, main_norm=current_norm)
     if answer is not None:
         a = (answer or "").strip()
         if not a:
@@ -210,13 +269,41 @@ def match_faq(
     if scoped is not None and not scoped:
         return None  # 没有可访问的库 → 不可能命中
 
-    stmt = select(KnowledgeBaseFaq).where(KnowledgeBaseFaq.question == text)
+    norm_text = normalize_faq_question(text)
+
+    # 1) 优先命中主问题（精确或归一化匹配，利用 ix_faq_kb_norm_q 索引）
+    stmt = select(KnowledgeBaseFaq).where(
+        or_(
+            KnowledgeBaseFaq.question == text,
+            KnowledgeBaseFaq.normalized_question == norm_text,
+        )
+    )
     if scoped is not None:
         stmt = stmt.where(KnowledgeBaseFaq.knowledge_base_id.in_(scoped))
-    # 同一句话在多个库里都配了时，取库 id 最小的那个 —— 至少要**确定**，
-    # 不能让 MySQL 的默认顺序决定用户看到哪一条。
     stmt = stmt.order_by(KnowledgeBaseFaq.knowledge_base_id, KnowledgeBaseFaq.id).limit(1)
-    return db.scalar(stmt)
+    direct = db.scalar(stmt)
+    if direct is not None:
+        return direct
+
+    # 2) 回退检查配置了同义问法（aliases）或尚未回填 normalized_question 的存量条目
+    fallback_stmt = select(KnowledgeBaseFaq).where(
+        or_(
+            KnowledgeBaseFaq.aliases.is_not(None),
+            KnowledgeBaseFaq.normalized_question.is_(None),
+        )
+    )
+    if scoped is not None:
+        fallback_stmt = fallback_stmt.where(KnowledgeBaseFaq.knowledge_base_id.in_(scoped))
+    fallback_stmt = fallback_stmt.order_by(
+        KnowledgeBaseFaq.knowledge_base_id, KnowledgeBaseFaq.id
+    )
+    for row in db.scalars(fallback_stmt):
+        if normalize_faq_question(row.question) == norm_text:
+            return row
+        for alias in row.aliases or []:
+            if normalize_faq_question(alias) == norm_text:
+                return row
+    return None
 
 
 def answer_from_faq(

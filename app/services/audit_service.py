@@ -13,6 +13,12 @@ import logging
 from sqlalchemy.orm import Session
 
 from app.models.audit_log import (
+    ACTION_GROUP_CREATE,
+    ACTION_GROUP_DELETE,
+    ACTION_GROUP_GRANT,
+    ACTION_GROUP_MEMBER_ADD,
+    ACTION_GROUP_MEMBER_REMOVE,
+    ACTION_GROUP_REVOKE,
     ACTION_KB_CREATE,
     ACTION_KB_DELETE,
     ACTION_KB_VISIBILITY,
@@ -39,9 +45,15 @@ ACTION_TEXT = {
     ACTION_USER_PASSWORD_RESET: "重置密码",
     ACTION_MEMBER_GRANT: "授权知识库",
     ACTION_MEMBER_REVOKE: "撤销授权",
+    ACTION_GROUP_GRANT: "按组授权知识库",
+    ACTION_GROUP_REVOKE: "撤销组授权",
     ACTION_KB_CREATE: "创建知识库",
     ACTION_KB_DELETE: "删除知识库",
     ACTION_KB_VISIBILITY: "变更可见性",
+    ACTION_GROUP_CREATE: "创建部门/用户组",
+    ACTION_GROUP_DELETE: "删除部门/用户组",
+    ACTION_GROUP_MEMBER_ADD: "添加组成员",
+    ACTION_GROUP_MEMBER_REMOVE: "移除组成员",
 }
 
 # 动作清单对外暴露（`GET /api/audit/actions` 用它渲染前端筛选下拉）
@@ -230,6 +242,108 @@ def record_kb_visibility(
         detail={
             "from": "public" if from_public else "private",
             "to": "public" if to_public else "private",
+        },
+    )
+
+
+def record_group_create(
+    db: Session, *, actor: User, group_id: int, group_name: str, group_code: str
+) -> AuditLog:
+    return audit_log_repository.create(
+        db,
+        actor_id=actor.id,
+        actor_name=actor.username,
+        action=ACTION_GROUP_CREATE,
+        target_type="user_group",
+        target_id=group_id,
+        target_name=group_name,
+        detail={"code": group_code},
+    )
+
+
+def record_group_delete(
+    db: Session, *, actor: User, group_id: int, group_name: str, group_code: str
+) -> AuditLog:
+    return audit_log_repository.create(
+        db,
+        actor_id=actor.id,
+        actor_name=actor.username,
+        action=ACTION_GROUP_DELETE,
+        target_type="user_group",
+        target_id=group_id,
+        target_name=group_name,
+        detail={"code": group_code},
+    )
+
+
+def record_group_member_add(
+    db: Session, *, actor: User, group_id: int, group_name: str, target_user: User
+) -> AuditLog:
+    return audit_log_repository.create(
+        db,
+        actor_id=actor.id,
+        actor_name=actor.username,
+        action=ACTION_GROUP_MEMBER_ADD,
+        target_type="user_group",
+        target_id=group_id,
+        target_name=group_name,
+        detail={"user_id": target_user.id, "username": target_user.username},
+    )
+
+
+def record_group_member_remove(
+    db: Session, *, actor: User, group_id: int, group_name: str,
+    target_user_id: int, target_username: str,
+) -> AuditLog:
+    return audit_log_repository.create(
+        db,
+        actor_id=actor.id,
+        actor_name=actor.username,
+        action=ACTION_GROUP_MEMBER_REMOVE,
+        target_type="user_group",
+        target_id=group_id,
+        target_name=group_name,
+        detail={"user_id": target_user_id, "username": target_username},
+    )
+
+
+def record_group_grant(
+    db: Session, *, actor: User, kb: KnowledgeBase,
+    group_id: int, group_name: str, permission: str, previous: str | None,
+) -> AuditLog:
+    return audit_log_repository.create(
+        db,
+        actor_id=actor.id,
+        actor_name=actor.username,
+        action=ACTION_GROUP_GRANT,
+        target_type="knowledge_base",
+        target_id=kb.id,
+        target_name=kb.name,
+        detail={
+            "group_id": group_id,
+            "group_name": group_name,
+            "permission": permission,
+            "previous": previous,
+        },
+    )
+
+
+def record_group_revoke(
+    db: Session, *, actor: User, kb: KnowledgeBase,
+    group_id: int, group_name: str, previous: str,
+) -> AuditLog:
+    return audit_log_repository.create(
+        db,
+        actor_id=actor.id,
+        actor_name=actor.username,
+        action=ACTION_GROUP_REVOKE,
+        target_type="knowledge_base",
+        target_id=kb.id,
+        target_name=kb.name,
+        detail={
+            "group_id": group_id,
+            "group_name": group_name,
+            "previous": previous,
         },
     )
 

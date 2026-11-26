@@ -26,6 +26,7 @@ from app.db.session import get_db
 from app.models.knowledge_base import KnowledgeBase
 from app.models.user import User
 from app.repositories import document_repository
+from app.schemas.group import GroupOut, KbGroupGrantAdd, KbGroupGrantOut
 from app.schemas.job import IngestionJobOut
 from app.schemas.knowledge import (
     KnowledgeBaseCreate,
@@ -37,7 +38,13 @@ from app.schemas.knowledge import (
     MemberCandidateOut,
 )
 from app.schemas.search import VectorizeResult
-from app.services import ingestion_service, knowledge_service, user_service, vector_service
+from app.services import (
+    group_service,
+    ingestion_service,
+    knowledge_service,
+    user_service,
+    vector_service,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -176,6 +183,60 @@ def revoke_member(
 ):
     knowledge_service.revoke_member(db, current_user, kb_id, target_user_id)
     return success(None, "已移除")
+
+
+@router.get(
+    "/{kb_id}/group-candidates",
+    response_model=ApiResponse[list[GroupOut]],
+    summary="按组授权选组列表（需对该库 admin）",
+)
+def group_candidates(
+    kb_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    knowledge_service.ensure_kb_permission(db, current_user, kb_id, "admin")
+    return success([g.model_dump(mode="json") for g in group_service.list_groups(db)])
+
+
+@router.get(
+    "/{kb_id}/group-grants",
+    response_model=ApiResponse[list[KbGroupGrantOut]],
+    summary="查看知识库按部门/用户组授权列表",
+)
+def list_group_grants(
+    kb_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    items = group_service.list_kb_group_grants(db, current_user, kb_id)
+    return success([g.model_dump(mode="json") for g in items])
+
+
+@router.post(
+    "/{kb_id}/group-grants",
+    response_model=ApiResponse[KbGroupGrantOut],
+    summary="按部门/用户组授权知识库（新增或调整权限档位）",
+)
+def grant_group(
+    kb_id: int,
+    payload: KbGroupGrantAdd,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    item = group_service.grant_kb_group(db, current_user, kb_id, payload)
+    return success(item.model_dump(mode="json"), "按组授权成功")
+
+
+@router.delete("/{kb_id}/group-grants/{group_id}", summary="撤销部门/用户组对知识库的授权")
+def revoke_group(
+    kb_id: int,
+    group_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    group_service.revoke_kb_group(db, current_user, kb_id, group_id)
+    return success(None, "已撤销组授权")
 
 
 @router.post(

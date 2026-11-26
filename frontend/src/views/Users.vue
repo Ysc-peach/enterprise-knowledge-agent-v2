@@ -17,9 +17,10 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRouter } from 'vue-router'
 
-import { userApi } from '../api'
+import { groupApi, userApi } from '../api'
 import { useUserStore } from '../stores/user'
 
+const activeTab = ref('users')
 const me = useUserStore()
 const router = useRouter()
 
@@ -258,15 +259,167 @@ async function doResetPwd() {
   }
 }
 
-onMounted(load)
+// ==================== 部门 / 用户组管理（V2.2）====================
+const groupLoading = ref(false)
+const groups = ref([])
+const groupDialogVisible = ref(false)
+const groupEditing = ref(null)
+const groupSaving = ref(false)
+const groupForm = reactive({ name: '', code: '', parent_id: null, description: '' })
+
+async function loadGroups() {
+  groupLoading.value = true
+  try {
+    const body = await groupApi.list()
+    groups.value = body.data || []
+  } catch {
+    groups.value = []
+  } finally {
+    groupLoading.value = false
+  }
+}
+
+function groupNameById(id) {
+  if (!id) return '—'
+  const found = groups.value.find((g) => g.id === id)
+  return found ? found.name : `#${id}`
+}
+
+function openCreateGroup() {
+  groupEditing.value = null
+  Object.assign(groupForm, { name: '', code: '', parent_id: null, description: '' })
+  groupDialogVisible.value = true
+}
+
+function openEditGroup(row) {
+  groupEditing.value = row
+  Object.assign(groupForm, {
+    name: row.name,
+    code: row.code,
+    parent_id: row.parent_id || null,
+    description: row.description || '',
+  })
+  groupDialogVisible.value = true
+}
+
+async function saveGroup() {
+  if (!groupForm.name.trim() || (!groupEditing.value && !groupForm.code.trim())) {
+    ElMessage.warning('请填写部门/用户组名称与编码')
+    return
+  }
+  groupSaving.value = true
+  try {
+    if (groupEditing.value) {
+      await groupApi.update(groupEditing.value.id, {
+        name: groupForm.name.trim(),
+        parent_id: groupForm.parent_id || null,
+        description: groupForm.description.trim() || null,
+      })
+      ElMessage.success('已更新部门/用户组')
+    } else {
+      await groupApi.create({
+        name: groupForm.name.trim(),
+        code: groupForm.code.trim(),
+        parent_id: groupForm.parent_id || null,
+        description: groupForm.description.trim() || null,
+      })
+      ElMessage.success('已创建部门/用户组')
+    }
+    groupDialogVisible.value = false
+    await loadGroups()
+  } catch {
+    /* 拦截器已提示 */
+  } finally {
+    groupSaving.value = false
+  }
+}
+
+async function deleteGroup(row) {
+  try {
+    await ElMessageBox.confirm(
+      `确定删除部门/用户组「${row.name}」？删除后该组关联的知识库组授权会一并撤销。`,
+      '删除部门/用户组',
+      { type: 'warning', confirmButtonText: '确定删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await groupApi.remove(row.id)
+    ElMessage.success('已删除')
+    await loadGroups()
+  } catch {
+    /* 拦截器已提示 */
+  }
+}
+
+// ---- 组成员管理抽屉 ----
+const gmVisible = ref(false)
+const gmGroup = ref(null)
+const gmLoading = ref(false)
+const gmMembers = ref([])
+const gmSelectedUserId = ref(null)
+
+async function openGroupMembers(row) {
+  gmGroup.value = row
+  gmSelectedUserId.value = null
+  gmVisible.value = true
+  await loadGroupMembers()
+}
+
+async function loadGroupMembers() {
+  if (!gmGroup.value) return
+  gmLoading.value = true
+  try {
+    const body = await groupApi.members(gmGroup.value.id)
+    gmMembers.value = body.data || []
+  } catch {
+    gmMembers.value = []
+  } finally {
+    gmLoading.value = false
+  }
+}
+
+const availableUsersForGroup = computed(() => {
+  const existing = new Set(gmMembers.value.map((m) => m.user_id))
+  return rows.value.filter((u) => !existing.has(u.id))
+})
+
+async function addMemberToGroup() {
+  if (!gmGroup.value || !gmSelectedUserId.value) return
+  try {
+    await groupApi.addMember(gmGroup.value.id, gmSelectedUserId.value)
+    ElMessage.success('已加入部门/用户组')
+    gmSelectedUserId.value = null
+    await Promise.all([loadGroupMembers(), loadGroups()])
+  } catch {
+    /* 拦截器已提示 */
+  }
+}
+
+async function removeMemberFromGroup(member) {
+  if (!gmGroup.value) return
+  try {
+    await groupApi.removeMember(gmGroup.value.id, member.user_id)
+    ElMessage.success('已移出')
+    await Promise.all([loadGroupMembers(), loadGroups()])
+  } catch {
+    /* 拦截器已提示 */
+  }
+}
+
+onMounted(() => {
+  load()
+  loadGroups()
+})
 </script>
 
 <template>
   <div>
-    <el-card>
-      <template #header>
-        <div class="card-head">
-          <span>用户管理</span>
+    <el-tabs v-model="activeTab" type="border-card">
+      <el-tab-pane label="用户管理" name="users">
+        <div class="card-head" style="margin-bottom: 12px">
+          <span>用户列表</span>
           <div class="head-actions">
             <el-input
               v-model="keyword"
@@ -280,7 +433,6 @@ onMounted(load)
             <el-button type="primary" @click="openCreate">新建用户</el-button>
           </div>
         </div>
-      </template>
 
       <el-alert type="info" :closable="false" class="tip">
         角色的含义：<b>管理员</b>能建库、管成员、改可见性、看系统状态与审计；
@@ -349,7 +501,108 @@ onMounted(load)
           </template>
         </el-table-column>
       </el-table>
-    </el-card>
+      </el-tab-pane>
+
+      <el-tab-pane label="部门 / 用户组" name="groups">
+        <div class="card-head" style="margin-bottom: 12px">
+          <span>组织部门与用户组（配合知识库按组批量授权）</span>
+          <div class="head-actions">
+            <el-button :loading="groupLoading" @click="loadGroups">刷新</el-button>
+            <el-button type="primary" @click="openCreateGroup">新建部门/用户组</el-button>
+          </div>
+        </div>
+
+        <el-alert type="info" :closable="false" class="tip">
+          把员工加入部门/用户组后，可在「知识库 → 成员 → 按部门/用户组授权」中整组批量授予只读/可写/管理权限；
+          同一员工拥有多个授权来源时自动取最高权限档位，移出组后下一次请求立刻收回权限。
+        </el-alert>
+
+        <el-table v-loading="groupLoading" :data="groups" stripe>
+          <el-table-column prop="id" label="ID" width="70" />
+          <el-table-column prop="name" label="名称" min-width="140" />
+          <el-table-column prop="code" label="编码" width="140">
+            <template #default="{ row }"><code>{{ row.code }}</code></template>
+          </el-table-column>
+          <el-table-column label="上级部门" width="130">
+            <template #default="{ row }">{{ groupNameById(row.parent_id) }}</template>
+          </el-table-column>
+          <el-table-column prop="member_count" label="成员数" width="84" align="center" />
+          <el-table-column prop="description" label="说明" min-width="180" show-overflow-tooltip />
+          <el-table-column label="操作" width="190" fixed="right">
+            <template #default="{ row }">
+              <el-button link type="primary" @click="openGroupMembers(row)">成员管理</el-button>
+              <el-button link type="primary" @click="openEditGroup(row)">编辑</el-button>
+              <el-button link type="danger" @click="deleteGroup(row)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </el-tab-pane>
+    </el-tabs>
+
+    <!-- 新建/编辑部门/用户组 -->
+    <el-dialog v-model="groupDialogVisible" :title="groupEditing ? '编辑部门/用户组' : '新建部门/用户组'" width="460px">
+      <el-form label-width="85px">
+        <el-form-item label="名称" required>
+          <el-input v-model="groupForm.name" placeholder="例如：财务部 / 研发中心" maxlength="64" />
+        </el-form-item>
+        <el-form-item label="唯一编码" required>
+          <el-input
+            v-model="groupForm.code"
+            :disabled="!!groupEditing"
+            placeholder="字母/数字/下划线/短横线，如 finance"
+            maxlength="64"
+          />
+        </el-form-item>
+        <el-form-item label="上级部门">
+          <el-select v-model="groupForm.parent_id" clearable placeholder="可选" style="width: 100%">
+            <el-option
+              v-for="g in groups.filter((x) => !groupEditing || x.id !== groupEditing.id)"
+              :key="g.id"
+              :label="`${g.name} (${g.code})`"
+              :value="g.id"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="说明">
+          <el-input v-model="groupForm.description" type="textarea" :rows="2" maxlength="255" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="groupDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="groupSaving" @click="saveGroup">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 部门/用户组成员抽屉 -->
+    <el-drawer v-model="gmVisible" :title="`组成员管理 · ${gmGroup?.name || ''}`" size="480px">
+      <div class="grant-row" style="display: flex; gap: 8px; margin-bottom: 14px">
+        <el-select
+          v-model="gmSelectedUserId"
+          placeholder="选择要加入的用户"
+          filterable
+          clearable
+          style="flex: 1"
+        >
+          <el-option
+            v-for="u in availableUsersForGroup"
+            :key="u.id"
+            :label="`${u.username} (${u.email})`"
+            :value="u.id"
+          />
+        </el-select>
+        <el-button type="primary" :disabled="!gmSelectedUserId" @click="addMemberToGroup">加入</el-button>
+      </div>
+
+      <el-table v-loading="gmLoading" :data="gmMembers" size="small" stripe>
+        <el-table-column prop="username" label="用户名" min-width="110" />
+        <el-table-column prop="email" label="邮箱" min-width="150" show-overflow-tooltip />
+        <el-table-column label="操作" width="70">
+          <template #default="{ row }">
+            <el-button link type="danger" @click="removeMemberFromGroup(row)">移出</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-drawer>
 
     <el-dialog v-model="createVisible" title="开通账号" width="460px">
       <el-form ref="createFormRef" :model="createForm" :rules="createRules" label-width="80px">

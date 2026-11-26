@@ -20,6 +20,7 @@ const VIEW_LOADERS = {
   documents: () => import('../views/Documents.vue'),
   chat: () => import('../views/Chat.vue'),
   users: () => import('../views/Users.vue'),
+  operations: () => import('../views/Operations.vue'),
   system: () => import('../views/System.vue'),
   'search-debug': () => import('../views/SearchDebug.vue'),
 }

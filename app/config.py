@@ -353,6 +353,16 @@ class Settings(BaseSettings):
     OCR_TIMEOUT: float = 60.0
     OCR_MAX_PAGES: int = 50
 
+    # ==================== V2.2 运营成本估算与 Prometheus 可观测性 ====================
+    # 用于 qa_telemetry 估算每次调用的 USD 费用（默认按 DeepSeek-V3 量级：每百万 Token 单价）
+    LLM_INPUT_COST_PER_1M_USD: float = 0.28
+    LLM_OUTPUT_COST_PER_1M_USD: float = 0.42
+    # 是否启用 /api/metrics Prometheus 抓取端点
+    METRICS_ENABLED: bool = True
+    # False（默认）：仅系统管理员 JWT 或携带正确 X-Metrics-Token 可访问；True：允许内网匿名抓取
+    METRICS_PUBLIC: bool = False
+    METRICS_TOKEN: str = ""
+
     @model_validator(mode="after")
     def _check_document_settings(self) -> "Settings":
         """切分与上传参数在启动时就校验，不留到处理文档时才炸。

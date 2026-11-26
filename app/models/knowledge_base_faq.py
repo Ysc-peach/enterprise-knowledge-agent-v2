@@ -21,7 +21,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -48,6 +48,13 @@ class KnowledgeBaseFaq(Base):
     question: Mapped[str] = mapped_column(
         String(QUESTION_MAX_LENGTH), nullable=False, comment="问题"
     )
+    normalized_question: Mapped[str | None] = mapped_column(
+        String(QUESTION_MAX_LENGTH), nullable=True,
+        comment="归一化问题（全半角/标点/空白/大小写归一化，加速确定性匹配）",
+    )
+    aliases: Mapped[list[str] | None] = mapped_column(
+        JSON, nullable=True, comment="同义问法列表（每条均参与确定性归一化匹配）"
+    )
     answer: Mapped[str] = mapped_column(
         Text, nullable=False, comment="标准答案（不进向量库、不参与检索）"
     )
@@ -64,6 +71,10 @@ class KnowledgeBaseFaq(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        Index("ix_faq_kb_norm_q", "knowledge_base_id", "normalized_question"),
     )
 
     def __repr__(self) -> str:

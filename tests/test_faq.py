@@ -274,16 +274,22 @@ def test_turn_is_persisted_with_faq_meta(client, make_user, rag_env, session_fac
 
 
 def test_exact_match_only(client, make_user, rag_env):
-    """**精确匹配，不做模糊匹配** —— 宁可漏，不可错。
+    """**确定性归一化匹配，不做语义模糊匹配** —— 宁可漏，不可错。
 
-    用户问"年假能不能延到下一年"，被模糊命中到"年假几天"的标准答案，
-    拿到的是"看着权威、其实答非所问"的东西，比走一趟 RAG 差得多。
+    V2.2 允许末尾标点/全半角/大小写归一化（"年假几天？" 可命中 "年假几天"），
+    但词序、增字、不同意图（"请问年假几天"/"年假 几天"/"年假能不能延到下一年"）绝不误命中。
     """
     admin = make_user("admin")
     kb_id = _make_kb(client, admin["headers"])
     _add_faq(client, admin["headers"], kb_id, question="年假几天", answer="满一年 5 天")
 
-    for q in ("年假几天？", "请问年假几天", "年假 几天"):
+    # 仅末尾标点差异：归一化命中 FAQ
+    punct_hit = client.post(
+        "/api/chat", json={"query": "年假几天？"}, headers=admin["headers"]
+    ).json()["data"]
+    assert punct_hit.get("answer_mode") == "faq"
+
+    for q in ("请问年假几天", "年假 几天", "年假能不能延到下一年"):
         data = client.post(
             "/api/chat", json={"query": q}, headers=admin["headers"]
         ).json()["data"]

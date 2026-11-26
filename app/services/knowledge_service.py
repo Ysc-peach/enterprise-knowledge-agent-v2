@@ -30,6 +30,7 @@ from app.models.knowledge_base_member import PERMISSION_LEVEL, KnowledgeBaseMemb
 from app.models.user import User
 from app.repositories import (
     document_repository,
+    group_repository,
     knowledge_member_repository,
     knowledge_repository,
     user_repository,
@@ -64,7 +65,7 @@ _NOT_NULL_UPDATE_FIELDS = frozenset({"name", "is_public"})
 
 
 def _member_perm_map(db: Session, user_id: int) -> dict[int, str]:
-    """当前用户的成员授权记录：knowledge_base_id -> permission。
+    """当前用户的成员授权记录（个人授权 + 所属部门/用户组授权合并取最高档位）：kb_id -> permission。
 
     库里存了非法档位（人工改库、脚本批量导入）的那条按"没有授权记录"处理：
     判权限不该因为一行脏数据就 KeyError 变成 500。
@@ -79,6 +80,13 @@ def _member_perm_map(db: Session, user_id: int) -> dict[int, str]:
                 "成员表存在非法权限值，已忽略 kb_id=%s user_id=%s permission=%r",
                 kb_id, user_id, permission,
             )
+
+    # 合并所属部门/用户组的知识库授权：同一知识库取最高权限档位（admin > write > read）
+    group_perms = group_repository.map_kb_permissions_by_user_groups(db, user_id)
+    for kb_id, gperm in group_perms.items():
+        cur = valid.get(kb_id)
+        if cur is None or PERMISSION_LEVEL[gperm] > PERMISSION_LEVEL[cur]:
+            valid[kb_id] = gperm
     return valid
 
 

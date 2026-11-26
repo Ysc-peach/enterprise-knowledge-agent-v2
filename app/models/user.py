@@ -23,7 +23,9 @@ class User(Base):
         String(64), unique=True, index=True, nullable=False, comment="登录名"
     )
     email: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
-    password_hash: Mapped[str] = mapped_column(String(128), nullable=False, comment="bcrypt 哈希")
+    password_hash: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, comment="bcrypt 哈希（外部 SSO 账号可为 NULL）"
+    )
     role_id: Mapped[int] = mapped_column(
         ForeignKey("roles.id"), index=True, nullable=False, comment="角色外键"
     )

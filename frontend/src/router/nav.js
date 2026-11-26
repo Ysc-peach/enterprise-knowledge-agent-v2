@@ -1,6 +1,7 @@
 import {
   ChatDotRound,
   Collection,
+  DataAnalysis,
   Document,
   Monitor,
   Odometer,
@@ -28,8 +29,9 @@ export const NAV_ITEMS = [
   { path: '/knowledge', title: '知识库', icon: Collection },
   { path: '/documents', title: '文档管理', icon: Document },
   { path: '/chat', title: '智能问答', icon: ChatDotRound },
-  // admin: true 的两项由菜单层按角色隐藏（体验层），路由层与后端仍然强校验
-  { path: '/users', title: '用户管理', icon: User, admin: true },
+  // admin: true 的页面由菜单层按角色隐藏（体验层），路由层与后端仍然强校验
+  { path: '/users', title: '用户与组织', icon: User, admin: true },
+  { path: '/operations', title: '质量运营', icon: DataAnalysis, admin: true },
   { path: '/system', title: '系统状态', icon: Monitor, admin: true },
   // 检索调试：只检索不调模型，看双路召回/融合/重排的原始结果
   // （原 devtools 单文件页的高频用途；devtools 仍保留作万能请求调试台）

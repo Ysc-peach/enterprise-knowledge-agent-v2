@@ -25,11 +25,15 @@ const formRules = {
 }
 
 const memberVisible = ref(false)
+const memberTab = ref('users')
 const memberKb = ref(null)
 const members = ref([])
 const grantForm = reactive({ user_id: null, permission: 'read' })
 const candidates = ref([])
 const candidateLoading = ref(false)
+const groupGrants = ref([])
+const groupCandidates = ref([])
+const groupGrantForm = reactive({ group_id: null, permission: 'read' })
 
 // 库级权限：admin 可以改库和管成员，write 可以传文档，read 只能看
 function canManage(kb) {
@@ -45,7 +49,7 @@ const faqVisible = ref(false)
 const faqKb = ref(null)
 const faqs = ref([])
 const faqLoading = ref(false)
-const faqDraft = reactive({ question: '', answer: '', sort_order: 0 })
+const faqDraft = reactive({ question: '', answer: '', aliasesText: '', sort_order: 0 })
 const faqEditingId = ref(null)
 const FAQ_MAX = 10
 
@@ -60,6 +64,7 @@ function resetFaqDraft() {
   faqEditingId.value = null
   faqDraft.question = ''
   faqDraft.answer = ''
+  faqDraft.aliasesText = ''
   faqDraft.sort_order = faqs.value.length
 }
 
@@ -67,6 +72,7 @@ function startEditFaq(row) {
   faqEditingId.value = row.id
   faqDraft.question = row.question
   faqDraft.answer = row.answer
+  faqDraft.aliasesText = (row.aliases || []).join('\n')
   faqDraft.sort_order = row.sort_order ?? 0
 }
 
@@ -87,11 +93,16 @@ async function submitFaq() {
   const q = faqDraft.question.trim()
   const a = faqDraft.answer.trim()
   if (!q || !a) return
+  const aliases = (faqDraft.aliasesText || '')
+    .split(/[\n,，;；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
   try {
     if (faqEditingId.value != null) {
       await faqApi.update(faqEditingId.value, {
         question: q,
         answer: a,
+        aliases,
         sort_order: Number(faqDraft.sort_order) || 0,
       })
       ElMessage.success('已更新')
@@ -100,6 +111,7 @@ async function submitFaq() {
         knowledge_base_id: faqKb.value.id,
         question: q,
         answer: a,
+        aliases: aliases.length ? aliases : null,
         sort_order: Number(faqDraft.sort_order) || faqs.value.length,
       })
       ElMessage.success('已添加')
@@ -254,11 +266,64 @@ async function removeKb(kb) {
 
 async function openMembers(kb) {
   memberKb.value = kb
+  memberTab.value = 'users'
   memberVisible.value = true
   grantForm.user_id = null
   grantForm.permission = 'read'
+  groupGrantForm.group_id = null
+  groupGrantForm.permission = 'read'
   candidates.value = []
-  await loadMembers()
+  await Promise.all([loadMembers(), loadGroupGrants()])
+}
+
+async function loadGroupGrants() {
+  if (!memberKb.value) return
+  try {
+    const [gRes, cRes] = await Promise.all([
+      knowledgeApi.groupGrants(memberKb.value.id),
+      knowledgeApi.groupCandidates(memberKb.value.id),
+    ])
+    groupGrants.value = gRes.data || []
+    groupCandidates.value = cRes.data || []
+  } catch {
+    groupGrants.value = []
+    groupCandidates.value = []
+  }
+}
+
+async function grantGroup() {
+  if (!groupGrantForm.group_id) {
+    ElMessage.warning('请先选择部门/用户组')
+    return
+  }
+  try {
+    await knowledgeApi.grantGroup(memberKb.value.id, {
+      group_id: groupGrantForm.group_id,
+      permission: groupGrantForm.permission,
+    })
+    ElMessage.success('按组授权成功')
+    groupGrantForm.group_id = null
+    await loadGroupGrants()
+  } catch {
+    /* 拦截器已提示 */
+  }
+}
+
+async function revokeGroup(row) {
+  try {
+    await ElMessageBox.confirm(`撤销部门/用户组「${row.group_name}」对该知识库的权限？`, '提示', {
+      type: 'warning',
+    })
+  } catch {
+    return
+  }
+  try {
+    await knowledgeApi.revokeGroup(memberKb.value.id, row.group_id)
+    ElMessage.success('已撤销组授权')
+    await loadGroupGrants()
+  } catch {
+    /* 拦截器已提示 */
+  }
 }
 
 async function loadMembers() {
@@ -500,8 +565,15 @@ onMounted(load)
 
       <el-table v-loading="faqLoading" :data="faqs" size="small" max-height="320">
         <el-table-column prop="sort_order" label="排序" width="60" />
-        <el-table-column prop="question" label="问题" min-width="150" show-overflow-tooltip />
-        <el-table-column prop="answer" label="标准答案" min-width="220" show-overflow-tooltip />
+        <el-table-column prop="question" label="问题" min-width="160" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span>{{ row.question }}</span>
+            <el-tag v-if="row.aliases?.length" size="small" type="info" style="margin-left: 6px">
+              +{{ row.aliases.length }} 同义问法
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="answer" label="标准答案" min-width="210" show-overflow-tooltip />
         <el-table-column label="操作" width="110" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="startEditFaq(row)">编辑</el-button>
@@ -531,6 +603,12 @@ onMounted(load)
             title="排序值（越小越靠前）"
           />
         </div>
+        <el-input
+          v-model="faqDraft.aliasesText"
+          type="textarea"
+          :rows="2"
+          placeholder="可选同义问法（逗号或换行分隔，均参与归一化精准匹配，如：年假天数、带薪年假怎么算）"
+        />
         <el-input
           v-model="faqDraft.answer"
           type="textarea"
@@ -595,51 +673,103 @@ onMounted(load)
       </template>
     </el-dialog>
 
-    <!-- 成员管理 -->
-    <el-drawer v-model="memberVisible" :title="`成员管理 · ${memberKb?.name || ''}`" size="520px">
+    <!-- 成员与部门/用户组授权 -->
+    <el-drawer v-model="memberVisible" :title="`权限管理 · ${memberKb?.name || ''}`" size="560px">
       <div v-if="memberKb" class="owner-line">
         创建者：<b>{{ memberKb.owner?.username || memberKb.owner_id }}</b>（默认拥有全部权限）
       </div>
 
-      <el-table :data="members" size="small" stripe>
-        <el-table-column prop="username" label="用户" min-width="120" />
-        <el-table-column label="权限" width="90">
-          <template #default="{ row }">
-            <el-tag size="small" :type="permissionTagType[row.permission] || 'info'">
-              {{ permissionText[row.permission] || row.permission }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="操作" width="80">
-          <template #default="{ row }">
-            <el-button link type="danger" @click="revoke(row)">移除</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
+      <el-tabs v-model="memberTab">
+        <el-tab-pane label="按个人授权" name="users">
+          <el-table :data="members" size="small" stripe>
+            <el-table-column prop="username" label="用户" min-width="120" />
+            <el-table-column label="权限" width="90">
+              <template #default="{ row }">
+                <el-tag size="small" :type="permissionTagType[row.permission] || 'info'">
+                  {{ permissionText[row.permission] || row.permission }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="操作" width="80">
+              <template #default="{ row }">
+                <el-button link type="danger" @click="revoke(row)">移除</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
 
-      <el-divider>添加成员</el-divider>
+          <el-divider>添加个人成员</el-divider>
 
-      <!-- 选人走库级窄端点：输入用户名关键字才查，既不给全站用户清单，也不依赖系统管理员权限。 -->
-      <div class="grant-row">
-        <el-select
-          v-model="grantForm.user_id"
-          placeholder="输入用户名搜索"
-          filterable
-          remote
-          clearable
-          :remote-method="loadCandidates"
-          :loading="candidateLoading"
-          style="flex: 1"
-        >
-          <el-option v-for="u in candidates" :key="u.id" :label="`${u.username}（id=${u.id}）`" :value="u.id" />
-        </el-select>
-        <el-select v-model="grantForm.permission" style="width: 110px">
-          <el-option label="只读" value="read" />
-          <el-option label="可写" value="write" />
-          <el-option label="管理" value="admin" />
-        </el-select>
-        <el-button type="primary" @click="grant">授权</el-button>
-      </div>
+          <div class="grant-row">
+            <el-select
+              v-model="grantForm.user_id"
+              placeholder="输入用户名搜索"
+              filterable
+              remote
+              clearable
+              :remote-method="loadCandidates"
+              :loading="candidateLoading"
+              style="flex: 1"
+            >
+              <el-option v-for="u in candidates" :key="u.id" :label="`${u.username}（id=${u.id}）`" :value="u.id" />
+            </el-select>
+            <el-select v-model="grantForm.permission" style="width: 110px">
+              <el-option label="只读" value="read" />
+              <el-option label="可写" value="write" />
+              <el-option label="管理" value="admin" />
+            </el-select>
+            <el-button type="primary" @click="grant">授权</el-button>
+          </div>
+        </el-tab-pane>
+
+        <el-tab-pane :label="`按部门/用户组授权 (${groupGrants.length})`" name="groups">
+          <el-table :data="groupGrants" size="small" stripe>
+            <el-table-column prop="group_name" label="部门/用户组" min-width="130" />
+            <el-table-column prop="group_code" label="编码" width="110">
+              <template #default="{ row }"><code>{{ row.group_code }}</code></template>
+            </el-table-column>
+            <el-table-column label="权限" width="85">
+              <template #default="{ row }">
+                <el-tag size="small" :type="permissionTagType[row.permission] || 'info'">
+                  {{ permissionText[row.permission] || row.permission }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="操作" width="75">
+              <template #default="{ row }">
+                <el-button link type="danger" @click="revokeGroup(row)">撤销</el-button>
+              </template>
+            </el-table-column>
+            <template #empty>
+              <span class="hint">尚未给任何部门/用户组授权</span>
+            </template>
+          </el-table>
+
+          <el-divider>按部门/用户组批量授权</el-divider>
+
+          <div class="grant-row">
+            <el-select
+              v-model="groupGrantForm.group_id"
+              placeholder="选择部门/用户组"
+              filterable
+              clearable
+              style="flex: 1"
+            >
+              <el-option
+                v-for="g in groupCandidates"
+                :key="g.id"
+                :label="`${g.name} (${g.code} · ${g.member_count}人)`"
+                :value="g.id"
+              />
+            </el-select>
+            <el-select v-model="groupGrantForm.permission" style="width: 110px">
+              <el-option label="只读" value="read" />
+              <el-option label="可写" value="write" />
+              <el-option label="管理" value="admin" />
+            </el-select>
+            <el-button type="primary" @click="grantGroup">授权</el-button>
+          </div>
+        </el-tab-pane>
+      </el-tabs>
     </el-drawer>
   </div>
 </template>

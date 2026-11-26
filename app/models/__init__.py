@@ -7,6 +7,12 @@
 
 from app.models.agent_log import AgentLog
 from app.models.audit_log import (
+    ACTION_GROUP_CREATE,
+    ACTION_GROUP_DELETE,
+    ACTION_GROUP_GRANT,
+    ACTION_GROUP_MEMBER_ADD,
+    ACTION_GROUP_MEMBER_REMOVE,
+    ACTION_GROUP_REVOKE,
     ACTION_KB_CREATE,
     ACTION_KB_DELETE,
     ACTION_MEMBER_GRANT,
@@ -55,13 +61,22 @@ from app.models.message import ALL_ROLES, ROLE_ASSISTANT, ROLE_USER, Message
 from app.models.message_feedback import (
     ALL_RATINGS,
     ALL_REASONS,
+    ALL_STATUSES as ALL_FEEDBACK_STATUSES,
     COMMENT_MAX_LENGTH as FEEDBACK_COMMENT_MAX_LENGTH,
     RATING_DOWN,
     RATING_UP,
+    STATUS_EXPORTED_EVAL as FEEDBACK_STATUS_EXPORTED_EVAL,
+    STATUS_IGNORED as FEEDBACK_STATUS_IGNORED,
+    STATUS_OPEN as FEEDBACK_STATUS_OPEN,
+    STATUS_RESOLVED_DOC as FEEDBACK_STATUS_RESOLVED_DOC,
+    STATUS_RESOLVED_FAQ as FEEDBACK_STATUS_RESOLVED_FAQ,
     MessageFeedback,
 )
+from app.models.qa_telemetry import QaTelemetry
 from app.models.role import Role
 from app.models.user import User
+from app.models.user_group import KnowledgeBaseGroupGrant, UserGroup, UserGroupMember
+from app.models.user_identity import UserIdentity
 from app.models.user_memory import CONTENT_MAX_LENGTH as MEMORY_MAX_LENGTH, UserMemory
 
 __all__ = [

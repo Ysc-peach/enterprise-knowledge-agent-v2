@@ -36,7 +36,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -61,6 +61,21 @@ ALL_REASONS = (
 )
 
 COMMENT_MAX_LENGTH = 500
+RESOLUTION_NOTE_MAX_LENGTH = 500
+
+# Bad Case 运营处置状态（M5 扩展）
+STATUS_OPEN = "open"
+STATUS_RESOLVED_FAQ = "resolved_faq"
+STATUS_RESOLVED_DOC = "resolved_doc"
+STATUS_EXPORTED_EVAL = "exported_eval"
+STATUS_IGNORED = "ignored"
+ALL_STATUSES = (
+    STATUS_OPEN,
+    STATUS_RESOLVED_FAQ,
+    STATUS_RESOLVED_DOC,
+    STATUS_EXPORTED_EVAL,
+    STATUS_IGNORED,
+)
 
 
 class MessageFeedback(Base):
@@ -87,6 +102,22 @@ class MessageFeedback(Base):
     comment: Mapped[str | None] = mapped_column(
         Text, nullable=True, comment="补充备注，最多 500 字"
     )
+    status: Mapped[str] = mapped_column(
+        String(24), default=STATUS_OPEN, server_default=STATUS_OPEN, nullable=False,
+        comment="运营处置状态：open / resolved_faq / resolved_doc / exported_eval / ignored",
+    )
+    handled_by: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, comment="处理人 user_id（无外键，同审计表口径）"
+    )
+    handled_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, comment="最近一次处置时间"
+    )
+    resolution_note: Mapped[str | None] = mapped_column(
+        String(RESOLUTION_NOTE_MAX_LENGTH), nullable=True, comment="运营处理备注"
+    )
+    linked_faq_id: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, comment="一键转 FAQ 后关联的 FAQ ID"
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
@@ -98,6 +129,7 @@ class MessageFeedback(Base):
 
     __table_args__ = (
         UniqueConstraint("message_id", "user_id", name="uq_feedback_message_user"),
+        Index("ix_feedback_rating_status", "rating", "status", "created_at"),
     )
 
     def __repr__(self) -> str:

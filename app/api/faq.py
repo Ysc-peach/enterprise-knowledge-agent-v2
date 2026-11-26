@@ -59,6 +59,7 @@ def create_faq(
         question=payload.question,
         answer=payload.answer,
         sort_order=payload.sort_order,
+        aliases=payload.aliases,
     )
     return success(FaqOut.model_validate(row), "已添加")
 
@@ -77,6 +78,7 @@ def update_faq(
         question=payload.question,
         answer=payload.answer,
         sort_order=payload.sort_order,
+        aliases=payload.aliases,
     )
     return success(FaqOut.model_validate(row), "已更新")
 

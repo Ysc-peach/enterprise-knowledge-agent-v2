@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from app.api import (
+    admin_ops,
     agent,
     audit,
     auth,
@@ -16,10 +17,12 @@ from app.api import (
     documents,
     faq,
     feedback,
+    groups,
     health,
     jobs,
     knowledge,
     memories,
+    metrics,
     search,
     stats,
     users,
@@ -28,6 +31,7 @@ from app.api import (
 from app.config import BASE_DIR, check_unknown_env_keys, settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import setup_logging
+from app.core.observability import RequestIdMiddleware
 
 # 开发期自用的接口调试台（纯静态单文件，不属于业务代码）
 DEVTOOLS_DIR = Path(BASE_DIR) / "devtools"
@@ -116,14 +120,18 @@ def create_app() -> FastAPI:
         allow_credentials=not use_wildcard,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Request-ID"],
     )
+    app.add_middleware(RequestIdMiddleware)
     logger.info("CORS 允许来源: %s", allowed_origins)
 
     register_exception_handlers(app)
 
     app.include_router(health.router, prefix=settings.API_PREFIX)
+    app.include_router(metrics.router, prefix=settings.API_PREFIX)
     app.include_router(auth.router, prefix=settings.API_PREFIX)
     app.include_router(users.router, prefix=settings.API_PREFIX)
+    app.include_router(groups.router, prefix=settings.API_PREFIX)
     app.include_router(knowledge.router, prefix=settings.API_PREFIX)
     app.include_router(documents.router, prefix=settings.API_PREFIX)
     app.include_router(search.router, prefix=settings.API_PREFIX)
@@ -138,6 +146,7 @@ def create_app() -> FastAPI:
     app.include_router(stats.router, prefix=settings.API_PREFIX)
     app.include_router(audit.router, prefix=settings.API_PREFIX)
     app.include_router(jobs.router, prefix=settings.API_PREFIX)
+    app.include_router(admin_ops.router, prefix=settings.API_PREFIX)
 
     # 调试台只在 dev 环境挂载：生产环境（APP_ENV=prod）压根不存在这个路径，
     # 外部访问不到。安全靠"默认不挂载"，而不是靠人记得删文件。

@@ -41,8 +41,11 @@ def redact(text: str) -> str:
     return text
 
 
+from app.core.observability import get_request_id
+
+
 class RedactingFormatter(logging.Formatter):
-    """在最终输出上脱敏（含 traceback）。
+    """在最终输出上脱敏（含 traceback）并注入全链路 request_id。
 
     为什么放在 Formatter 而不是 Filter：
     logger.exception() 的堆栈是 Formatter.formatException() 事后拼出来的，
@@ -51,6 +54,8 @@ class RedactingFormatter(logging.Formatter):
     """
 
     def format(self, record: logging.LogRecord) -> str:
+        if not hasattr(record, "request_id"):
+            record.request_id = get_request_id()
         return redact(super().format(record))
 
 
@@ -89,7 +94,7 @@ def _tune_console_encoding() -> None:
 def setup_logging(debug: bool = True) -> None:
     """统一日志格式：控制台 + 轮转文件。"""
     level = logging.DEBUG if debug else logging.INFO
-    fmt = "%(asctime)s | %(levelname)-7s | %(name)s | %(message)s"
+    fmt = "%(asctime)s | %(levelname)-7s | req=%(request_id)s | %(name)s | %(message)s"
     formatter = RedactingFormatter(fmt)
 
     _tune_console_encoding()

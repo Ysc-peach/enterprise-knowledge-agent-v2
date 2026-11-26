@@ -587,7 +587,7 @@ def test_v2_migrations_upgrade_and_downgrade_cleanly(tmp_path, monkeypatch):
     )
 
     command.stamp(cfg, "e8a1c4f7b902")
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "f2b3c4d5e6f7")
 
     eng2 = create_engine(url)
     with eng2.connect() as conn:

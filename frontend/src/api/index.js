@@ -66,6 +66,11 @@ export const knowledgeApi = {
     http.get(`/knowledge/${id}/member-candidates`, { params: { keyword } }),
   grant: (id, payload) => http.post(`/knowledge/${id}/members`, payload),
   revoke: (id, userId) => http.delete(`/knowledge/${id}/members/${userId}`),
+  // 按部门/用户组批量授权（V2.2）
+  groupCandidates: (id) => http.get(`/knowledge/${id}/group-candidates`),
+  groupGrants: (id) => http.get(`/knowledge/${id}/group-grants`),
+  grantGroup: (id, payload) => http.post(`/knowledge/${id}/group-grants`, payload),
+  revokeGroup: (id, groupId) => http.delete(`/knowledge/${id}/group-grants/${groupId}`),
   // 批量向量化整库（同步）与异步可追踪任务版
   vectorize: (id) => http.post(`/knowledge/${id}/vectorize`),
   vectorizeAsync: (id) => http.post(`/knowledge/${id}/vectorize-async`),
@@ -128,6 +133,26 @@ export const jobApi = {
   list: (params = {}) => http.get('/jobs', { params }),
   detail: (id) => http.get(`/jobs/${id}`),
   retry: (id) => http.post(`/jobs/${id}/retry`),
+}
+
+// 部门 / 用户组管理（仅系统管理员，V2.2）
+export const groupApi = {
+  list: () => http.get('/groups'),
+  create: (payload) => http.post('/groups', payload),
+  update: (id, payload) => http.put(`/groups/${id}`, payload),
+  remove: (id) => http.delete(`/groups/${id}`),
+  members: (id) => http.get(`/groups/${id}/members`),
+  addMember: (id, userId) => http.post(`/groups/${id}/members`, { user_id: userId }),
+  removeMember: (id, userId) => http.delete(`/groups/${id}/members/${userId}`),
+}
+
+// 质量运营（Bad Case 飞轮）与全公司运营看板（仅系统管理员，V2.2）
+export const adminOpsApi = {
+  feedbacks: (params = {}) => http.get('/admin/feedbacks', { params }),
+  updateFeedback: (id, payload) => http.patch(`/admin/feedbacks/${id}`, payload),
+  feedbackToFaq: (id, payload) => http.post(`/admin/feedbacks/${id}/to-faq`, payload),
+  exportEval: (params = {}) => http.get('/admin/feedbacks/export-eval', { params }),
+  analyticsOverview: (days = 7) => http.get('/admin/analytics/overview', { params: { days } }),
 }
 
 export const chatApi = {

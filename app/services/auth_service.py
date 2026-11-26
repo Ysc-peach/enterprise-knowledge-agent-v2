@@ -8,6 +8,7 @@ import logging
 
 from sqlalchemy.orm import Session
 
+from app.auth.providers import AuthContext, default_auth_provider
 from app.config import settings
 from app.core.exceptions import AppException
 from app.core.rate_limit_redis import limiter
@@ -82,13 +83,15 @@ def _issue_token(user: User) -> TokenResponse:
 
 
 def login(db: Session, payload: LoginRequest) -> TokenResponse:
-    """登录成功返回 JWT；带账号级连续失败锁定防爆破。"""
+    """登录成功返回 JWT；委托 AuthProvider 认证，带账号级连续失败锁定防爆破。"""
     limiter.check_login_lockout(payload.username)
 
-    user = user_repository.get_by_username(db, payload.username)
+    user = default_auth_provider.authenticate(
+        db, AuthContext(username=payload.username, password=payload.password, provider="local")
+    )
 
     # 故意不区分"用户不存在"和"密码错误"：否则可以被用来枚举系统里有哪些账号
-    if user is None or not verify_password(payload.password, user.password_hash):
+    if user is None:
         limiter.record_login_failure(payload.username)
         logger.warning("登录失败 username=%s", payload.username)
         raise AppException(ErrorCode.UNAUTHORIZED, "用户名或密码错误")
@@ -105,6 +108,8 @@ def change_password(
     db: Session, user: User, old_password: str, new_password: str
 ) -> TokenResponse:
     """当前登录用户自助修改密码：校验旧密码 → 更新哈希（旧 token 立即失效）→ 签发新 token。"""
+    if not user.password_hash:
+        raise AppException(ErrorCode.PARAM_ERROR, "外部 SSO 账号不支持修改本地密码")
     if not verify_password(old_password, user.password_hash):
         raise AppException(ErrorCode.PARAM_ERROR, "当前密码不正确")
     if old_password == new_password:

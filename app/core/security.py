@@ -26,8 +26,10 @@ def hash_password(plain_password: str) -> str:
     return bcrypt.hashpw(raw, bcrypt.gensalt()).decode("utf-8")
 
 
-def verify_password(plain_password: str, password_hash: str) -> bool:
-    """校验明文密码与哈希是否匹配。任何异常一律视为不匹配。"""
+def verify_password(plain_password: str, password_hash: str | None) -> bool:
+    """校验明文密码与哈希是否匹配。无密码哈希（SSO 账号）或异常一律视为不匹配。"""
+    if not password_hash:
+        return False
     try:
         raw = plain_password.encode("utf-8")[:BCRYPT_MAX_BYTES]
         return bcrypt.checkpw(raw, password_hash.encode("utf-8"))
@@ -35,7 +37,7 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
         return False
 
 
-def password_fingerprint(password_hash: str) -> str:
+def password_fingerprint(password_hash: str | None) -> str:
     """密码哈希的短指纹，用来让"改密码"能立刻作废已签发的 token。
 
     为什么需要它：JWT 是无状态的，服务端**不吊销**已发出的 token。于是有个洞 ——
@@ -54,7 +56,8 @@ def password_fingerprint(password_hash: str) -> str:
     ⚠️ 副作用（是特性不是 bug）：**任何**改变 `password_hash` 的路径都会自动让旧 token 失效，
     包括将来可能加的"用户自助改密"，不必记得在每处手动清理。
     """
-    return hashlib.sha256(password_hash.encode("utf-8")).hexdigest()[:16]
+    raw = password_hash or "sso-no-local-password"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def create_access_token(user_id: int, extra: dict | None = None) -> str:

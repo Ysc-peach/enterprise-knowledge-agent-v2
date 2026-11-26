@@ -46,10 +46,15 @@ def create(
     answer: str,
     sort_order: int,
     created_by: int,
+    *,
+    normalized_question: str | None = None,
+    aliases: list[str] | None = None,
 ) -> KnowledgeBaseFaq:
     row = KnowledgeBaseFaq(
         knowledge_base_id=kb_id,
         question=question,
+        normalized_question=normalized_question,
+        aliases=aliases,
         answer=answer,
         sort_order=sort_order,
         created_by=created_by,
