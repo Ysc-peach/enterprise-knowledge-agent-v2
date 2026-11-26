@@ -73,6 +73,14 @@ const MOCK_BUTTONS = [
 
 const canAsk = computed(() => !!query.value.trim() && !asking.value)
 const isDev = import.meta.env.DEV
+// 开发期默认隐藏故障模拟条，保持界面清爽；仅当 URL 带 ?debug=1 或 ?mock=... 时按需呼出
+const showMockBar = computed(
+  () =>
+    isDev &&
+    (!!MOCK_MODE ||
+      new URLSearchParams(location.search).get('debug') === '1' ||
+      route.query.debug === '1')
+)
 
 const emptyHint = computed(() => {
   const base =
@@ -550,7 +558,7 @@ onBeforeUnmount(() => abortStream())
     </aside>
 
     <div class="main-col">
-      <div v-if="isDev" class="mock-bar">
+      <div v-if="showMockBar" class="mock-bar">
         <span class="mock-bar-label">SSE 故障模拟</span>
         <button
           v-for="b in MOCK_BUTTONS"
