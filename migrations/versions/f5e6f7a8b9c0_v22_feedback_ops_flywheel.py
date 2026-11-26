@@ -31,10 +31,10 @@ def upgrade() -> None:
             )
         )
         batch_op.add_column(
-            sa.Column("handled_by", sa.Integer(), nullable=True, comment="处理人 user_id")
+            sa.Column("handled_by", sa.Integer(), nullable=True, comment="处理人 user_id（无外键，同审计表口径）")
         )
         batch_op.add_column(
-            sa.Column("handled_at", sa.DateTime(), nullable=True, comment="最近处置时间")
+            sa.Column("handled_at", sa.DateTime(), nullable=True, comment="最近一次处置时间")
         )
         batch_op.add_column(
             sa.Column("resolution_note", sa.String(length=500), nullable=True, comment="运营处理备注")

@@ -1,0 +1,112 @@
+{
+  "generated_at": "2026-11-26T13:50:24",
+  "embedding_model": "BAAI/bge-m3",
+  "llm_model": "deepseek-flash",
+  "chunking_ablation": [
+    {
+      "corpus": "policy",
+      "docs": 34,
+      "answerable_cases": 76,
+      "variants": {
+        "Fixed(600/100)": {
+          "chunks": 52,
+          "section_path_cov": 0.0,
+          "doc_hit_at_1": 0.8816,
+          "doc_hit_at_5": 0.9868,
+          "doc_mrr_at_5": 0.932,
+          "quote_hit_at_5": 0.9868,
+          "table_cases": 2,
+          "table_quote_hit_at_5": 1.0
+        },
+        "Structure-Child(350/60)": {
+          "chunks": 83,
+          "section_path_cov": 1.0,
+          "doc_hit_at_1": 0.8553,
+          "doc_hit_at_5": 1.0,
+          "doc_mrr_at_5": 0.9116,
+          "quote_hit_at_5": 0.9868,
+          "table_cases": 2,
+          "table_quote_hit_at_5": 1.0
+        },
+        "Structure+Ctx+Parent": {
+          "chunks": 83,
+          "section_path_cov": 1.0,
+          "doc_hit_at_1": 0.8816,
+          "doc_hit_at_5": 0.9868,
+          "doc_mrr_at_5": 0.9243,
+          "quote_hit_at_5": 0.9868,
+          "table_cases": 2,
+          "table_quote_hit_at_5": 1.0
+        }
+      }
+    },
+    {
+      "corpus": "manufacturing",
+      "docs": 25,
+      "answerable_cases": 78,
+      "variants": {
+        "Fixed(600/100)": {
+          "chunks": 139,
+          "section_path_cov": 0.0,
+          "doc_hit_at_1": 0.6923,
+          "doc_hit_at_5": 0.9615,
+          "doc_mrr_at_5": 0.8156,
+          "quote_hit_at_5": 0.7436,
+          "table_cases": 59,
+          "table_quote_hit_at_5": 0.7458
+        },
+        "Structure-Child(350/60)": {
+          "chunks": 315,
+          "section_path_cov": 1.0,
+          "doc_hit_at_1": 0.6538,
+          "doc_hit_at_5": 0.9487,
+          "doc_mrr_at_5": 0.7733,
+          "quote_hit_at_5": 0.7692,
+          "table_cases": 59,
+          "table_quote_hit_at_5": 0.7797
+        },
+        "Structure+Ctx+Parent": {
+          "chunks": 315,
+          "section_path_cov": 1.0,
+          "doc_hit_at_1": 0.6923,
+          "doc_hit_at_5": 0.9615,
+          "doc_mrr_at_5": 0.8124,
+          "quote_hit_at_5": 0.8846,
+          "table_cases": 59,
+          "table_quote_hit_at_5": 0.9322
+        }
+      }
+    }
+  ],
+  "multiturn_rewrite": {
+    "total": 40,
+    "rewritten_count": 26,
+    "avg_latency_ms": 953,
+    "baseline_pass_rate": 0.925,
+    "rewrite_pass_rate": 1.0,
+    "by_category": {
+      "anaphora_ellipsis": {
+        "total": 15,
+        "baseline_pass_rate": 0.9333,
+        "rewrite_pass_rate": 1.0
+      },
+      "condition_refinement": {
+        "total": 13,
+        "baseline_pass_rate": 0.8462,
+        "rewrite_pass_rate": 1.0
+      },
+      "topic_switch": {
+        "total": 12,
+        "baseline_pass_rate": 1.0,
+        "rewrite_pass_rate": 1.0
+      }
+    }
+  },
+  "streaming_ttft": {
+    "model": "deepseek-flash",
+    "samples": 2,
+    "avg_ttft_ms": 1086,
+    "avg_total_ms": 2704,
+    "perceived_wait_reduction_pct": 59.8
+  }
+}

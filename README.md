@@ -1,32 +1,51 @@
-# 企业知识库智能 Agent
+# 企业知识库智能 Agent（V2.2）
 
-面向企业内部文档的 RAG 问答系统：把公司制度、流程类文档灌进知识库，
-员工用自然语言提问，**答案必须来自公司文档，并带着可点击核对的来源引用**。
+面向企业内部文档的生产级 RAG + Agent 知识中枢：支持 PDF / Word / **Excel（`.xlsx`）** / Markdown / TXT 接入、结构感知 **Parent-Child 父子分层索引**、**部门/用户组 RBAC 检索期权限隔离**、**LangGraph 多步流式 Agent** 与 **Bad Case 差评运营飞轮**。
 
-除了常规的「检索 → 生成」问答，还实现了一个 **LangGraph 状态机 Agent**：
-它会先判断"这个问题要不要查库"，检索后再评估"资料够不够"，
-不够就换个关键词再查一次 —— 并把每一步的决策与耗时完整返回出来。
+> 版本发布说明：[V2.0 生产基础盘](docs/V2.0_RELEASE_NOTES.md) · [V2.1 RAG 精度与 Agent v2](docs/V2.1_RELEASE_NOTES.md) · [V2.2 组织权限与运营飞轮](docs/V2.2_RELEASE_NOTES.md)
 
 ---
 
-## 功能
+## 核心能力（V2.0 ~ V2.2 全景）
 
 | 模块 | 能力 |
 |---|---|
-| 认证与权限 | JWT 登录注册；角色（admin / employee）；知识库级授权（read / write / admin 三档） |
-| 知识库 | 创建、改名、公开/私有；成员授权与移除 |
-| 文档 | 上传（PDF / Word / TXT / Markdown）→ 解析 → 清洗 → 切分 → 落库；后台状态流转（pending → processing → completed / failed）。Word 解析**按文档流顺序**取段落与表格（表格转 Markdown 行）；⚠️ 页眉/页脚与文本框不解析 |
-| 向量化 | BGE-M3 批量向量化写入 Milvus；支持按文档或整库批量灌数据 |
-| 检索 | **混合检索**：向量路（BGE-M3）+ 关键词路（jieba 提词 + MySQL 字面匹配）双路召回，**RRF 融合**后交 BGE-Reranker 精排；**权限过滤在检索阶段完成**（两路都过滤） |
-| RAG 问答 | 检索 → 拼提示词（资料带 `[1][2]` 编号）→ 生成 → 返回答案 + 引用（文件名 / 页码 / 相似度 / 摘要） |
-| 引用溯源 | 答案里的每个 `[n]` 可点开，弹窗显示该块引用的**完整原文** + 文档名 / 页码 / 块序号 / 字数（列表里的 snippet 是截断过的）。零迁移：正文本来就在 MySQL |
-| Agent 问答 | 状态机多步决策（要不要查 → 查 / 取点名文档全文 / 列文档清单 → 够不够 → 换词再查 → 生成）；**三件工具**（语义检索 / 按名取全文 / 文档清单）；返回每步节点、耗时与决策 |
-| 会话记忆 · 长期记忆 | **会话内**：问答落 `conversations` / `messages`，最近 N 轮带进提示词 —— 可以追问「那病假呢」，会话列表可翻回历史继续问（详情分页）。**跨会话**：`user_memories` + `/api/memories` 由用户**显式**写入，支持改内容与**单条开关**（关掉只是不拼进提示词，数据仍在）。**长对话**：超出窗口的旧轮次可**增量压缩成摘要**（两个默认关的开关见「已知限制」） |
-| 常见问题置顶 | 每个库最多 10 条「问题 + 标准答案」；**命中即返回**，不检索也不调模型。见「FAQ 的口径」那节 |
-| 答案反馈 | 每条回答可点「有用 / 没用」，没用时选原因（答案错误 / 与问题无关 / 文不对题 / 信息过时 / 其他）+ 备注。**重复提交是更新**，不是报"你已经评价过了" |
-| 对话导出 | 一键把当前对话（含引用来源与"这一轮不完整"的原因）导成 Markdown。只导界面上看得到的，不会把脱敏内容写进文件 |
-| 可观测性 | 执行轨迹落库（`agent_logs`）、token 统计、向量自检（孤儿向量、「已解析但未向量化」的文档清单、**检索可见性 `ok/missing/not_visible`**、**关键词路可用性 `ok/not_usable/probe_failed`**）；评测层跑在**两套毫不相干的语料**上（企业制度 34 份 / 52 块 + 制造工艺 25 份 / 139 块），同一组不变量逐套件各判一次 —— 第二套里的 24 条**干扰标注**把用例分成 hard / normal 两组，两组 `recall@1` 差 **−0.1898**，这个差值才是"第二套的数字有鉴别力"的依据（光看 `recall@5` 两套都是 1.0000，什么都看不出来） |
-| 成本与安全 | 按用户 + 接口类型的限流；提示词反幻觉规则；错误响应不泄露上游细节与内部地址 |
+| 认证、安全与 SSO | 标准 RESTful HTTP 状态码 + `{code, message, data}` 信封；JWT 密码指纹即时吊销；登录/注册按 IP+账号防爆破锁定；自助改密（`/auth/change-password`）；`AuthProvider` 协议与 `user_identities` SSO 预留 |
+| 组织权限（部门/用户组 RBAC） | 系统角色（admin / employee）+ 树形部门/用户组（`user_groups`）+ 知识库个人/按组批量授权（read / write / admin）；单权威合并取最高权限；撤权后历史回放/回灌/滚动摘要**三层压制**立即生效 |
+| 文档生命周期与异步 Worker | 支持 PDF / Word（保留标题层级与表格）/ **Excel（`.xlsx` 按 Sheet 表头保真）** / TXT / Markdown；SHA256 同库防重、版本标签、升版取代（`supersede`）、废止/恢复（`retire`）、鉴权原文件下载；`StorageBackend`（Local/S3）+ Redis/DB 持久化异步 `ingestion_jobs` Worker（`python -m app.worker`）与租约超时自愈 |
+| 结构感知 Parent-Child 检索 | `ParserRegistry` + `ChunkingStrategy`（`FixedChunker` 基线 / `StructureParentChildChunker` 默认）：层级 `section_path`、超长表格跨块自动保表头、章节上下文向量增强、小块高精度召回 + 父章节去重回拼；`RetrieverBackend`（Milvus 向量 + MySQL 关键词）+ **按知识库热加载专有词典** + RRF 融合 + BGE-Reranker 精排 |
+| 智能问答与 Agent v2 | 统一 `QaGateway`（FAQ 闸门 → RAG / Agent）；多轮指代消解改写（`rewrite_query`）；LangGraph 状态机（`ToolRegistry` + Pydantic Structured Outputs + `FENCE_QUOTE` 围栏证据评估 + `get_stream_writer()` **逐字 SSE 流式输出**）；正文 `[n]` 可点击行内溯源、右侧抽屉支持**展开完整父章节**与前后邻块导航 |
+| FAQ 与 Bad Case 运营飞轮 | FAQ 支持**确定性归一化匹配 + 同义问法（`aliases`）**，命中零 Token 秒返；管理员「质量运营」页提供 **Bad Case 差评工作台**（筛选排查、标记处置状态、**一键转 FAQ**、**一键导出评测用例 JSON**） |
+| 全公司看板与可观测性 | 无正文 `qa_telemetry` 表支撑管理员全员趋势、活跃人数、FAQ 省钱占比、Token/USD 成本与 P50/P95/TTFT 看板；全链路 `X-Request-ID` 日志关联；标准 Prometheus `/api/metrics` 抓取端点；管理操作审计（`audit_logs`）与向量库/关键词路自检 |
+
+---
+
+## 真实消融基准数据（`evaluation/run_v2_ablation.py`）
+
+以下数据均在真实 **BGE-M3** 向量模型与 **DeepSeek (`deepseek-flash`)** 模型上运行得出（完整报表见 [`docs/benchmarks/v2_ablation_report.json`](docs/benchmarks/v2_ablation_report.json)）：
+
+### 1. 切分与父子分层索引消融（制度类 34 文档 / 76 可答用例 + 制造业 25 文档 / 78 可答用例）
+
+| 语料集 | 策略 | 切块数 | `section_path` 覆盖率 | Doc Hit@1 | Doc Hit@5 | Quote Hit@5 | 表格条款 Quote Hit@5 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `policy`（企业制度） | `Fixed(600/100)`（V1 基线） | 52 | 0.0% | 88.16% | 98.68% | 98.68% | 100.0% (2 题) |
+| `policy`（企业制度） | `Structure-Child(350/60)` | 83 | 100.0% | 85.53% | 100.0% | 98.68% | 100.0% (2 题) |
+| `policy`（企业制度） | **`Structure+Ctx+Parent`（V2.1）** | 83 | **100.0%** | **88.16%** | **98.68%** | **98.68%** | **100.0%** (2 题) |
+| `manufacturing`（制造工艺） | `Fixed(600/100)`（V1 基线） | 139 | 0.0% | 69.23% | 96.15% | 74.36% | 74.58% (59 题) |
+| `manufacturing`（制造工艺） | `Structure-Child(350/60)` | 315 | 100.0% | 65.38% | 94.87% | 76.92% | 77.97% (59 题) |
+| `manufacturing`（制造工艺） | **`Structure+Ctx+Parent`（V2.1）** | 315 | **100.0%** | **69.23%** | **96.15%** | **88.46% (+14.10pp)** | **93.22% (+18.64pp)** |
+
+> **关键结论**：在短文档制度语料上保持零回退；在长文档、多表格的制造工艺语料上，纯小块虽提升表格召回但损失章节语境（Doc Hit@1 下降），而 **章节路径向量增强 + 父子回拼** 不仅完全恢复 Doc Hit@1，还将整体原文依据命中率提升 **+14.10 个百分点**、59 道表格参数题命中率从 74.58% 跃升至 **93.22%（+18.64pp）**。
+
+### 2. 多轮指代改写与流式首字延迟（TTFT）实测
+
+| 评测项 | 样本数 | 基线（关闭） | V2.1 开启后 | 说明 |
+|---|---:|---:|---:|---|
+| 多轮指代/省略追问（`anaphora_ellipsis`） | 15 | 93.33% | **100.0%** (+6.67pp) | 如「那病假呢？」「它的发票有提交期限吗？」 |
+| 条件细化追问（`condition_refinement`） | 13 | 84.62% | **100.0%** (+15.38pp) | 如「如果超过 5 天呢？」「总监级别呢？」 |
+| 跨话题切换防污染（`topic_switch`） | 12 | 100.0% | **100.0%** (0 污染) | 验证切换新话题不错误拼接旧上下文 |
+| 多轮总通过率（[`multiturn.json`](evaluation/datasets/multiturn.json)） | 40 | 92.50% | **100.0%** (+7.50pp) | 平均改写耗时 `953 ms`（首轮无历史 0 开销） |
+| 流式 TTFT 首字延迟（`deepseek-flash`） | 实测 | 整段等待 `2,704 ms` | 首字到达 **`1,086 ms`** | 用户感知等待降低 **59.8%** |
 
 ---
 
@@ -34,45 +53,41 @@
 
 | 层 | 选型 |
 |---|---|
-| 后端 | FastAPI + SQLAlchemy 2.x + Pydantic v2 + PyMySQL，Python 3.12 |
-| 业务存储 | MySQL（用户、知识库、文档、**chunk 正文**、会话、审计） |
-| 向量存储 | Milvus 2.6（只存向量与定位字段，**不存正文**） |
-| 对话模型 | DeepSeek `deepseek-flash`（强制关闭思考模式，见下文） |
-| 向量 / 重排 | BGE-M3（1024 维）、BGE-Reranker-v2-M3，均通过第三方兼容 API 调用 |
-| 编排 | LangGraph（Agent 状态机）、LangChain（仅用于模型客户端封装） |
-| 前端 | Vue3 + Vite + Element Plus + Pinia + Vue Router（`frontend/`）；另有单文件后端调试台 `devtools/` |
+| 后端 | FastAPI + SQLAlchemy 2.x + Pydantic v2 + PyMySQL + openpyxl，Python 3.12 |
+| 业务存储与队列 | MySQL 8（含 `document_parent_chunks`、`ingestion_jobs`、`user_groups`、`qa_telemetry` 等）+ Redis 7（限流 + 异步任务队列） |
+| 向量存储 | Milvus 2.6（只存向量与定位字段，**不存正文**；支持 `query_iterator` 大规模自检） |
+| 对话模型 | DeepSeek `deepseek-flash`（支持流式输出与 Pydantic Structured Outputs） |
+| 向量 / 重排 | BGE-M3（1024 维）、BGE-Reranker-v2-M3，通过 OpenAI 兼容 API 调用 |
+| 编排与扩展 | LangGraph（Agent 状态机 + `get_stream_writer()` 逐字流式）、`ParserRegistry` / `ChunkingStrategy` / `RetrieverBackend` / `StorageBackend` / `ChannelAdapter` / `AuthProvider` / `ToolRegistry` |
+| 前端 | Vue 3 + Vite + Element Plus + Pinia + Vue Router + `markdown-it` + `DOMPurify`（现代 Indigo AI 办公风） |
 
 ---
 
 ## 架构
 
-分层：`api` → `services` → `repositories` → `db`，另有 `rag` / `agent` / `core` / `schemas` / `models`。
+分层：`api` → `services` → `repositories` → `db`，配合可插拔扩展层 `rag/{parsers,chunkers,retrievers}` / `agent` / `channels` / `storage` / `auth` / `ingestion`。
 
 ```
-HTTP 请求
+HTTP / IM 请求（X-Request-ID 中间件 + Prometheus /api/metrics）
    │
-   ├─ api/            路由 + 鉴权 / 限流依赖（不含业务逻辑）
+   ├─ api/            标准 RESTful 路由 + 鉴权 / 防爆破限流依赖
    │
-   ├─ services/       业务编排与**事务边界**
-   │    ├─ rag_service        检索 → 提示词 → 生成 → 引用
-   │    ├─ agent_service      Agent 编排 + 审计落库
-   │    ├─ vector_service     ★检索期权限过滤 + 两段式检索
-   │    ├─ document_service   解析 / 切分 / 状态流转（后台任务）
-   │    └─ knowledge_service / auth_service / user_service
+   ├─ services/       业务编排与事务边界
+   │    ├─ qa_gateway         统一问答网关（FAQ 归一化闸门 → RAG / Agent + 无正文遥测）
+   │    ├─ rag_service        多轮改写 → 混合检索 → 父章节回拼 → 流式生成
+   │    ├─ agent_service      Agent 编排 + LangGraph custom token 流透传 + 审计落库
+   │    ├─ vector_service     ★检索期权限过滤（个人+部门组）+ 动态库词典 + 两段式检索
+   │    ├─ ingestion_service  Redis + DB 持久化异步任务队列（python -m app.worker）
+   │    ├─ group_service      树形部门/用户组管理与知识库按组授权
+   │    └─ feedback_ops_service / telemetry_service（Bad Case 飞轮与全员成本看板）
    │
-   ├─ agent/          LangGraph 状态机
-   │    analyze ─不需要检索─→ generate → END
-   │       │
-   │    需要检索
-   │       ↓
-   │    retrieve → evaluate ─够─→ generate → END
-   │                  │
-   │              不够且未到轮数上限
-   │                  └──→ 回到 retrieve
+   ├─ agent/          LangGraph v2 状态机（ToolRegistry + Structured Outputs）
+   │    rewrite_query → analyze ─(skip/list/docs/search)─→ retrieve ↔ evaluate(FENCE_QUOTE)
+   │                                                          └─→ generate(逐字流式) → END
    │
-   ├─ rag/           提示词拼装与截断、LLM / 嵌入 / Rerank 客户端、Milvus 访问
-   ├─ repositories/  数据访问（只 flush，不 commit —— 事务由 service 决定）
-   └─ db/            Engine / Session / 建表与初始化
+   ├─ rag/            ParserRegistry(.xlsx/.docx/.pdf) · ChunkingStrategy(Parent-Child) · RetrieverBackend
+   ├─ repositories/   数据访问（只 flush，不 commit）
+   └─ db/             Engine / Session / Alembic 迁移（M1~M6）
 ```
 
 ---
@@ -177,43 +192,31 @@ alembic upgrade head                                         # 把真库推到�
 
 ## 接口一览
 
-所有接口前缀 `/api`，统一响应体 `{"code": 0, "message": "success", "data": ...}`
-（HTTP 状态码恒为 200，真实业务错误码在 body 里），鉴权用 `Authorization: Bearer <token>`。
+所有接口前缀 `/api`，采用**标准 RESTful HTTP 状态码**（`200 / 400 / 401 / 403 / 404 / 405 / 409 / 422 / 429 / 500 / 502 / 503`）并保持统一 JSON 信封 `{"code": 0, "message": "success", "data": ...}`，鉴权用 `Authorization: Bearer <token>`，全链路透传 `X-Request-ID` 响应头。
+
+> 以下列出主要端点（含 V2.0~V2.2 新增接口，完整 OpenAPI 见 `/docs`）：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/auth/register` · `/auth/login` · GET `/auth/me` · `/auth/config` | 注册 / 登录 / 当前用户 / 公开配置（`allow_register`，登录页据此显示注册入口）<br>⚠️ **`/auth/register` 默认关闭**（`AUTH_ALLOW_REGISTER`），关着返回 `40300` |
-| GET · POST | `/knowledge` | 知识库列表 / 创建 |
-| GET · PUT · DELETE | `/knowledge/{id}` | 详情 / 修改 / 删除（级联清理文档、chunk、向量与磁盘文件） |
-| POST · GET · DELETE | `/knowledge/{id}/members` | 成员授权 / 列表 / 移除 |
-| POST | `/knowledge/{id}/vectorize` | 批量向量化该库全部已完成文档 |
-| POST | `/documents/upload` | 上传并后台解析（需该库 write） |
-| GET | `/documents` · `/documents/{id}` · `/documents/{id}/status` · `/documents/{id}/chunks` | 列表 / 详情 / 状态（轮询）/ 切分块 |
-| POST | `/documents/{id}/vectorize` | 向量化单个文档 |
-| DELETE | `/documents/{id}` | 删除文档（连带 chunk、向量、磁盘文件） |
-| POST | `/search` | 向量检索（可开关重排，返回权限范围内的结果） |
-| POST | `/chat` | **RAG 问答**：返回答案 + 引用来源；带 `conversation_id` 即接着上文问 |
-| POST | `/chat/stream` | **RAG 问答（SSE 流式）**：逐字返回，事件 `meta` → `delta`×N → `done`（失败给 `error`）。⚠️ 它**不走统一信封**，且准备阶段的失败仍返回普通信封 —— 见第 10 节 |
-| POST | `/agent/chat` | **Agent 问答**：额外返回执行轨迹、检索轮数与答案性质 |
-| GET · DELETE | `/conversations` · `/conversations/{id}` | 会话列表（`?limit=` 默认 50、`?offset=` 翻页）/ 详情（默认**最新一页**：`?limit=`、`?before_id=` 往前翻，响应带 `has_more`）/ 删除。**没有"创建"接口** —— 首次提问时隐式建 |
-| GET · POST · DELETE · **PATCH** | `/memories` · `/memories/{id}` | **长期记忆**：跨会话记住的事实（列表 / 写入 / 删除 / **改内容或切换单条开关**）。`PATCH` 两个字段都可选但**至少给一个**（都不给是调用方 bug，返 40000）。`is_enabled=false` 只是不拼进提示词，数据仍在列表里 —— 要彻底不要请用 DELETE. 归属校验同会话：别人的 id 一律 404 |
-| POST | `/chat` · `/chat/stream` · `/agent/chat` · `/agent/chat/stream` | **FAQ 闸门**：四个端点进入各自流程前都先查常见问题，命中即返回标准答案（不检索、不调模型）。见「FAQ 的口径」那节 |
-| POST · GET | `/messages/{id}/feedback` | **答案反馈**：打分（`rating` = up/down，down 可带 `reason` + `comment`）/ 读自己那条（没评价过返回 `data: null`，不是报错）。**重复提交是 upsert**；只能评 assistant 消息；👍 带的原因会被丢弃（那是矛盾数据） |
-| GET | `/chunks/{id}` | **引用溯源**：取一个切分块的**完整**正文 + 文档名 / 页码 / 知识库 / 字数。权限 = 块所属知识库的 read；无权与不存在共用 404 |
-| GET · POST · PATCH · DELETE | `/faqs` · `/faqs/{id}` | **常见问题**：列表（`?kb_id=`，read 权限即可）/ 增 / 改 / 删（后三者需库的 **admin**）。上限 `FAQ_MAX_PER_KB=10`；同一库里问题**不允许重复**（create 时查重） |
-| GET | `/vector/health` · POST `/vector/purge-orphans` | 向量自检 / 清理孤儿向量（管理员） |
-| GET | `/health` | 健康检查（MySQL / Milvus / Redis），逐项 `ok/fail`；3 秒内复用结果 |
-| GET | `/stats/overview` | **概览统计**（按当前用户可见范围）：库数 / 文档数（按状态）/ 我的提问数（今日·累计）/ 最近文档与提问。管理员额外给用户数与向量条数（非管理员该段是 `null`，前端整块不渲染） |
-| GET | `/stats/trends` | **趋势数据**（概览页图表用，与 overview 口径完全一致）：近 N 天每天提问数（`days` 1–90，**没有提问的日子也补 0**，否则折线断格）、各知识库文档数（按数量倒序） |
-| GET · POST · PATCH | `/users` · `/users/{id}/role` · `/users/{id}/status` · `/users/{id}/password` | 用户列表（默认最小字段，`?full=true` 带邮箱与注册时间）/ **开通账号**（可指定初始角色） / **改角色**（管理员，见第 5 节的三条约束） / **停用·启用**（立刻拒登录，已签发 token 下一次请求即失效） / **重置密码**（旧密码与该用户所有登录态一起失效，见第 5c 节） |
-| GET | `/users/{id}/grants` | 某人被授权了哪些库（管理员）—— 从"人"这一侧看权限全貌 |
-| GET | `/audit` · `/audit/actions` | 管理操作审计（管理员）：**开通账号 / 停用·启用 / 重置密码** / 改角色 / 授权 / 撤销 / 建库 / 删库 / **改可见性**，带操作者与对象名**快照**。支持 `action`、`actor_id` 筛选与 `before_id` keyset 翻页（响应 `{items, has_more}`）；`/audit/actions` 下发动作清单供前端渲染筛选下拉 |
+| POST | `/auth/register` · `/auth/login` · `/auth/change-password` · GET `/auth/me` · `/auth/config` | 登录（IP+账号防爆破锁定）/ 自助改密（立即作废旧 JWT）/ 当前用户 / 公开配置；`/auth/register` 默认关闭（`403`） |
+| GET · POST · PUT · DELETE | `/groups` · `/groups/{id}/members` | **部门/用户组管理**（系统管理员，支持树形上级防环与成员管理） |
+| GET · POST · PUT · DELETE | `/knowledge` · `/knowledge/{id}` | 知识库列表（含文档数与更新时间）/ 创建 / 修改 / 删除 |
+| GET · POST · DELETE | `/knowledge/{id}/members` · `/knowledge/{id}/group-grants` | 个人成员授权与**按部门/用户组批量授权**（合并取最高权限） |
+| GET · PUT | `/knowledge/{id}/lexicon` | 按知识库热加载专有领域词典（最多 500 词） |
+| POST | `/knowledge/{id}/vectorize` · `/knowledge/{id}/vectorize-async` | 同步 / **异步可追踪**批量向量化整库 |
+| POST · GET · PATCH · DELETE | `/documents/upload` · `/documents/{id}` · `/metadata` · `/supersede` · `/retire` · `/retry` · `/download` | 文档全生命周期管理（含 `.xlsx` 解析、SHA256 去重、版本取代、废止恢复、失败重试、鉴权下载） |
+| GET · POST | `/jobs` · `/jobs/{id}` · `/jobs/{id}/retry` | 持久化异步摄取/向量化任务队列监控与重试 |
+| POST | `/search` · `/chat` · `/chat/stream` · `/agent/chat` · `/agent/chat/stream` | 检索调试 / 统一问答网关（FAQ 归一化闸门 → RAG 或逐字流式 Agent） |
+| GET | `/chunks/{id}` | 引用溯源（返回完整正文、`section_path`、`parent_content`、前后邻块 ID） |
+| GET · POST · PATCH · DELETE | `/faqs` · `/faqs/{id}` | 常见问题（支持归一化防重与 `aliases` 同义问法） |
+| POST · GET | `/messages/{id}/feedback` | 员工对回答打分（有用/没用 + 原因备注，upsert） |
+| GET · PATCH · POST | `/admin/feedbacks` · `/admin/feedbacks/{id}` · `/to-faq` · `/export-eval` | **Bad Case 运营工作台**（筛选排查、标记处置状态、一键转 FAQ、导出评测用例 JSON） |
+| GET | `/admin/analytics/overview` | **全公司运营与 Token 费用看板**（无正文遥测聚合：趋势、活跃人数、FAQ 占比、费用、P50/P95/TTFT） |
+| GET | `/health` · `/metrics` · `/vector/health` · `/audit` | 依赖健康检查（异常返 503）/ **Prometheus 0.0.4 监控指标** / 向量与关键词路自检 / 管理审计 |
 
-### 错误码分段
+### 错误码与 HTTP 状态码映射
 
-HTTP 状态码恒为 200，业务结果看 `code`。**`4xxxx` = HTTP 状态码 × 100**，
-`5xxxx` 按依赖组件细分（这是刻意的：LLM 与 Embedding 是**两家服务商两套 key**，
-共用一个码时分不清该查哪一个）。
+V2.0 起全栈已对齐标准 RESTful HTTP 状态码，同时保留 `body.code` 细分业务错误码（`4xxxx` 对应 `4xx`，`5xxxx` 按依赖组件细分，便于快速区分 MySQL / Redis / Milvus / LLM / Embedding 故障）：
 
 | code | 含义 | 备注 |
 |---|---|---|
@@ -238,15 +241,7 @@ HTTP 状态码恒为 200，业务结果看 `code`。**`4xxxx` = HTTP 状态码 �
 > 遍历 id 比对响应就能探出系统里有哪些资源。同理，会话接口对别人的 id 一律报
 > 「会话不存在」。**这是刻意的省略，不是漏了 40300。**
 
-> **为什么 HTTP 状态码恒为 200（决策记录，2026-11-20）**：这是一条贯穿全栈的契约，
-> 不是疏忽——① 前端 `api/http.js` 的响应拦截器只看 `body.code`，并把 `40100` 单独处理成
-> "清 token + 回登录页"，改成真实 401 会让它掉进 HTTP 错误分支、丢掉这个专属动作；
-> ② `/health` 的监控契约明写"监控/探活脚本靠 body 里的 code 判定"，把依赖故障改成 5xx
-> 等于单方面改对外承诺；③ SSE 的两条例外（见第 10 节）已经说明"响应头发出后状态码改不了"。
-> 因此**不改成真实状态码**——代价（前端拦截器 + 监控脚本 + SSE + 大量测试全改）远大于收益。
-> 四个异常处理器的"恒 200 + 标准信封"由 `tests/test_exception_envelope.py` 守卫：
-> 谁把某个 handler 改成真实 5xx，对应那条会立刻红。
-> 接入监控/网关时按 `body.code` 判定即可（`0` = 成功，`4xxxx` = 客户端，`5xxxx` = 服务端）。
+> **V2.0 协议升级说明**：项目早期曾采用「HTTP 恒 200 + `body.code`」，在 V2.0 重构中已全栈升级为**标准 RESTful HTTP 状态码 + 统一 JSON 信封**（前端 `http.js`、`stream.js`、Docker healthcheck 与全套测试均已同步更新），接入网关限流、APM 监控与负载均衡探活更符合行业规范。
 
 以 `app/core/response.py` 的 `ErrorCode` 与 `exceptions._HTTP_STATUS_TO_ERROR_CODE` 为准。
 

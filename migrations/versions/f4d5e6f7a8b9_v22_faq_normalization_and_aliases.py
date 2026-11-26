@@ -34,10 +34,20 @@ def _normalize(text: str) -> str:
 def upgrade() -> None:
     with op.batch_alter_table("knowledge_base_faqs") as batch_op:
         batch_op.add_column(
-            sa.Column("normalized_question", sa.String(length=200), nullable=True)
+            sa.Column(
+                "normalized_question",
+                sa.String(length=200),
+                nullable=True,
+                comment="归一化问题（全半角/标点/空白/大小写归一化，加速确定性匹配）",
+            )
         )
         batch_op.add_column(
-            sa.Column("aliases", sa.JSON(), nullable=True)
+            sa.Column(
+                "aliases",
+                sa.JSON(),
+                nullable=True,
+                comment="同义问法列表（每条均参与确定性归一化匹配）",
+            )
         )
         batch_op.create_index(
             "ix_faq_kb_norm_q", ["knowledge_base_id", "normalized_question"], unique=False

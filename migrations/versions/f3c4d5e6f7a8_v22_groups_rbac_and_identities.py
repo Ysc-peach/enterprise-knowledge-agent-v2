@@ -32,8 +32,6 @@ def upgrade() -> None:
         sa.Column("updated_at", sa.DateTime(), server_default=sa.func.now(), nullable=False),
         sa.ForeignKeyConstraint(["parent_id"], ["user_groups.id"], ondelete="SET NULL"),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("name"),
-        sa.UniqueConstraint("code"),
     )
     op.create_index("ix_user_groups_name", "user_groups", ["name"], unique=True)
     op.create_index("ix_user_groups_code", "user_groups", ["code"], unique=True)
@@ -65,17 +63,27 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("knowledge_base_id", "group_id", name="uq_kb_group_grant"),
     )
-    op.create_index("ix_kb_group_grants_kb_id", "knowledge_base_group_grants", ["knowledge_base_id"], unique=False)
-    op.create_index("ix_kb_group_grants_group_id", "knowledge_base_group_grants", ["group_id"], unique=False)
+    op.create_index(
+        "ix_knowledge_base_group_grants_knowledge_base_id",
+        "knowledge_base_group_grants",
+        ["knowledge_base_id"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_knowledge_base_group_grants_group_id",
+        "knowledge_base_group_grants",
+        ["group_id"],
+        unique=False,
+    )
 
     op.create_table(
         "user_identities",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
         sa.Column("user_id", sa.Integer(), nullable=False, comment="绑定的系统用户"),
         sa.Column("provider", sa.String(length=32), nullable=False, comment="身份源标识（如 oidc / wecom / feishu / ldap）"),
-        sa.Column("external_subject", sa.String(length=128), nullable=False, comment="身份源侧唯一主体 ID"),
+        sa.Column("external_subject", sa.String(length=128), nullable=False, comment="身份源侧唯一主体 ID（sub / userid）"),
         sa.Column("external_email", sa.String(length=128), nullable=True, comment="身份源侧邮箱快照"),
-        sa.Column("meta", sa.JSON(), nullable=True, comment="扩展属性"),
+        sa.Column("meta", sa.JSON(), nullable=True, comment="扩展属性（部门编码、工号等）"),
         sa.Column("created_at", sa.DateTime(), server_default=sa.func.now(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), server_default=sa.func.now(), nullable=False),
         sa.ForeignKeyConstraint(["user_id"], ["users.id"], ondelete="CASCADE"),
@@ -89,6 +97,7 @@ def upgrade() -> None:
             "password_hash",
             existing_type=sa.String(length=128),
             nullable=True,
+            comment="bcrypt 哈希（外部 SSO 账号可为 NULL）",
         )
 
 
@@ -98,11 +107,12 @@ def downgrade() -> None:
             "password_hash",
             existing_type=sa.String(length=128),
             nullable=False,
+            comment="bcrypt 哈希",
         )
     op.drop_index("ix_user_identities_user_id", table_name="user_identities")
     op.drop_table("user_identities")
-    op.drop_index("ix_kb_group_grants_group_id", table_name="knowledge_base_group_grants")
-    op.drop_index("ix_kb_group_grants_kb_id", table_name="knowledge_base_group_grants")
+    op.drop_index("ix_knowledge_base_group_grants_group_id", table_name="knowledge_base_group_grants")
+    op.drop_index("ix_knowledge_base_group_grants_knowledge_base_id", table_name="knowledge_base_group_grants")
     op.drop_table("knowledge_base_group_grants")
     op.drop_index("ix_user_group_members_user_id", table_name="user_group_members")
     op.drop_index("ix_user_group_members_group_id", table_name="user_group_members")
