@@ -92,7 +92,7 @@ services:
       # 守卫：test_app_stack_states_the_milvus_port_it_connects_to（缺这一行）
       #   + test_app_and_milvus_stack_agree_on_the_default_milvus_port（这一行和那行不同值）。
       MILVUS_PORT: ${MILVUS_HOST_PORT:-19531}
-      APP_ENV: prod                       # 不挂载 devtools；JWT_SECRET 会做启动校验
+      APP_ENV: prod                       # 生产环境；JWT_SECRET 会做启动校验
       DEBUG: "false"                      # 生产日志级别为 INFO（Settings 用 DEBUG 布尔控制，不再用无效的 LOG_LEVEL）
       APP_RELOAD: "false"                 # --reload 在生产里除了抖进程没有别的作用
       WORKER_MODE: redis                  # 生产容器栈由独立 worker 服务消费异步摄取/向量化任务

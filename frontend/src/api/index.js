@@ -165,8 +165,7 @@ export const chatApi = {
   // Agent：多步决策，返回执行轨迹；会多调几次模型，更慢也更贵
   askAgent: (payload, config, url) => http.post(url || '/agent/chat', payload, config),
   // 只检索不给模型：用来对比"重排前后"的排序差异（`/search` 默认 rerank=false）。
-  // 界面入口在「检索调试」页（仅管理员，views/SearchDebug.vue）；
-  // 它也是对照实验用的封装（见 docs/benchmarks/query-rewrite.md 的做法）。
+  // 界面入口在「检索调试」页（仅管理员，views/SearchDebug.vue）。
   search: (payload) => http.post('/search', payload),
 }
 

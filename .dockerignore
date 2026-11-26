@@ -37,7 +37,6 @@ deploy/volumes/
 tests/
 evaluation/
 scripts/
-devtools/
 
 # 前端：镜像内部自己 build，宿主机的产物和依赖一律不带进去
 frontend/node_modules/

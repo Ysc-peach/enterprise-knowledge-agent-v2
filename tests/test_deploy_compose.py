@@ -240,7 +240,7 @@ def test_api_overrides_the_loopback_hosts_from_env_file():
     env = _compose()["services"]["api"]["environment"]
     assert env["MYSQL_HOST"] == "mysql"
     assert env["REDIS_HOST"] == "redis"
-    assert env["APP_ENV"] == "prod", "容器里跑 dev 会把调试台挂在 /devtools 上"
+    assert env["APP_ENV"] == "prod", "生产容器必须运行在 prod 模式（触发 JWT_SECRET 校验与 CORS 收敛）"
     assert str(env.get("DEBUG", "")).lower() == "false", "生产容器必须显式关闭 DEBUG 日志"
     assert "LOG_LEVEL" not in env, "LOG_LEVEL 未在 Settings 中声明，不应残留无效配置"
 

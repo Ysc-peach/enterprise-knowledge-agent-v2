@@ -37,14 +37,6 @@ const adminItems = computed(() =>
   user.isAdmin ? NAV_ITEMS.filter((i) => i.group === 'admin') : []
 )
 
-// 应急调试台默认隐藏：仅管理员在 URL 带 ?debug=1 时按需出现，平时界面保持纯净
-const showDevtools = computed(
-  () =>
-    user.isAdmin &&
-    (new URLSearchParams(location.search).get('debug') === '1' || route.query.debug === '1')
-)
-const devtoolsUrl = import.meta.env.DEV ? 'http://127.0.0.1:8000/devtools/' : '/devtools/'
-
 const avatarInitial = computed(() => {
   const name = (user.displayName || 'U').trim()
   return name.slice(0, 1).toUpperCase()
@@ -167,11 +159,8 @@ function handleUserCommand(cmd) {
         </template>
       </div>
 
-      <!-- 侧边栏底部：折叠开关 + 按需应急入口 -->
+      <!-- 侧边栏底部：折叠开关 -->
       <div class="aside-foot">
-        <a v-if="showDevtools && !collapsed" :href="devtoolsUrl" target="_blank" rel="noopener" class="devtools-link">
-          应急调试台 →
-        </a>
         <button type="button" class="collapse-btn" :title="collapsed ? '展开侧栏' : '收起侧栏'" @click="toggleCollapse">
           <el-icon><Expand v-if="collapsed" /><Fold v-else /></el-icon>
           <span v-if="!collapsed">收起侧栏</span>
@@ -413,18 +402,6 @@ function handleUserCommand(cmd) {
   flex-direction: column;
   gap: 6px;
   flex: none;
-}
-
-.devtools-link {
-  font-size: 12px;
-  color: var(--el-color-primary);
-  text-decoration: none;
-  padding: 4px 8px;
-  border-radius: 6px;
-}
-
-.devtools-link:hover {
-  background: #eef2ff;
 }
 
 .collapse-btn {
