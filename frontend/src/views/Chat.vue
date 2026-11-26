@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { Promotion, Reading, VideoPause } from '@element-plus/icons-vue'
 
 import { chatApi, chunkApi, conversationApi, faqApi, feedbackApi, knowledgeApi, streamChat } from '../api'
 import ConversationList from '../components/ConversationList.vue'
@@ -85,10 +86,37 @@ const showMockBar = computed(
 const emptyHint = computed(() => {
   const base =
     mode.value === 'agent'
-      ? 'Agent 会先判断要不要查库，查到后再评估资料够不够，不够就换个关键词再查一次 —— 比纯 RAG 更慢也更贵，但寒暄类问题会更自然、更省。'
-      : '纯 RAG：检索一次就生成，快且便宜。答案只依据检索到的资料，并带引用编号。'
+      ? 'Agent 多步推理：自动拆解检索并评估资料充分性，适合跨文档对比与复杂制度问答。'
+      : '纯 RAG 模式：极速混合检索 + 章节重排，答案严格依据公司文档并附可点击溯源引用。'
   return MOCK_MODE ? `⚠️ SSE 故障模拟中（${MOCK_MODE}）—— 这条请求不会打到后端。${base}` : base
 })
+
+const DEFAULT_PROMPTS = [
+  { tag: '考勤休假', text: '年假可以休几天？' },
+  { tag: '差旅报销', text: '杭州出差住宿上限是多少，餐补怎么算？' },
+  { tag: '版本对比', text: 'CNC 车削 RevC 和 RevB 有哪些变化？' },
+  { tag: '制度速查', text: '病假超过 1 天需要提交什么证明？' },
+]
+
+const welcomePrompts = computed(() => {
+  if (faqs.value.length >= 2) {
+    return faqs.value.slice(0, 4).map((f) => ({
+      tag: '常见问题',
+      text: f.question,
+      faq: f,
+    }))
+  }
+  return DEFAULT_PROMPTS
+})
+
+function pickWelcomePrompt(item) {
+  if (item.faq) {
+    askFaq(item.faq)
+    return
+  }
+  query.value = item.text
+  ask()
+}
 
 async function loadKbList() {
   try {
@@ -618,37 +646,51 @@ onBeforeUnmount(() => abortStream())
 
       <el-card class="body-card">
         <div ref="scroller" class="scroller">
-          <el-empty v-if="!messages.length" description="还没有提问">
-            <div class="empty-tips">
-              试试问：<br />
-              「年假可以休几天」<br />
-              「出差住宿费能报多少」<br />
-              <span class="tips-note">同一段对话会记住上文，可以直接追问「那病假呢」</span>
+          <div class="chat-stage">
+            <!-- 现代 AI 欢迎页：有可点击的推荐问题/FAQ 卡片，一进来就知道怎么问 -->
+            <div v-if="!messages.length" class="welcome">
+              <div class="welcome-icon"><el-icon><Reading /></el-icon></div>
+              <h2 class="welcome-title">有什么可以帮您？</h2>
+              <p class="welcome-sub">{{ emptyHint }}</p>
+              <div class="prompt-grid">
+                <button
+                  v-for="item in welcomePrompts"
+                  :key="item.text"
+                  type="button"
+                  class="prompt-card"
+                  @click="pickWelcomePrompt(item)"
+                >
+                  <span class="prompt-tag">{{ item.tag }}</span>
+                  <span class="prompt-text">{{ item.text }}</span>
+                </button>
+              </div>
+              <div class="welcome-tip">支持多轮上下文追问，例如继续问「那病假呢？」或「经理级标准是多少？」</div>
             </div>
-          </el-empty>
 
-          <div v-if="convHasOlder" class="older-wrap">
-            <el-button text size="small" :loading="olderLoading" @click="loadOlderMessages">
-              加载更早的消息
-            </el-button>
-          </div>
+            <div v-if="convHasOlder" class="older-wrap">
+              <el-button text size="small" :loading="olderLoading" @click="loadOlderMessages">
+                加载更早的消息
+              </el-button>
+            </div>
 
-          <MessageBubble
-            v-for="(m, i) in messages"
-            :key="m.id != null ? 's' + m.id : 'l' + i"
-            :message="m"
-            :phase-text="PHASE_TEXT"
-            @open-source="openSource"
-            @feedback-up="(msg) => sendFeedback(msg, 'up')"
-            @feedback-down="handleFeedbackDown"
-          />
+            <MessageBubble
+              v-for="(m, i) in messages"
+              :key="m.id != null ? 's' + m.id : 'l' + i"
+              :message="m"
+              :phase-text="PHASE_TEXT"
+              @open-source="openSource"
+              @feedback-up="(msg) => sendFeedback(msg, 'up')"
+              @feedback-down="handleFeedbackDown"
+            />
 
-          <div v-if="asking" class="msg assistant">
-            <div class="bubble agent-bubble asking">
-              <span class="dot" />
-              <span class="dot" />
-              <span class="dot" />
-              {{ mode === 'agent' ? 'Agent 正在多步推理…' : '正在检索并生成…' }}
+            <div v-if="asking" class="msg assistant">
+              <div class="ai-avatar-sm">AI</div>
+              <div class="bubble agent-bubble asking">
+                <span class="dot" />
+                <span class="dot" />
+                <span class="dot" />
+                {{ mode === 'agent' ? 'Agent 正在多步推理…' : '正在检索并生成…' }}
+              </div>
             </div>
           </div>
         </div>
@@ -667,27 +709,53 @@ onBeforeUnmount(() => abortStream())
         @navigate="navigateSourceChunk"
       />
 
-      <el-card class="input-card">
-        <div class="input-row">
+      <!-- 现代悬浮胶囊 AI 输入框 -->
+      <div class="composer-wrap">
+        <div class="composer">
           <el-input
             v-model="query"
             type="textarea"
-            :rows="2"
+            :autosize="{ minRows: 2, maxRows: 5 }"
             resize="none"
-            placeholder="输入你的问题，Enter 发送（Shift+Enter 换行）"
+            class="composer-input"
+            placeholder="输入你的问题，Enter 发送（Shift+Enter 换行）…"
             @keydown.enter.exact.prevent="ask"
           />
-          <el-button type="primary" size="large" :loading="asking" :disabled="!canAsk" @click="ask">
-            提问
-          </el-button>
+          <div class="composer-foot">
+            <div class="foot-hint">
+              <template v-if="currentConvId">
+                当前会话 #{{ currentConvId }} · 支持多轮上下文追问
+              </template>
+              <template v-else>首次提问将自动创建新对话 · 回答附带可核对原文引用</template>
+            </div>
+            <div class="composer-actions">
+              <el-button
+                v-if="asking"
+                type="danger"
+                plain
+                size="small"
+                round
+                @click="abortStream"
+              >
+                <el-icon style="margin-right: 4px"><VideoPause /></el-icon>
+                停止
+              </el-button>
+              <el-button
+                type="primary"
+                size="default"
+                round
+                class="send-btn"
+                :loading="asking"
+                :disabled="!canAsk"
+                @click="ask"
+              >
+                <el-icon v-if="!asking" style="margin-right: 4px"><Promotion /></el-icon>
+                发送
+              </el-button>
+            </div>
+          </div>
         </div>
-        <div class="foot-hint">
-          <template v-if="currentConvId">
-            对话已保存（id={{ currentConvId }}）—— 左侧列表里可以随时翻回来接着问。
-          </template>
-          <template v-else>首次提问会自动建一段新对话，之后就能追问上文了。</template>
-        </div>
-      </el-card>
+      </div>
     </div>
   </div>
 </template>
@@ -747,8 +815,147 @@ onBeforeUnmount(() => abortStream())
 .scroller {
   height: 100%;
   overflow-y: auto;
-  padding: 16px;
+  padding: 20px 24px;
   box-sizing: border-box;
+  background: #fafbfe;
+}
+.chat-stage {
+  max-width: 860px;
+  margin: 0 auto;
+}
+.welcome {
+  max-width: 680px;
+  margin: 34px auto 16px;
+  text-align: center;
+}
+.welcome-icon {
+  width: 52px;
+  height: 52px;
+  margin: 0 auto 14px;
+  border-radius: 16px;
+  background: linear-gradient(135deg, #4f46e5 0%, #6366f1 100%);
+  color: #ffffff;
+  font-size: 25px;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 10px 24px rgba(79, 70, 229, 0.25);
+}
+.welcome-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--el-text-color-primary);
+  letter-spacing: -0.02em;
+}
+.welcome-sub {
+  margin: 8px 0 24px;
+  font-size: 13.5px;
+  color: var(--el-text-color-secondary);
+  line-height: 1.6;
+}
+.prompt-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  text-align: left;
+}
+@media (max-width: 720px) {
+  .prompt-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.prompt-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1px solid var(--el-border-color-lighter);
+  background: #ffffff;
+  cursor: pointer;
+  text-align: left;
+  box-shadow: var(--ekb-shadow-xs);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.12s ease;
+}
+.prompt-card:hover {
+  border-color: var(--el-color-primary-light-5);
+  box-shadow: 0 6px 18px rgba(79, 70, 229, 0.1);
+  transform: translateY(-1px);
+}
+.prompt-tag {
+  align-self: flex-start;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--el-color-primary);
+  background: #eef2ff;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.prompt-text {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--el-text-color-primary);
+  line-height: 1.5;
+}
+.welcome-tip {
+  margin-top: 18px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.ai-avatar-sm {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #4f46e5 0%, #6366f1 100%);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  margin-right: 10px;
+}
+.composer-wrap {
+  flex: none;
+}
+.composer {
+  max-width: 860px;
+  margin: 0 auto;
+  background: #ffffff;
+  border: 1.5px solid var(--el-border-color-light);
+  border-radius: 16px;
+  padding: 10px 14px 10px;
+  box-shadow: var(--ekb-shadow-sm);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.composer:focus-within {
+  border-color: var(--el-color-primary);
+  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12), var(--ekb-shadow-sm);
+}
+.composer-input :deep(.el-textarea__inner) {
+  border: none !important;
+  box-shadow: none !important;
+  padding: 4px 2px !important;
+  background: transparent !important;
+  font-size: 14px;
+  line-height: 1.6;
+}
+.composer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+.composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.send-btn {
+  padding: 8px 18px !important;
 }
 .older-wrap {
   display: flex;

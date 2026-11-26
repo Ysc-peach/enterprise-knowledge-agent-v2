@@ -45,6 +45,7 @@ async function copyAnswer() {
     </template>
 
     <template v-else>
+      <div class="ai-avatar" title="企业知识库智能 Agent">AI</div>
       <div class="bubble agent-bubble">
         <template v-if="message.error">
           <span class="err">{{ message.content }}</span>
@@ -181,7 +182,9 @@ async function copyAnswer() {
 <style scoped>
 .msg {
   display: flex;
-  margin-bottom: 14px;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 18px;
 }
 .msg.user {
   justify-content: flex-end;
@@ -189,22 +192,44 @@ async function copyAnswer() {
 .msg.assistant {
   justify-content: flex-start;
 }
-.bubble {
-  max-width: 82%;
-  padding: 10px 14px;
+.ai-avatar {
+  width: 32px;
+  height: 32px;
+  flex: none;
   border-radius: 10px;
+  background: linear-gradient(135deg, #4f46e5 0%, #6366f1 100%);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 3px 8px rgba(79, 70, 229, 0.24);
+  margin-top: 2px;
+}
+.bubble {
+  max-width: min(86%, 760px);
+  padding: 12px 16px;
+  border-radius: 14px;
   font-size: 14px;
   line-height: 1.75;
 }
 .user-bubble {
-  background: var(--el-color-primary);
-  color: var(--el-color-white);
+  background: linear-gradient(135deg, #4f46e5 0%, #6366f1 100%);
+  color: #ffffff;
+  border-radius: 16px 16px 4px 16px;
+  box-shadow: 0 4px 12px rgba(79, 70, 229, 0.2);
   white-space: pre-wrap;
   word-break: break-word;
 }
 .agent-bubble {
-  background: var(--el-bg-color);
+  flex: 1;
+  max-width: calc(100% - 42px);
+  background: #ffffff;
   border: 1px solid var(--el-border-color-lighter);
+  border-radius: 4px 16px 16px 16px;
+  box-shadow: var(--ekb-shadow-xs);
+  padding: 14px 18px;
 }
 .answer-wrap {
   word-break: break-word;
@@ -338,8 +363,11 @@ async function copyAnswer() {
   margin-bottom: 6px;
 }
 .source {
-  border-left: 2px solid var(--el-color-primary-light-5);
-  padding: 4px 0 4px 10px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-left: 3px solid var(--el-color-primary-light-3);
+  border-radius: 8px;
+  background: #fafbff;
+  padding: 8px 12px;
   margin-bottom: 8px;
 }
 .source-head {
